@@ -6,8 +6,10 @@ itself and does not trust the caller to have cut the history.
 
 import math
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from tradebot.market import BAR, ET, SESSION_OPEN, Bar, Quote, et_time, session_date
 
@@ -81,3 +83,128 @@ def compute_features(
     put("vwap_distance", current.close / vwap - 1 if vwap > 0 else None)
 
     return features, missing
+
+
+# --- The pre-registered features (edge-test plan §2) ---------------------------------
+#
+# Everything above this line is the T-0002 harness version, used only by `engine.py`.
+# The plan's version is `plan_features` / `snapshot_case`.
+
+PLAN_FEATURES = (
+    "ret_1m_bps",
+    "ret_5m_bps",
+    "ret_15m_bps",
+    "vol_1m_bps",
+    "spread_bps",
+    "rel_volume_5m",
+    "minutes_since_open",
+    "vwap_dist_bps",
+)
+FRESH_NS = 5_000_000_000  # plan §0
+EARLIER_SESSIONS = 20
+MIN_EARLIER_SESSIONS = 15
+
+
+@dataclass(frozen=True)
+class SnapshotQuote:
+    """`Q_i` (plan §1.7): the exchange time and receipt time are in integer nanoseconds."""
+
+    t_ns: int
+    received_ns: int
+    bid: Decimal
+    ask: Decimal
+
+
+def valid_quote(bid: Decimal, ask: Decimal) -> bool:
+    """Plan §0, compared exactly."""
+    return bid.is_finite() and ask.is_finite() and bid > 0 and ask >= bid
+
+
+def volume_5m(volumes: Mapping[int, float], i: int) -> float:
+    """`Σ v_j` for `j = i-4..i`; a missing bar has no volume."""
+    return sum(volumes.get(j, 0.0) for j in range(max(0, i - 4), i + 1))
+
+
+def plan_features(
+    bars: Mapping[int, Bar],
+    quote: SnapshotQuote | None,
+    i: int,
+    earlier: Sequence[Mapping[int, float]],
+) -> tuple[dict[str, float] | None, list[str]]:
+    """The eight features of case `(i)`, or None and why they are not all defined.
+
+    `bars` maps bar index (0 = 09:30) to today's IEX bar, already cut to what the caller
+    may see; indexes after `i` are ignored. `earlier` is, oldest first, bar index to volume
+    for earlier FULL sessions that had IEX data.
+    """
+    today = {j: b for j, b in bars.items() if 0 <= j <= i}
+    missing: list[str] = []
+    if i not in today:
+        return None, ["no_bar_i"]
+    if i < 30 or not any(j <= i - 30 for j in today):
+        return None, ["no_bar_by_i_minus_30"]
+    if any(not (math.isfinite(b.close) and b.close > 0) for b in today.values()):
+        return None, ["bad_close"]
+
+    closes: list[float | None] = []
+    last = None
+    for j in range(i + 1):
+        last = today[j].close if j in today else last
+        closes.append(last)
+
+    out: dict[str, float] = {}
+
+    def log_return(a: int, b: int) -> float:
+        return math.log(closes[b] / closes[a])
+
+    for n in (1, 5, 15):
+        out[f"ret_{n}m_bps"] = round(1e4 * log_return(i - n, i), 1)
+    out["vol_1m_bps"] = round(
+        1e4 * statistics.stdev([log_return(j - 1, j) for j in range(i - 29, i + 1)]), 1
+    )
+    if quote is None or not valid_quote(quote.bid, quote.ask):
+        missing.append("spread_bps")
+    else:
+        bid, ask = float(quote.bid), float(quote.ask)  # features are float64 (C5)
+        out["spread_bps"] = round(1e4 * (ask - bid) / ((ask + bid) / 2), 1)
+    history = list(earlier)[-EARLIER_SESSIONS:]
+    if len(history) < MIN_EARLIER_SESSIONS:
+        missing.append("rel_volume_5m")
+    else:
+        normal = statistics.median(volume_5m(v, i) for v in history)
+        now = volume_5m({j: b.volume for j, b in today.items()}, i)
+        out["rel_volume_5m"] = round(now / normal, 2) if normal != 0 else 0.0
+    out["minutes_since_open"] = i + 1
+    volume = sum(b.volume for b in today.values())
+    vwap = sum(b.vwap * b.volume for b in today.values()) / volume if volume > 0 else 0
+    if volume > 0 and vwap > 0:
+        out["vwap_dist_bps"] = round(1e4 * math.log(closes[i] / vwap), 1)
+    else:
+        missing.append("vwap_dist_bps")
+    missing += [n for n in out if not math.isfinite(out[n])]
+    if missing:
+        return None, missing
+    return {name: out[name] for name in PLAN_FEATURES}, []
+
+
+def snapshot_case(
+    bars: Mapping[int, Bar],
+    quote: SnapshotQuote | None,
+    i: int,
+    tau_ns: int,
+    earlier: Sequence[Mapping[int, float]],
+) -> tuple[dict[str, float] | None, list[str]]:
+    """Decidability (plan §1.7 (a)): features, or None and the reasons."""
+    reasons = []
+    if quote is None:
+        reasons.append("no_quote")
+    elif quote.t_ns > tau_ns:
+        reasons.append("quote_after_tau")
+    elif tau_ns - quote.t_ns > FRESH_NS:
+        reasons.append("stale_quote")
+    elif not quote.ask > quote.bid:
+        reasons.append("locked_or_crossed_quote")
+    usable = quote if not reasons else None
+    features, missing = plan_features(bars, usable, i, earlier)
+    reasons += [m for m in missing if not (m == "spread_bps" and reasons)]
+    return (None, reasons) if reasons else (features, [])

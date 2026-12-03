@@ -83,6 +83,21 @@ class SystemClock:
         return Reading(after, max(drifts, key=abs))
 
 
+class SteadyClock(SystemClock):
+    """The recorder's bot clock: the wall time read ONCE plus monotonic time since. It is
+    never re-anchored, so no wall-clock step or correction can move a receipt across a
+    cutoff, shorten a measured latency or stall a deadline. (CLOCK_MONOTONIC is still
+    rate-disciplined by NTP.) `wall_offset` is how far the wall clock now differs, which
+    is logged (plan §0), never applied."""
+
+    def now(self) -> datetime:
+        wall, mono = self._anchor
+        return wall + timedelta(microseconds=(self._monotonic_ns() - mono) // 1000)
+
+    def wall_offset(self) -> timedelta:
+        return self._wall() - self.now()
+
+
 class SimulatedClock:
     """Replay and test clock: it moves only when told to.
 

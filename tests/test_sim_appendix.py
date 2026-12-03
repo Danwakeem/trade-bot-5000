@@ -3,6 +3,7 @@
 A6 and A10 follow plan version 1.1.
 """
 
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
@@ -26,6 +27,8 @@ from sim_helpers import (
 )
 
 from tradebot.costs import Costs
+from tradebot.decision import classify
+from tradebot.news import NO_NEWS, Pair, is_news_bar, judgment, plan_news_features
 from tradebot.sessions import SEC
 from tradebot.simulator import CANCELLED, CLOSED, CLOSING, OPEN, PENDING, Case, Copy
 from tradebot.strategies import (
@@ -65,11 +68,31 @@ def test_a1_degenerate_scores():
 # --- A2 ---------------------------------------------------------------------------------
 
 
-@pytest.mark.skip(
-    reason="A2 is the §2.1-2.2 news features, owned by T-0004 (news.py); not testable here"
-)
 def test_a2_late_news():
-    raise AssertionError
+    """Received 10:12:59.900, answered at u = 10:13:00.800: material 0.81, positive."""
+
+    def clock(text):
+        return datetime.fromisoformat(f"2026-12-07T{text}+00:00")
+
+    received, u = clock("10:12:59.900"), clock("10:13:00.800")
+    pair = Pair(1, "AAPL", "synthetic", received)
+    made = judgment(pair, u, 0.81, {"positive": 0.8, "negative": 0.1, "neutral": 0.1})
+    at_1013 = plan_news_features([made], "AAPL", clock("10:13:00"))
+    assert at_1013 == NO_NEWS and not is_news_bar(at_1013)  # u >= tau: not usable
+    at_1014 = plan_news_features([made], "AAPL", clock("10:14:00"))
+    assert at_1014 == {
+        "news_material_pos_15m": 1,
+        "news_material_neg_15m": 0,
+        "news_material_60m": 1,
+        "news_minutes_since_material": 0,  # floor(59.2 / 60)
+        "news_last_material_tone": "positive",
+        "news_any_60m": 1,
+    }
+    assert is_news_bar(at_1014)
+    # A second pair's call times out: it makes no judgment, so it is not counted at all,
+    # and in particular not as neutral.
+    assert classify("news", None, None, ("m", "p")).answer is None
+    assert plan_news_features([made], "AAPL", clock("10:14:00")) == at_1014
 
 
 # --- A3, A3', A3'', A4 -------------------------------------------------------------------
