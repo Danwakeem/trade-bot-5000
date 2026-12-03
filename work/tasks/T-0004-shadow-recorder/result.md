@@ -10,8 +10,8 @@ Shadow mode is built: a historical downloader, a live shadow runner, an after-se
 evaluation window was downloaded and no shadow snapshot was taken. The live IEX and news streams
 have therefore **not** been exercised on real symbols by this code (see Limitations).
 
-Three review rounds failed it. "Round 4" below is current, then "Round 3"; where older sections
-differ, the newer governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
+Four review rounds failed it. "Round 5" below is current, then "Round 4" and "Round 3"; where
+older sections differ, the newer governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
 
 Files, all under `src/tradebot/` unless noted:
 
@@ -28,6 +28,17 @@ Files, all under `src/tradebot/` unless noted:
 shared modules are kept above the new code because `engine.py` (T-0003's) still imports them.
 T-0003 also changes the panel line, `pyproject.toml`, `uv.lock` and `README.md`, so whichever PR
 merges second has small conflicts.
+
+## Round 5: fix for the fourth verdict
+
+The fixed-precision Decimal sum rejected `(0.6, 0.4, 1e-262144)`, whose exact sum is in range.
+Each probability is now converted from its JSON text (via Decimal) to `fractions.Fraction`, and
+the rational sum is compared with 99/100 and 101/100. Resource bound: a probability or `noul`
+with more than 300,000 decimal places is not used (huge positive values are already outside
+[0, 1]); at about 262,000 places the check took 16 ms, 260 ms in the worst case measured.
+Tests: the reviewer's case, sums exactly at each bound, a tiny value deciding either side of a
+bound, and tiny and huge exponents. This round did not rerun the paid smoke: only the sum and
+the range check changed.
 
 ## Round 4: fixes for the third verdict
 
@@ -146,7 +157,7 @@ they differ (C8.5, C8.6 completion, C5 sizes):
 
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 1,338 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 1,356 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

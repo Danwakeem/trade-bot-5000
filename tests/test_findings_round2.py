@@ -5,6 +5,7 @@ import copy
 import itertools
 import json
 import threading
+import time
 from datetime import UTC, date, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -465,6 +466,50 @@ def test_the_sum_bound_is_exact_to_the_last_place(places, bound, outward):
     assert scores(bound)
     assert scores(around(bound, places, -outward))
     assert not scores(around(bound, places, outward))
+
+
+def scored(up, down, flat):
+    return classify("price", 200, with_up(up, down, flat), identity(JEV)).answer is not None
+
+
+@pytest.mark.parametrize("tiny", ["1e-262144", "7e-262144", "1e-300000", "1e-100", "0e-5"])
+def test_a_tiny_probability_keeps_a_sum_inside_the_range_valid(tiny):
+    """The reviewer's case: (0.6, 0.4, 1e-262144)."""
+    assert scored("0.6", "0.4", tiny)
+
+
+@pytest.mark.parametrize(
+    "up,down,flat",
+    [
+        ("0.61", "0.2", "0.2"),  # exactly 1.01
+        ("0.59", "0.2", "0.2"),  # exactly 0.99
+        ("0.8", "0.21", "0"),
+        ("0.79", "0.2", "0.0"),
+        ("0.6", "0.4", "0.01"),
+    ],
+)
+def test_a_sum_exactly_at_a_bound_is_inside_it(up, down, flat):
+    assert scored(up, down, flat)
+
+
+def test_a_tiny_probability_decides_a_sum_at_a_bound():
+    assert not scored("0.6", "0.41", "1e-262144")  # just above 1.01
+    assert scored("0.59", "0.4", "1e-262144")  # just above 0.99
+    assert scored("0.58", "0.41", "1e-262144")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["1e-300001", "1e-999999999999", "0e-999999999999", "1e999999999999", "1e4300", "2", "-1e-9"],
+)
+def test_a_huge_or_too_small_exponent_is_no_score_and_costs_nothing(value):
+    started = time.perf_counter()
+    assert not scored("0.6", "0.4", value)
+    body = json.loads(news_reply())
+    body["answers"]["material"]["noul"] = "NOUL"
+    raw = json.dumps(body).replace('"NOUL"', value).encode()
+    assert classify("news", 200, raw, identity(JEV)).answer is None
+    assert time.perf_counter() - started < 1
 
 
 def test_an_absurd_exponent_is_refused_without_hanging():

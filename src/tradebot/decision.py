@@ -33,7 +33,8 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import MAX_EMAX, MIN_EMIN, Decimal, Inexact, localcontext
+from decimal import Decimal
+from fractions import Fraction
 from typing import Protocol
 
 from tradebot.clock import Clock, elapsed_ms
@@ -409,8 +410,16 @@ def _number(value) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
+# A resource bound for the exact arithmetic: a probability written to more decimal places
+# than this (1e-999999999 is short text but a gigabyte as a fraction) is not used. A huge
+# positive one is already outside [0, 1].
+MAX_PROBABILITY_PLACES = 300_000
+
+
 def _probability(value) -> bool:
-    return _number(value) and 0 <= value <= 1
+    if not (_number(value) and 0 <= value <= 1):
+        return False
+    return not isinstance(value, Decimal) or value.as_tuple().exponent >= -MAX_PROBABILITY_PLACES
 
 
 # The documented fields of each answer type. An answer with any other is not understood.
@@ -423,22 +432,12 @@ def _answer_of(answer, kind: str) -> bool:
 
 
 # Plan §3.3: the sum is 1 +- 0.01, compared exactly.
-_SUM_LOW, _SUM_HIGH = Decimal("0.99"), Decimal("1.01")
-# Values are already in [0, 1] and a body is at most MAX_BODY bytes, so an exact sum needs
-# no more digits than this unless an exponent is absurd; then the answer is refused.
-_SUM_DIGITS = 4 * MAX_BODY
+_SUM_LOW, _SUM_HIGH = Fraction(99, 100), Fraction(101, 100)
 
 
-def _sums_to_one(values: list[Decimal]) -> bool:
-    """Exact: the context traps any rounding instead of performing it."""
-    with localcontext() as context:
-        context.prec = _SUM_DIGITS
-        context.Emin, context.Emax = MIN_EMIN, MAX_EMAX
-        context.traps[Inexact] = True
-        try:
-            return _SUM_LOW <= sum(values) <= _SUM_HIGH
-        except (Inexact, MemoryError):
-            return False
+def _sums_to_one(values: list) -> bool:
+    """Exact rational arithmetic on the values as written: nothing is ever rounded."""
+    return _SUM_LOW <= sum(Fraction(Decimal(v)) for v in values) <= _SUM_HIGH
 
 
 def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
@@ -449,7 +448,7 @@ def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
         return None
     if not all(_probability(raw[k]) for k in options):
         return None
-    if not _sums_to_one([Decimal(raw[k]) for k in options]):
+    if not _sums_to_one([raw[k] for k in options]):
         return None
     if not isinstance(choice, str) or choice not in raw or raw[choice] != max(raw.values()):
         return None
