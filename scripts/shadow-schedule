@@ -38,6 +38,15 @@ offset() {
   esac
 }
 
+# xml TEXT: escape for an XML text node.
+xml() {
+  local t=$1
+  t=${t//&/'&amp;'}
+  t=${t//</'&lt;'}
+  t=${t//>/'&gt;'}
+  printf '%s' "$t"
+}
+
 # plist LABEL HOUR MINUTE SUBCOMMAND LOGSUFFIX
 plist() {
   local label=$1 hour=$2 minute=$3 sub=$4 suffix=$5 days='' d
@@ -57,11 +66,11 @@ plist() {
     <string>-c</string>
     <string>mkdir -p data/shadow/logs &amp;&amp; PYTHONUNBUFFERED=1 exec scripts/shadow-session $sub &gt;&gt; "data/shadow/logs/\$(date +%F)$suffix.log" 2&gt;&amp;1</string>
   </array>
-  <key>WorkingDirectory</key><string>$repo</string>
+  <key>WorkingDirectory</key><string>$(xml "$repo")</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-    <key>HOME</key><string>$HOME</string>
+    <key>HOME</key><string>$(xml "$HOME")</string>
   </dict>
   <key>StartCalendarInterval</key>
   <array>
@@ -97,12 +106,21 @@ status() {
   done
 }
 
+loaded() { "$launchctl" print "$domain/$1" >/dev/null 2>&1; }
+
+# Unload first; delete a plist only once its job is confirmed unloaded.
 remove() {
-  local l
+  local l failed=0
   for l in "${labels[@]}"; do
     "$launchctl" bootout "$domain/$l" >/dev/null 2>&1 || true
-    rm -f "$agents/$l.plist"
+    if loaded "$l"; then
+      echo "shadow-schedule: $l is still loaded; leaving $agents/$l.plist in place" >&2
+      failed=1
+    else
+      rm -f "$agents/$l.plist"
+    fi
   done
+  [ "$failed" -eq 0 ] || exit 1
   echo "removed"
 }
 

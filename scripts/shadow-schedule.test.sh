@@ -26,7 +26,7 @@ cat >"$TMP/bin/launchctl" <<'EOF'
 echo "$*" >>"$FAKE_LOG"
 case $1 in
   bootstrap) basename "$3" .plist >>"$FAKE_LOADED" ;;
-  bootout) l=${2##*/}; grep -vx "$l" "$FAKE_LOADED" >"$FAKE_LOADED.n" 2>/dev/null; mv "$FAKE_LOADED.n" "$FAKE_LOADED" ;;
+  bootout) [ -n "${FAKE_STUCK:-}" ] && exit 5; l=${2##*/}; grep -vx "$l" "$FAKE_LOADED" >"$FAKE_LOADED.n" 2>/dev/null; mv "$FAKE_LOADED.n" "$FAKE_LOADED" ;;
   print) l=${2##*/}; grep -qx "$l" "$FAKE_LOADED" 2>/dev/null || exit 113; echo "	last exit code = 0" ;;
 esac
 EOF
@@ -81,6 +81,31 @@ run America/Chicago remove
 [ -z "$(ls -A "$A")" ] && ok || bad "plists left after remove"
 run America/Chicago status
 has "$out" "not loaded" && ok || bad "status after remove: $out"
+
+# A job that will not unload: remove fails and keeps its plist.
+run America/Chicago install
+out=$(HOME="$TMP/home" LAUNCHCTL="$TMP/bin/launchctl" TRADEBOT_TZ=America/Chicago \
+  FAKE_LOG="$TMP/calls" FAKE_LOADED="$TMP/loaded" FAKE_STUCK=1 "$SCRIPT" remove 2>&1)
+code=$?
+[ "$code" -eq 1 ] && ok || bad "stuck remove exit $code"
+[ -f "$A/com.tradebot5000.shadow-session.plist" ] && ok || bad "stuck remove deleted the plist"
+has "$out" "still loaded" && ok || bad "stuck remove message: $out"
+has "$out" "removed" && bad "stuck remove claimed success" || ok
+run America/Chicago remove
+
+# Ampersands and angle brackets in HOME and in the checkout path stay valid XML.
+odd="$TMP/a&b<c>"
+mkdir -p "$odd/scripts"
+cp "$SCRIPT" "$odd/scripts/shadow-schedule"
+out=$(HOME="$odd/home" LAUNCHCTL="$TMP/bin/launchctl" TRADEBOT_TZ=America/Chicago \
+  FAKE_LOG="$TMP/calls" FAKE_LOADED="$TMP/loaded" "$odd/scripts/shadow-schedule" install 2>&1)
+code=$?
+[ "$code" -eq 0 ] && ok || bad "odd-path install exit $code: $out"
+if command -v plutil >/dev/null; then
+  plutil -lint "$odd/home/Library/LaunchAgents"/*.plist >/dev/null && ok || bad "odd-path plist lint"
+  wd=$(plutil -extract WorkingDirectory raw "$odd/home/Library/LaunchAgents/com.tradebot5000.shadow-session.plist")
+  [ "$wd" = "$(cd "$odd" && pwd)" ] && ok || bad "odd-path WorkingDirectory: $wd"
+fi
 
 run America/Chicago bogus
 [ "$code" -eq 2 ] && ok || bad "unknown command exit $code"
