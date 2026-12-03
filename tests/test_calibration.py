@@ -696,9 +696,9 @@ def test_m0_passes_the_recorders_gate_is_written_once_and_the_summary_has_no_val
     authorize(tmp_path, smoke=False).require_days([date(2026, 11, 17)])  # now unlocked
     path = tmp_path / "manifest" / "M0.json"
     body = json.loads(path.read_text())["body"]
-    assert set(body) >= {
+    assert set(body) == {
         "plan_commit", "exec_feed", "probe_lines", "panel", "models", "news_entitlement",
-        "thresholds", "b4_no_news", "pin_rule",
+        "thresholds", "b4_no_news",
     }  # fmt: skip
     assert len(body["thresholds"]) == 9
     assert body["models"][PINNED_MODELS[0]]["endpoint_listing"]

@@ -51,6 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         decision_log.close()
     print(f"run {run_id} (FAKE model, FAKE broker) -> {args.log}")
+    print("bar-based fills: NOT the pre-registered simulator (plan §4.5)")
     for (action, reason), n in sorted(counts.items()):
         print(f"{n:5d}  {action:11s} {reason}")
     print("trades by exit:", {t["exit_reason"]: t["n"] for t in trades} or "none")

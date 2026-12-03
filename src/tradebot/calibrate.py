@@ -15,7 +15,6 @@ import math
 import os
 import subprocess
 import sys
-import tempfile
 import threading
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
@@ -38,6 +37,7 @@ from tradebot.decision import (
 from tradebot.gate import GateError, Permit, authorize, load_m0, manifest_hash
 from tradebot.news import Pair, is_news_bar, judgment, plan_news_features
 from tradebot.question import news_request, price_request
+from tradebot.runner import _encode as encode  # the exact bytes shadow mode sends
 from tradebot.shadow import default_data, openrouter_key, require_budget
 from tradebot.strategies import Momentum, choose_threshold
 
@@ -54,10 +54,6 @@ INPUT_USD_PER_TOKEN = {  # §8.4
 }
 ASSUMED_TOKENS = {"price": 600, "news": 300}
 ASSUMED_NEWS_BAR_SHARE = 0.3
-PIN_RULE = (
-    "plan §3.4: the first endpoint entry, in list order, whose tag equals the model's author; "
-    "otherwise the first entry"
-)
 ROOT = Path(__file__).parents[2]
 PLAN = "docs/research/edge-test-plan.md"
 PLAN_COMMIT = "80ec42a"  # v1.2, the plan in force
@@ -75,24 +71,12 @@ class CallLog:
 
     def __init__(self, permit: Permit, model: str):
         self.path = permit.paths.base / "calib" / "calls" / f"{model.replace('/', '__')}.jsonl"
-        permit.require_path(self.path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.records: dict[str, dict] = {}
-        if self.path.exists():
-            text = self.path.read_bytes()
-            whole = text[: text.rfind(b"\n") + 1]
-            if len(whole) != len(text):  # a line cut off by a crash: that call is redone
-                os.truncate(self.path, len(whole))
-            for line in whole.splitlines():
-                record = json.loads(line)
-                self.records[record["key"]] = record
+        self._permit = permit
+        self.records: dict[str, dict] = {r["key"]: r for r in store.read_lines(permit, self.path)}
 
     def add(self, record: dict) -> None:
         record = redact.scrub_value(record)
-        with self.path.open("a") as out:
-            out.write(json.dumps(record, allow_nan=False) + "\n")
-            out.flush()
-            os.fsync(out.fileno())
+        store.append_line(self._permit, self.path, record)
         self.records[record["key"]] = record
 
 
@@ -237,7 +221,7 @@ class ModelRun:
         self.check_identity()
         if self._made % REPROJECT_EVERY == 0:
             self._budget.check()
-        payload = json.dumps(body, allow_nan=False).encode()
+        payload = encode(body)
         for attempt in range(5):
             outcome = self._caller.call(payload)
             if outcome.sent_at is not None:
@@ -496,7 +480,6 @@ def m0_body(
         "exec_feed": lines[-1].split("EXEC_FEED = ")[1].split()[0],
         "probe_lines": lines,
         "panel": list(PINNED_MODELS),
-        "pin_rule": PIN_RULE,
         "models": models,
         "news_entitlement": "yes",  # D-0018, verified 2026-12-03 (task contract)
         "thresholds": thresholds,
@@ -505,17 +488,10 @@ def m0_body(
 
 
 def _write_once(permit: Permit, path: Path, text: str) -> None:
-    """Create `path` atomically; an existing file is never replaced."""
-    permit.require_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_name(path.name + ".partial")
-    partial.write_text(text)
     try:
-        os.link(partial, path)
+        store.write_once(permit, path, text.encode())
     except FileExistsError:
         raise GateError(f"{path.name} already exists; the manifest is append-only") from None
-    finally:
-        partial.unlink()
 
 
 def write_m0(permit: Permit, body: dict) -> str:
@@ -524,10 +500,11 @@ def write_m0(permit: Permit, body: dict) -> str:
     text = json.dumps(document, indent=1, allow_nan=False)
     if redact.scrub(text) != text:
         raise GateError("M0 would contain a credential")
-    with tempfile.TemporaryDirectory(dir=permit.paths.base) as scratch:
-        (Path(scratch) / "manifest").mkdir()
-        (Path(scratch) / "manifest" / "M0.json").write_text(text)
-        load_m0(Path(scratch))
+    # The gate reads only files, so a candidate is written and checked before the real one.
+    candidate = permit.paths.base / "calib" / "candidates" / document["sha256"]
+    if not (candidate / "manifest" / "M0.json").exists():
+        _write_once(permit, candidate / "manifest" / "M0.json", text)
+    load_m0(candidate)
     _write_once(permit, permit.paths.base / "manifest" / "M0.json", text)
     return load_m0(permit.paths.root).sha256
 
