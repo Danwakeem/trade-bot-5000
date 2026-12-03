@@ -80,13 +80,21 @@ Rule per item:
 2. **Precision limit:** removed, and §0's quote validity is unchanged.
    - Alpaca prices are normally ≤ 4 decimal places and < 10^6, so `+ − ×` fit in 50 digits.
    - If `Inexact` is raised outside the rounding points (feature rounding, the `D` conversion, the `S`/`T` cent roundings, the daily fee ceiling, the B1 region, the B2 mean, `float()` for statistics), the run stops with an error and is investigated. Nothing is dropped or changed.
-   - A non-integer size also stops the run rather than invalidating its quote.
+   - (Round 4 also made a non-integer size stop the run. Round 5 replaced that.)
    - Fixtures 25 and 28 involve no inexact operation outside those points, as rechecked in round 3, so they are unchanged.
 3. **Outage timing:** only the commit's return stamp (monotonic, on the bot-clock timeline) decides an outage, by `stamp < σ_i`.
    - The completion entry only records the stamp and may arrive after `σ_i`.
-   - Live mode decides at `σ_i` from its in-process record. Re-simulations read the stamp. A missing entry means an outage.
+   - (Round 4 let live mode decide from its in-process record. Round 5 replaced that.)
    - §1.6, §1.7, step 1.1(a), step 6 and C8.5 match.
    - Fixture 32 adds the case where the commit returns at 10:15:01.499 and the entry is written at 10:15:01.700: not an outage, and the trade proceeds.
+
+
+### Round 5 (after the fourth review failed)
+
+1. **Sizes by value:** sizes and volumes are parsed from JSON text to Decimal. A finite integer value `≥ 0` becomes an `int`, so `125`, `125.0` and `1.25e2` all give 125. Any other value invalidates only that record: a quote is skipped as under §0, and a bar counts as missing (§2). The run continues. Prices are unchanged.
+2. **Outages from the persisted record:** every simulation, readiness evaluation and the final run decides outage status from the persisted completion entry alone. A case is not an outage if and only if the entry exists, is readable and has a commit-return stamp `< σ_i`. A missing or unreadable entry means an outage. The recorder's in-process view at `σ_i` is for logging only.
+   - §1.6, §1.7, step 1.1(a), step 6 and C8.5 match.
+   - Fixture 32 now has three commit cases: stamp after `σ` is an outage; stamp before `σ` with the entry persisted after `σ` is not; stamp before `σ` with the entry lost is an outage.
 
 ## Acceptance criteria
 
