@@ -10,6 +10,7 @@ from sim_helpers import (
     DAY,
     M1,
     SESSION,
+    D,
     answer,
     at,
     case,
@@ -38,8 +39,8 @@ ENTRIES = [100, 101, 997, 2000, 4999, 5000, 5002, 12345, 33333, 199999]  # cents
 CENT = Decimal("0.01")
 
 
-def price(cents: int) -> float:
-    return cents / 100
+def price(cents: int) -> Decimal:
+    return Decimal(cents) / 100
 
 
 def filled(entry: int, spread: int, vol: float):
@@ -61,7 +62,7 @@ def expected_bracket(entry: int, spread: int, vol: float) -> tuple[Decimal, Deci
 
 
 def vol_for(entry: int, distance: float) -> float:
-    return distance / (1.5 * 5**0.5 / 1e4 * price(entry))
+    return distance / (1.5 * 5**0.5 / 1e4 * (entry / 100))
 
 
 @pytest.mark.parametrize("entry", ENTRIES)
@@ -75,12 +76,12 @@ def test_stop_and_target_are_rounded_once_from_exact_values(entry):
     for spread, vol in inputs:
         _, p = filled(entry, spread, vol)
         stop, target = expected_bracket(entry, spread, vol)
-        assert (Decimal(repr(p.stop)), Decimal(repr(p.target))) == (stop, target), (spread, vol)
+        assert (p.stop, p.target) == (stop, target), (spread, vol)
 
 
 def test_the_reviewers_bracket_just_over_ten_cents():
     _, p = filled(5000, 4, vol_for(5000, 0.100000001))
-    assert (p.stop, p.target) == (49.89, 50.11)
+    assert (p.stop, p.target) == (D("49.89"), D("50.11"))
 
 
 @pytest.mark.parametrize("entry", ENTRIES[2:])
@@ -184,6 +185,28 @@ def test_the_comparator_follows_the_exact_log_distances_at_and_near_ties(q):
                 checked += 1
                 ties += above * at_least == (target * n) ** 2
     assert checked > 50 and ties
+
+
+def near_ties():
+    """at_least * above * 10,000 = n^2 - 1 at q = 0.01: ">=" is closer by under 1e-8."""
+    found = []
+    for above in (3, 7, 11, 13):
+        for n in range(10_000, 100_000):
+            at_least, rest = divmod(n * n - 1, 10_000 * above)
+            if rest == 0 and above < at_least <= n:
+                index = int(((n - 1) * Decimal("0.99")).to_integral_value(ROUND_CEILING))
+                if n - at_least <= index < n - above:
+                    found.append((n, above, at_least))
+    return found
+
+
+def test_near_ties_closer_than_any_tolerance_take_at_least():
+    cases = near_ties()
+    assert (16249, 3, 8801) in cases and len(cases) >= 3
+    for n, above, at_least in cases:
+        over, under = n / (100 * above), 100 * at_least / n
+        assert abs(over - under) / over < 1e-8  # a tolerance would call this a tie
+        assert threshold_for(n, above, at_least, 0.01) == Threshold(0.5, strict=False)
 
 
 def test_the_reviewers_near_tie_takes_at_least():

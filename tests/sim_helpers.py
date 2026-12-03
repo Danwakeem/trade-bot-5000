@@ -1,6 +1,7 @@
 """Builders for the synthetic §4.1 cases. All symbols and prices are invented."""
 
 from datetime import date
+from decimal import Decimal
 
 from tradebot.costs import Costs
 from tradebot.sessions import MS, SEC, Session, et_ns
@@ -12,7 +13,16 @@ DAY = date(2026, 11, 17)
 SESSION = Session(DAY)
 M1, M2 = "typesafe/jev-1.14", "cloudflare/clef-flash"
 ABOVE_HALF = Threshold(0.5, strict=True)
-FREE_CAT = Costs(cat_per_share=0.0)
+FREE_CAT = Costs(cat_per_share=Decimal(0))
+
+
+def D(value) -> Decimal:
+    """A test's price or amount, as the decimal it is written as."""
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
+def quote_tick(t, symbol, bid, ask, received=None) -> Tick:
+    return Tick(t, symbol, D(bid), D(ask), received)
 
 
 def at(clock: str) -> int:
@@ -25,11 +35,11 @@ def bar(tau: str) -> int:
 
 
 def tick(clock: str, bid: float, ask: float, symbol: str = "FAKE", **extra) -> Tick:
-    return Tick(at(clock), symbol, bid, ask, **extra)
+    return quote_tick(at(clock), symbol, bid, ask, **extra)
 
 
 def case(tau="10:15:00", symbol="FAKE", bid=49.98, ask=50.02, vol=4.0, quote=None, **extra) -> Case:
-    quote = quote or Tick(at(tau) - 1800 * MS, symbol, bid, ask)
+    quote = quote or quote_tick(at(tau) - 1800 * MS, symbol, bid, ask)
     return Case(DAY, bar(tau), symbol, quote, vol, **extra)
 
 

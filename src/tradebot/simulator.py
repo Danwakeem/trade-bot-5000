@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from tradebot.costs import CENT, ZERO, Costs, ceil_cent, dec, exact, floor_cent
+from tradebot.costs import CENT, ZERO, Costs, ceil_cent, exact, floor_cent, money
 from tradebot.sessions import MS, SEC, Session, is_fresh
 from tradebot.strategies import (
     EQUITY,
@@ -97,31 +97,39 @@ class Position:
     symbol: str
     case: CaseKey
     sigma: int
-    limit: float
+    limit: Decimal
     shares: int
     window_end: int
     vol_1m_bps: float
     quote_spread: Decimal  # of Q_i
     state: str = PENDING
     f: int | None = None
-    entry: float | None = None
-    stop: float | None = None
-    target: float | None = None
+    entry: Decimal | None = None
+    stop: Decimal | None = None
+    target: Decimal | None = None
     fill_quote: Tick | None = None
     reason: str | None = None  # exit or cancel reason
     g: int | None = None  # CLOSING trigger time
     exit_time: int | None = None
-    exit_price: float | None = None
+    exit_price: Decimal | None = None
     exit_quote: Tick | None = None  # exit-reference quote
     close_quote: Tick | None = None  # q_X(close), imputed closes only
     low_quote: Tick | None = None  # lowest bid of the step 3c candidate set
     imputed: bool = False
     fees: Decimal = ZERO
 
+    def __post_init__(self):
+        money(self.limit, "a limit price")
+        money(self.quote_spread, "a spread")
+        money(self.fees, "a position's fees")
+        for value in (self.entry, self.stop, self.target, self.exit_price):
+            if value is not None:
+                money(value, "a position's price")
+
     @property
     @exact
     def cost_basis(self) -> Decimal:
-        return self.shares * dec(self.limit if self.state == PENDING else self.entry)
+        return self.shares * (self.limit if self.state == PENDING else self.entry)
 
     @property
     def duration(self) -> int:
@@ -133,11 +141,9 @@ class Position:
         """§4.3, in dollars: spread, fees and imputation gap, none overlapping."""
 
         def mid(tick: Tick) -> Decimal:
-            return (dec(tick.bid) + dec(tick.ask)) / 2
+            return (tick.bid + tick.ask) / 2
 
-        spread = (dec(self.entry) - mid(self.fill_quote)) + (
-            mid(self.exit_quote) - dec(self.exit_price)
-        )
+        spread = (self.entry - mid(self.fill_quote)) + (mid(self.exit_quote) - self.exit_price)
         gap = mid(self.close_quote) - mid(self.exit_quote) if self.imputed else ZERO
         return {
             "spread": self.shares * spread,
@@ -154,6 +160,10 @@ class Account:
     realized: Decimal = field(default=ZERO, repr=False)  # gross
     fees: Decimal = field(default=ZERO, repr=False)  # unrounded
     halted: bool = False
+
+    def __post_init__(self):
+        money(self.realized, "realized P&L")
+        money(self.fees, "accrued fees")
 
     def live(self) -> list[Position]:
         return [p for p in self.positions if p.state in LIVE]
@@ -455,36 +465,32 @@ class Simulator:
         for position, account in live:  # 2c
             if position.state != OPEN:
                 continue
-            if dec(tick.bid) <= dec(position.stop):
+            if tick.bid <= position.stop:
                 position.reason = "stop"
                 self._close(position, account, x, tick.bid, tick)
-            elif dec(tick.bid) >= dec(position.target):
+            elif tick.bid >= position.target:
                 position.reason = "target"
                 self._close(position, account, x, position.target, tick)
         for position, account in live:  # 2d
-            if (
-                position.state == PENDING
-                and position.sigma <= x
-                and dec(tick.ask) <= dec(position.limit)
-            ):
+            if position.state == PENDING and position.sigma <= x and tick.ask <= position.limit:
                 self._fill(position, account, x, tick)
         self._live[tick.symbol] = [(p, a) for p, a in live if p.state in LIVE]
 
     def _fill(self, position: Position, account: Account, x: int, tick: Tick) -> None:
         price = tick.ask
-        sigma_5 = Decimal(5).sqrt() * dec(position.vol_1m_bps) / 10_000
+        # vol_1m_bps is a float64 feature: it enters as its written decimal (rule C5).
+        sigma_5 = Decimal(5).sqrt() * Decimal(repr(float(position.vol_1m_bps))) / 10_000
         distance = max(  # §4.2, at the context's full precision (rule C5)
-            Decimal("1.5") * sigma_5 * dec(price),
+            Decimal("1.5") * sigma_5 * price,
             2 * position.quote_spread,
             MIN_DISTANCE,
         )
         position.state = OPEN
         position.f = x
         position.entry = price
-        # Rounded once, from the exact values. The float nearest a cent value compares
-        # with quoted prices exactly as the decimals do.
-        position.stop = float(floor_cent(max(dec(price) - distance, CENT)))
-        position.target = float(ceil_cent(dec(price) + distance))
+        # Rounded once, from the exact values; they stay Decimal.
+        position.stop = floor_cent(max(price - distance, CENT))
+        position.target = ceil_cent(price + distance)
         position.fill_quote = position.low_quote = tick
         fee = self.costs.buy_fees(position.shares)
         position.fees += fee
@@ -493,17 +499,17 @@ class Simulator:
         self._schedule(x + TIME_EXIT)
 
     def _close(
-        self, position: Position, account: Account, x: int, price: float, reference: Tick
+        self, position: Position, account: Account, x: int, price: Decimal, reference: Tick
     ) -> None:
         position.state = CLOSED
         position.exit_time = x
         position.exit_price = price
         position.exit_quote = reference
-        proceeds = position.shares * dec(price)  # also on an imputed close (rule C4)
+        proceeds = position.shares * price  # also on an imputed close (rule C4)
         fee = self.costs.sell_fees(position.case[0], position.shares, proceeds)
         position.fees += fee
         account.fees += fee
-        account.realized += position.shares * (dec(price) - dec(position.entry))
+        account.realized += position.shares * (price - position.entry)
         self._exited.add(id(account))
 
     # --- step 3 ----------------------------------------------------------------------
@@ -560,8 +566,8 @@ class Simulator:
             if p.state not in (OPEN, CLOSING):
                 continue
             tick = self._fresh(p.symbol, x)
-            mark = dec(tick.bid) if tick else min(dec(p.stop), dec(self._book[p.symbol].bid))
-            total += p.shares * (mark - dec(p.entry))
+            mark = tick.bid if tick else min(p.stop, self._book[p.symbol].bid)
+            total += p.shares * (mark - p.entry)
         return total
 
     def _step4_daily_loss(self, x: int) -> None:
@@ -631,7 +637,7 @@ class Simulator:
         shares = shares_for(limit)
         if shares == 0:
             return
-        exposure = sum(p.cost_basis for p in held) + shares * dec(limit)
+        exposure = sum(p.cost_basis for p in held) + shares * limit
         if len(held) + 1 > MAX_POSITIONS or exposure > MAX_EXPOSURE:
             return
         window_end = self._by_date[case.session].tau(case.i) + ENTRY_WINDOW
@@ -643,12 +649,12 @@ class Simulator:
             shares,
             window_end,
             case.vol_1m_bps,
-            dec(case.quote.ask) - dec(case.quote.bid),
+            case.quote.ask - case.quote.bid,
         )
         account.positions.append(position)
         self._live.setdefault(case.symbol, []).append((position, account))
         self._window_ends.setdefault(window_end, []).append(position)
         self._schedule(window_end)
         tick = self._fresh(case.symbol, x)
-        if tick is not None and dec(tick.ask) <= dec(limit):
+        if tick is not None and tick.ask <= limit:
             self._fill(position, account, x, tick)

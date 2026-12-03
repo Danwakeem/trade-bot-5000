@@ -7,13 +7,13 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import ROUND_FLOOR, Decimal
+from decimal import Decimal
 from fractions import Fraction
 from typing import Protocol
 
 import numpy as np
 
-from tradebot.costs import ZERO, Costs, ceil_cent, dec, exact
+from tradebot.costs import ZERO, Costs, ceil_cent, exact, money
 from tradebot.support import QuoteBook
 
 NO_NEWS, WITH_NEWS = "no_news", "news"  # price-call variants
@@ -28,8 +28,8 @@ B2_TRIES = 10_000
 
 
 @exact
-def shares_for(price: float) -> int:
-    return int((POSITION_CAP / dec(price)).to_integral_value(rounding=ROUND_FLOOR))
+def shares_for(price: Decimal) -> int:
+    return int(POSITION_CAP // money(price, "a price"))  # the exact floor
 
 
 @dataclass(frozen=True)
@@ -126,8 +126,12 @@ class RandomTrade:
     entry: int
     exit: int
     shares: int
-    ask: float
-    bid: float
+    ask: Decimal
+    bid: Decimal
+
+    def __post_init__(self):
+        money(self.ask, "an entry price")
+        money(self.bid, "an exit price")
 
 
 @dataclass
@@ -162,7 +166,7 @@ def _fits(held: Sequence[RandomTrade], new: RandomTrade) -> bool:
     # The count and the cost only rise at an entry, so those instants are enough.
     for instant in [new.entry] + [p.entry for p in overlapping if p.entry > new.entry]:
         open_then = [p for p in overlapping if p.entry <= instant <= p.exit]
-        cost = new.shares * dec(new.ask) + sum(p.shares * dec(p.ask) for p in open_then)
+        cost = new.shares * new.ask + sum(p.shares * p.ask for p in open_then)
         if len(open_then) + 1 > MAX_POSITIONS or cost > MAX_EXPOSURE:
             return False
     return True
@@ -200,8 +204,8 @@ def daily_pnl(trades: Sequence[RandomTrade], costs: Costs) -> dict[date, Decimal
     gross: dict[date, Decimal] = {}
     fees: dict[date, Decimal] = {}
     for t in trades:
-        gross[t.session] = gross.get(t.session, ZERO) + t.shares * (dec(t.bid) - dec(t.ask))
-        proceeds = t.shares * dec(t.bid)
+        gross[t.session] = gross.get(t.session, ZERO) + t.shares * (t.bid - t.ask)
+        proceeds = t.shares * t.bid
         fee = costs.buy_fees(t.shares) + costs.sell_fees(t.session, t.shares, proceeds)
         fees[t.session] = fees.get(t.session, ZERO) + fee
     return {day: gross[day] - ceil_cent(fees[day]) for day in gross}
@@ -220,8 +224,11 @@ def run_b2(
     max_tries: int = B2_TRIES,
 ) -> B2Result:
     """Replicates are r = 1, 2, ... with default_rng(20261202 + r) (rule C1). A discarded
-    replicate still uses up its r.
+    replicate still uses up its r. `wanted` and `max_tries` may only be lowered (for
+    tests): 1,000 and 10,000 are the plan's hard maximums.
     """
+    if not (0 < wanted <= B2_ACCEPTED and 0 < max_tries <= B2_TRIES):
+        raise ValueError(f"at most {B2_ACCEPTED} accepted and {B2_TRIES} tried (rule C1)")
     ordered = sorted(trades, key=lambda t: (t.session, t.f, t.symbol))
     candidates = [b2_candidates(t, sigmas, flats, cutoff) for t in ordered]
     totals: dict[date, Decimal] = {t.session: ZERO for t in ordered}

@@ -1,9 +1,11 @@
 """Money and the fees of the edge-test plan, §4.3. The spread is not a fee: it is paid by
 the fill prices.
 
-Money is exact: `Decimal`, never rounded by binary floating point. A value is rounded only
-where the plan says so (the stop, the target, a day's fees), and only once. Inexact
-intermediates use a 50-digit, half-even context (plan §4.1 rule C5): see `exact`.
+Prices, sizes and money are `Decimal` from the moment they enter (`money`): a float is
+refused, never converted. Recovering a stored float64 price (rule C5) is the loader's job.
+Features and scores stay float64. A value is rounded only where the plan says so (the stop,
+the target, a day's fees), and only once. Inexact intermediates use a 50-digit, half-even
+context (rule C5): see `exact`.
 
 The CAT per-share rate is recorded by the founder in manifest M2 (§6.2). It has no
 default here: nothing can be simulated for the test without stating it.
@@ -35,38 +37,38 @@ def exact(function):
     return wrapper
 
 
-def dec(value: float | int | str | Decimal) -> Decimal:
-    """The exact decimal a value was written as: a float's shortest form (50.02), not
-    its binary expansion (50.0200000000000031...).
-    """
-    if isinstance(value, Decimal):
-        return value
-    return Decimal(value) if isinstance(value, int | str) else Decimal(repr(float(value)))
+def money(value: Decimal, what: str) -> Decimal:
+    """`value` itself, or a TypeError: the type boundary for prices and money."""
+    if not isinstance(value, Decimal):
+        raise TypeError(f"{what} must be a Decimal, not {type(value).__name__} (rule C5)")
+    return value
 
 
 @exact
 def floor_cent(value: Decimal) -> Decimal:
+    money(value, "a value to round")
     return value.quantize(CENT, rounding=ROUND_FLOOR)
 
 
 @exact
 def ceil_cent(value: Decimal) -> Decimal:
+    money(value, "a value to round")
     return value.quantize(CENT, rounding=ROUND_CEILING)
 
 
 @dataclass(frozen=True)
 class Costs:
-    cat_per_share: Decimal | float | str
+    cat_per_share: Decimal
     # (effective date, rate): a newly published SEC rate applies from its effective date.
     sec_rates: tuple[tuple[date, Decimal], ...] = ((date.min, SEC_RATE),)
 
     def __post_init__(self):
-        if self.cat_per_share is not None:
-            cat = dec(self.cat_per_share)
-            if cat.is_finite() and cat >= 0:
-                object.__setattr__(self, "cat_per_share", cat)
-                return
-        raise ValueError("the CAT per-share rate is required (manifest M2, plan §4.3)")
+        if self.cat_per_share is None:
+            raise ValueError("the CAT per-share rate is required (manifest M2, plan §4.3)")
+        rates = [self.cat_per_share, *(rate for _, rate in self.sec_rates)]
+        for rate in rates:
+            if not (money(rate, "a fee rate").is_finite() and rate >= 0):
+                raise ValueError("fee rates must be finite and not negative")
 
     @exact
     def buy_fees(self, shares: int) -> Decimal:
@@ -75,6 +77,7 @@ class Costs:
     @exact
     def sell_fees(self, day: date, shares: int, proceeds: Decimal) -> Decimal:
         """Unrounded. A strategy's daily total is rounded up to the cent (`ceil_cent`)."""
+        money(proceeds, "sale proceeds")
         sec_rate = max(r for r in self.sec_rates if r[0] <= day)[1]
         taf = min(shares * TAF_PER_SHARE, TAF_MAX)
-        return proceeds * dec(sec_rate) + taf + shares * self.cat_per_share
+        return proceeds * sec_rate + taf + shares * self.cat_per_share

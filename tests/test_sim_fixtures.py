@@ -13,6 +13,7 @@ from sim_helpers import (
     M1,
     M2,
     SESSION,
+    D,
     answer,
     at,
     case,
@@ -21,6 +22,7 @@ from sim_helpers import (
     one,
     only_copy,
     positions,
+    quote_tick,
     simulator,
     tick,
 )
@@ -41,7 +43,7 @@ from tradebot.simulator import (
     Case,
 )
 from tradebot.strategies import NO_NEWS, Completed, b2_candidates
-from tradebot.support import Tick, decidable, news_covered, snapshot_quote
+from tradebot.support import decidable, news_covered, snapshot_quote
 
 ABOVE_LIMIT = tick("10:15:01.000", 50.01, 50.04)  # in force at sigma, not marketable
 
@@ -55,7 +57,7 @@ def filled_at_sigma(*later, **options):
 def test_fixture_01_two_updates_at_one_timestamp_fill_on_the_first():
     later = [tick("10:15:04", 49.99, 50.01), tick("10:15:04", 49.97, 49.99)]
     p = one(simulator([ABOVE_LIMIT, *later], [case()]).run(until=at("10:15:04")))
-    assert (p.state, p.entry, p.f, p.fill_quote) == (OPEN, 50.01, at("10:15:04"), later[0])
+    assert (p.state, p.entry, p.f, p.fill_quote) == (OPEN, D("50.01"), at("10:15:04"), later[0])
 
 
 def test_fixture_02_an_invalid_update_between_valid_ones_is_skipped():
@@ -84,7 +86,7 @@ def test_fixture_03_a_stale_in_force_quote_at_sigma_does_not_fill():
 
 def test_fixture_04_a_stop_update_at_exactly_f_plus_300_wins_over_the_time_exit():
     p = one(filled_at_sigma(tick("10:20:01.500", 49.94, 49.96)).run())
-    assert (p.state, p.reason, p.exit_price, p.g) == (CLOSED, "stop", 49.94, None)
+    assert (p.state, p.reason, p.exit_price, p.g) == (CLOSED, "stop", D("49.94"), None)
 
 
 def test_fixture_05_no_fresh_quote_at_the_time_exit_then_one_later():
@@ -92,14 +94,19 @@ def test_fixture_05_no_fresh_quote_at_the_time_exit_then_one_later():
     p = one(sim.run(until=at("10:20:01.500")))
     assert (p.state, p.reason, p.g) == (CLOSING, "time", at("10:20:01.500"))
     p = one(sim.run())
-    assert (p.state, p.reason, p.exit_price, p.exit_time) == (CLOSED, "time", 49.99, at("10:22:00"))
+    assert (p.state, p.reason, p.exit_price, p.exit_time) == (
+        CLOSED,
+        "time",
+        D("49.99"),
+        at("10:22:00"),
+    )
 
 
 def test_fixture_06_no_quote_until_the_close_is_an_imputed_valuation():
     sim = filled_at_sigma(tick("10:17:00", 49.97, 49.99), tick("10:18:00", 50.01, 50.03))
     p = one(sim.run())
     assert (p.state, p.imputed, p.reason) == (CLOSED, True, "time")
-    assert (p.exit_price, p.exit_time, p.duration) == (49.97, SESSION.close, 300 * 1000 * MS)
+    assert (p.exit_price, p.exit_time, p.duration) == (D("49.97"), SESSION.close, 300 * 1000 * MS)
     assert p.exit_quote.t == at("10:17:00")
     assert p.close_quote.t == at("10:18:00")
     assert p.cost_parts()["imputation_gap"] == 39 * Decimal("0.04")
@@ -112,7 +119,7 @@ def test_fixture_07_a_closing_position_keeps_its_reason_at_the_flat_time():
     assert (p.state, p.reason, p.g) == (CLOSING, "time", at("15:54:01.500"))
     sim = simulator([tick("15:49:01", 50.00, 50.02), tick("15:55:00", 49.99, 50.01)], [late])
     p = one(sim.run())
-    assert (p.state, p.reason, p.exit_price) == (CLOSED, "time", 49.99)
+    assert (p.state, p.reason, p.exit_price) == (CLOSED, "time", D("49.99"))
 
 
 def test_fixture_07_a_closing_position_keeps_its_reason_when_the_halt_arrives():
@@ -124,7 +131,7 @@ def test_fixture_07_a_closing_position_keeps_its_reason_when_the_halt_arrives():
     assert account.halted
     assert (p.state, p.reason, p.g) == (CLOSING, "time", at("10:20:01.500"))
     p = one(sim.run())
-    assert (p.state, p.reason, p.exit_price) == (CLOSED, "time", 49.99)
+    assert (p.state, p.reason, p.exit_price) == (CLOSED, "time", D("49.99"))
 
 
 def test_fixture_08_a_halt_and_a_submission_at_the_same_boundary():
@@ -214,7 +221,7 @@ def test_fixture_14_a_late_received_quote_at_tau_is_not_the_snapshot_quote():
     quote = snapshot_quote([early, late], "FAKE", tau, kappa)
     assert quote == early
     p = one(simulator([early, late], [case(quote=quote)]).run())
-    assert (p.limit, p.shares) == (50.02, 39)
+    assert (p.limit, p.shares) == (D("50.02"), 39)
 
 
 @pytest.mark.parametrize("bid,state", [(49.99, OPEN), (49.90, CLOSED)])
@@ -227,10 +234,10 @@ def test_fixture_15_the_second_update_sees_the_position_the_first_one_opened(bid
         tick("10:15:10", bid, 50.20),
     ]
     p = one(simulator(ticks, [subject]).run(until=at("10:15:10")))
-    assert (p.entry, p.stop, p.target, p.f) == (50.00, 49.92, 50.08, at("10:15:10"))
+    assert (p.entry, p.stop, p.target, p.f) == (D("50.00"), D("49.92"), D("50.08"), at("10:15:10"))
     assert p.state == state
     if state == CLOSED:
-        assert (p.reason, p.exit_price, p.exit_time) == ("stop", 49.90, at("10:15:10"))
+        assert (p.reason, p.exit_price, p.exit_time) == ("stop", D("49.90"), at("10:15:10"))
 
 
 def test_fixture_16_an_immediate_fill_with_no_further_updates():
@@ -295,12 +302,12 @@ def simulated_counts(number: int):
     days = [Session(DAY.replace(day=17 + n)) for n in range(number)]
     cases, answers, ticks = [], [], []
     for session in days:
-        quote = Tick(et_ns(session.date, "10:14:58"), "FAKE", 49.98, 50.02)
+        quote = quote_tick(et_ns(session.date, "10:14:58"), "FAKE", 49.98, 50.02)
         subject = Case(session.date, 44, "FAKE", quote, 4.0)
         kappa = session.kappa(subject.i)
         cases.append(subject)
         answers.append(Answer(kappa + 600 * MS, kappa, 0, M1, MATCH, 0.9, subject.key, NO_NEWS))
-        ticks.append(Tick(et_ns(session.date, "10:15:01"), "FAKE", 50.00, 50.02))
+        ticks.append(quote_tick(et_ns(session.date, "10:15:01"), "FAKE", 50.00, 50.02))
     result = simulator(ticks, cases, answers, sessions=days).run()
     return {name(): sch.Progress(len(result.completed(M1, name())), number)}
 

@@ -11,12 +11,14 @@ from sim_helpers import (
     M1,
     M2,
     SESSION,
+    D,
     answer,
     at,
     case,
     name,
     one,
     positions,
+    quote_tick,
     simulator,
     tick,
 )
@@ -41,7 +43,7 @@ from tradebot.strategies import (
     choose_threshold,
     run_b2,
 )
-from tradebot.support import QuoteBook, Tick
+from tradebot.support import QuoteBook
 
 # --- 25: halt scope and boundary --------------------------------------------------------
 
@@ -74,7 +76,12 @@ def test_fixture_25_halt_scope_and_boundary():
     accounts = {k[:2]: v for k, v in result.accounts.items()}
     assert not any(v.halted for v in accounts.values())
     first = accounts[("one", b.name)].positions[0]
-    assert (first.shares, first.entry, first.exit_price, first.reason) == (45, 44.43, 44.44, "time")
+    assert (first.shares, first.entry, first.exit_price, first.reason) == (
+        45,
+        D("44.43"),
+        D("44.44"),
+        "time",
+    )
     assert accounts[("one", b.name)].fees == Decimal("0.04119588") + Decimal("0.008775")
     at_risk = accounts[("one", a.name)].positions
     assert {(p.shares, p.entry, p.stop, p.state) for p in at_risk} == {(40, 50.0, 44.0, OPEN)}
@@ -134,7 +141,7 @@ def test_fixture_27_imputed_close_fees():
     ticks = [tick("15:47:10", 49.98, 50.00), tick("15:49:30", 49.97, 49.99)]
     result = simulator(ticks, [subject]).run()
     p = one(result)
-    assert (p.shares, p.entry, p.exit_price, p.imputed) == (40, 50.00, 49.97, True)
+    assert (p.shares, p.entry, p.exit_price, p.imputed) == (40, D("50.00"), D("49.97"), True)
     account = result.accounts[(M1, name(), DAY)]
     assert account.realized == Decimal("-1.20")
     assert account.fees == p.fees == p.cost_parts()["fees"] == Decimal("0.04897528")
@@ -149,7 +156,7 @@ def test_fixture_28_bracket_rounding_from_the_full_precision_distance():
         context.prec = 6  # a caller's context must not matter
         sim = simulator([*entry, tick("10:16:00", 41.89, 41.91)], [subject])
         p = one(sim.run(until=at("10:16:00")))
-    assert (p.entry, p.stop, p.target, p.state) == (41.64, 41.38, 41.90, OPEN)
+    assert (p.entry, p.stop, p.target, p.state) == (D("41.64"), D("41.38"), D("41.90"), OPEN)
     sim = simulator([*entry, tick("10:16:00", 41.39, 41.41)], [subject])
     assert one(sim.run(until=at("10:16:00"))).state == OPEN
     for bid, reason in [(41.38, "stop"), (41.90, "target")]:
@@ -163,8 +170,8 @@ def test_quotes_parsed_as_decimals_compare_exactly():
     subject = case(bid=D("49.98"), ask=D("50.02"))
     for bid, reason in [("49.95", None), ("49.94", "stop"), ("50.10", "target")]:
         ticks = [
-            Tick(at("10:15:01"), "FAKE", D("50.00"), D("50.02")),
-            Tick(at("10:16:00"), "FAKE", D(bid), D(bid) + D("0.02")),
+            quote_tick(at("10:15:01"), "FAKE", D("50.00"), D("50.02")),
+            quote_tick(at("10:16:00"), "FAKE", D(bid), D(bid) + D("0.02")),
         ]
         p = one(simulator(ticks, [subject]).run(until=at("10:16:00")))
         assert (p.shares, p.reason) == (39, reason)
@@ -174,7 +181,7 @@ def test_fixture_29_daily_fee_rounding():
     subject = case(bid=43.28, ask=43.30)
     result = simulator([tick("10:15:01", 43.30, 43.30)], [subject]).run()
     p = one(result)
-    assert (p.shares, p.entry, p.exit_price) == (46, 43.30, 43.30)
+    assert (p.shares, p.entry, p.exit_price) == (46, D("43.30"), D("43.30"))
     account = result.accounts[(M1, name(), DAY)]
     assert account.fees == Decimal("0.04103108") + Decimal("0.00897") == Decimal("0.05000108")
     assert account.net_pnl() == Decimal("-0.06")
@@ -225,7 +232,7 @@ def seeds_used(monkeypatch, outcomes, **options):
     monkeypatch.setattr(strategies.np.random, "default_rng", spy)
     monkeypatch.setattr(strategies, "b2_replicate", lambda *a: next(results))
     book = QuoteBook([])
-    return run_b2([], {}, {}, float("inf"), book, Costs(0), **options), seeds
+    return run_b2([], {}, {}, float("inf"), book, Costs(D(0)), **options), seeds
 
 
 def test_c1_replicates_start_at_one_and_discards_use_up_their_number(monkeypatch):

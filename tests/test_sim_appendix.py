@@ -11,6 +11,7 @@ from sim_helpers import (
     M1,
     M2,
     SESSION,
+    D,
     answer,
     at,
     case,
@@ -19,11 +20,12 @@ from sim_helpers import (
     one,
     only_copy,
     positions,
+    quote_tick,
     simulator,
     tick,
 )
 
-from tradebot.costs import Costs, dec
+from tradebot.costs import Costs
 from tradebot.sessions import SEC
 from tradebot.simulator import CANCELLED, CLOSED, CLOSING, OPEN, PENDING, Case, Copy
 from tradebot.strategies import (
@@ -36,7 +38,6 @@ from tradebot.strategies import (
 )
 from tradebot.support import (
     QuoteBook,
-    Tick,
     execution_coverage,
     news_covered,
     sample_day,
@@ -92,11 +93,11 @@ def a3(ticks=A3_TICKS):
 def test_a3_entry():
     sim = a3()
     p = one(sim.run(until=at("10:15:01.500")))
-    assert (p.state, p.limit, p.shares) == (PENDING, 50.02, 39)
+    assert (p.state, p.limit, p.shares) == (PENDING, D("50.02"), 39)
     assert one(sim.run(until=at("10:15:03"))).state == PENDING
     p = one(sim.run(until=at("10:15:04")))
-    assert (p.state, p.entry, p.shares, p.f) == (OPEN, 50.02, 39, at("10:15:04"))
-    assert (p.stop, p.target) == (49.94, 50.10)
+    assert (p.state, p.entry, p.shares, p.f) == (OPEN, D("50.02"), 39, at("10:15:04"))
+    assert (p.stop, p.target) == (D("49.94"), D("50.10"))
     assert p.f + 300 * SEC == at("10:20:04")
 
 
@@ -114,15 +115,15 @@ def test_a3_double_prime_two_updates_at_one_timestamp(second_bid, state, price):
     subject = case(quote=tick("10:14:59", 50.01, 50.05))  # L = 50.05, D = 0.08
     ticks = [tick("10:15:10", 49.98, 50.00), tick("10:15:10", second_bid, 50.20)]
     p = one(simulator(ticks, [subject]).run(until=at("10:15:10")))
-    assert (p.entry, p.stop, p.target, p.f) == (50.00, 49.92, 50.08, at("10:15:10"))
-    assert (p.state, p.exit_price) == (state, price)
+    assert (p.entry, p.stop, p.target, p.f) == (D("50.00"), D("49.92"), D("50.08"), at("10:15:10"))
+    assert (p.state, p.exit_price) == (state, None if price is None else D(price))
     assert p.fill_quote == ticks[0]
 
 
 def test_a4_stop_and_time_exit_at_the_same_timestamp():
     result = a3(A3_TICKS + A4_TICKS).run()
     p = one(result)
-    assert (p.reason, p.exit_price, p.exit_time) == ("stop", 49.94, at("10:20:04"))
+    assert (p.reason, p.exit_price, p.exit_time) == ("stop", D("49.94"), at("10:20:04"))
     assert p.duration == 300 * SEC
     account = result.accounts[(M1, name(), DAY)]
     assert account.realized == Decimal("-3.12")
@@ -130,7 +131,7 @@ def test_a4_stop_and_time_exit_at_the_same_timestamp():
     sec, taf = Decimal("1947.66") * Decimal("20.6e-6"), 39 * Decimal("0.000195")
     shown = [v.quantize(Decimal("0.00001"), ROUND_HALF_UP) for v in (sec, taf)]
     assert shown == [Decimal("0.04012"), Decimal("0.00761")]
-    assert account.fees == sec + taf == Costs(0).sell_fees(DAY, 39, Decimal("1947.66"))
+    assert account.fees == sec + taf == Costs(D(0)).sell_fees(DAY, 39, Decimal("1947.66"))
     assert account.net_pnl() == Decimal("-3.17")
 
 
@@ -167,14 +168,14 @@ def test_a6_imputed_close_valuation():
     assert one(sim.run(until=at("15:47:01.500"))).state == PENDING
     p = one(sim.run(until=at("15:52:10")))
     assert (p.limit, p.shares, p.entry, p.f) == (50.00, 40, 50.00, at("15:47:10"))
-    assert (p.stop, p.target, p.fill_quote) == (49.90, 50.10, ticks[1])
+    assert (p.stop, p.target, p.fill_quote) == (D("49.90"), D("50.10"), ticks[1])
     assert (p.state, p.reason, p.g) == (CLOSING, "time", at("15:52:10"))
     p = one(sim.run(until=SESSION.flat))
     assert (p.state, p.reason) == (CLOSING, "time")
     result = sim.run()
     p = one(result)
     assert (p.state, p.imputed, p.reason) == (CLOSED, True, "time")
-    assert (p.exit_price, p.exit_time, p.exit_quote) == (49.97, at("16:00"), ticks[2])
+    assert (p.exit_price, p.exit_time, p.exit_quote) == (D("49.97"), at("16:00"), ticks[2])
     assert p.duration == 300 * SEC
     parts = p.cost_parts()
     assert parts["spread"] == 40 * (Decimal("0.01") + Decimal("0.01"))
@@ -218,8 +219,8 @@ def test_a7_b2_exact_duration():
     order = [options.index(s) for s in offers]
     (accepted,) = b2_replicate([trade], [options], book, Offers(order))
     assert (accepted.entry, accepted.exit - accepted.entry) == (at("10:41:01.500"), 300 * SEC)
-    assert (accepted.shares, accepted.ask, accepted.bid) == (39, 50.10, 50.06)
-    assert accepted.shares * (dec(accepted.bid) - dec(accepted.ask)) == Decimal("-1.56")
+    assert (accepted.shares, accepted.ask, accepted.bid) == (39, D("50.10"), D("50.06"))
+    assert accepted.shares * (D(accepted.bid) - D(accepted.ask)) == Decimal("-1.56")
 
 
 # --- A8 ---------------------------------------------------------------------------------
@@ -291,7 +292,7 @@ def a10_in_support(first_record="13:30:00.500", reconnected=None):
         online = SESSION.kappa(i) >= at(first_record)
         covered = reconnected is None or news_covered(SESSION, tau, [(at(reconnected), None)])
         for symbol in symbols:
-            quote = Tick(tau, symbol, 49.98, 50.02)
+            quote = quote_tick(tau, symbol, 49.98, 50.02)
             cases.append(Case(DAY, i, symbol, quote, 4.0, recorded=online, news_covered=covered))
     result = simulator(cases=cases, answers=[], news_entitled=reconnected is not None).run()
     return sum(map(len, result.sigmas.values())), len(cases)

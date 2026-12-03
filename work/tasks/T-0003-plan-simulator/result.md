@@ -22,7 +22,7 @@ Files:
 - `decision.py`: only the `PINNED_MODELS` constant (D-0021)
 - `broker.py`, `engine.py`, `cli.py`: marked as not part of the plan (§4.5)
 - tests: `sim_helpers.py`, `test_sim_fixtures.py` (1–24), `test_sim_v11.py` (25–31),
-  `test_sim_appendix.py`, `test_sim_properties.py`, `test_sim_boundaries.py`
+  `test_sim_appendix.py`, `test_sim_properties.py`, `test_sim_boundaries.py`, `test_sim_types.py`
 - `pyproject.toml`, `uv.lock`: `numpy>=2`; `README.md`
 
 ## Plan v1.1 adoption
@@ -35,11 +35,29 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
 - **C3:** deferred freeze at the next scheduled eligible `κ`, whatever was recorded.
 - **C4:** an imputed close pays SEC, TAF and CAT on the valuation sale.
 - **C5:** `Decimal`, 50 digits, half-even, set by the code itself (`costs.exact`), so a
-  caller's context doesn't matter. Rounding only for `S`, `T` and the day's fees. Price
-  comparisons stay exact when quotes are `Decimal`. Threshold shares are rationals.
+  caller's context doesn't matter. Rounding only for `S`, `T` and the day's fees. Prices
+  must be `Decimal`; floats are refused. Threshold shares are rationals.
 - **C6:** execution quotes are ordered and aged by `t` only.
 - **C7:** replay raises on any news strategy; `replay_copy` builds replay copies.
 - A6 and A10 tests use v1.1's values; the ERRATUM markers and strict xfails are gone.
+
+## Review round 2 (verdict: fail), two blockers fixed
+
+1. **Mixed `Decimal`/float (C5), fixed at the type boundary.** The converting helper `dec` is
+   gone. `costs.money` refuses anything but `Decimal` in `Tick` (so every quote and `Q_i`),
+   `Position` (limit, spread, entry, stop, target, exit, fees), `Account`, `RandomTrade`,
+   `shares_for`, `floor_cent`, `ceil_cent`, fee rates and sale proceeds. Stop and target stay
+   `Decimal`. Features and scores stay float64; `vol_1m_bps` enters the distance as its
+   written decimal. `test_sim_types.py` feeds floats to each entry point and sweeps prices
+   differing by `1e-20` (limit, bracket levels and rounding, imputed reference, loss mark,
+   size floor, locked quote).
+   - **For T-0004 and the wiring:** quotes must be parsed from API text into `Decimal`
+     (`json.loads(..., parse_float=Decimal)`), and stored float64 prices recovered with
+     `Decimal(repr(value))` by the loader. A float now raises `TypeError`.
+2. **B2 caps (C1).** `run_b2` raises on `wanted > 1000` or `max_tries > 10000` (or below 1).
+
+The reviewer also noted the generated comparator sweep alone did not catch a reintroduced
+tolerance; `test_near_ties_closer_than_any_tolerance_take_at_least` adds that family.
 
 ## Review round 1 (verdict: fail), four blockers fixed
 
@@ -55,7 +73,7 @@ oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI:** `uv run pytest`: `353 passed, 1 skipped`. `scripts/ci-local` passes; the
+1. **Tests and CI:** `uv run pytest`: `410 passed, 1 skipped`. `scripts/ci-local` passes; the
    GitHub check is on the PR.
 2. **Fixtures and examples:** fixtures 1–31 and A1, A3–A10 reproduce the plan's outcomes.
    - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the
@@ -93,9 +111,8 @@ none
   call's send or receipt time. The code requires `sent >= κ`, `received > κ` and a snapshot
   record (review blocker 4; step 6 dispatches at `κ`, after step 1). Consider stating it.
 - C5's "parse prices from JSON text into `Decimal`" belongs to the data wiring, which doesn't
-  exist yet. The simulator accepts `Decimal` or float quotes.
-- `run_b2` keeps `wanted` and `max_tries` keyword arguments, defaulting to the plan's 1,000
-  and 10,000, for tests.
+  exist yet.
+- `run_b2`'s `wanted` and `max_tries` can only lower the plan's 1,000 and 10,000 (tests).
 - Inputs are `Case`, `Answer` (already classified per §3.3) and `Tick` objects. T-0004's
   classifier, identity check, features and news-bar flag have to supply them.
 - `support.snapshot_quote`, `decidable` and `news_covered` may duplicate T-0004's logic.

@@ -3,11 +3,12 @@
 These tests use coverage only, never the direction of prices.
 """
 
-import math
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 
+from tradebot.costs import money
 from tradebot.sessions import MINUTE, Session, et_ns, is_fresh
 
 
@@ -17,18 +18,18 @@ class Tick:
 
     t: int
     symbol: str
-    bid: float
-    ask: float
+    bid: Decimal
+    ask: Decimal
     received: int | None = None
+
+    def __post_init__(self):
+        money(self.bid, "a quote's bid")
+        money(self.ask, "a quote's ask")
 
     @property
     def valid(self) -> bool:
-        finite = math.isfinite(self.bid) and math.isfinite(self.ask)
+        finite = self.bid.is_finite() and self.ask.is_finite()
         return finite and self.bid > 0 and self.ask >= self.bid
-
-    @property
-    def mid(self) -> float:
-        return (self.bid + self.ask) / 2
 
 
 class QuoteBook:

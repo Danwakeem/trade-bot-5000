@@ -15,6 +15,7 @@ from sim_helpers import (
     DAY,
     M1,
     SESSION,
+    D,
     answer,
     at,
     case,
@@ -23,12 +24,13 @@ from sim_helpers import (
     one,
     only_copy,
     positions,
+    quote_tick,
     simulator,
     tick,
 )
 
 from tradebot import strategies
-from tradebot.costs import Costs, ceil_cent, dec
+from tradebot.costs import Costs, ceil_cent
 from tradebot.sessions import FRESH, MS, SEC, is_fresh
 from tradebot.simulator import CANCELLED, CLOSED, CLOSING, OPEN, Copy
 from tradebot.strategies import (
@@ -40,7 +42,7 @@ from tradebot.strategies import (
     choose_threshold,
     run_b2,
 )
-from tradebot.support import QuoteBook, Tick, execution_coverage, sample_day
+from tradebot.support import QuoteBook, execution_coverage, sample_day
 
 SYMBOLS = [f"S{n}" for n in range(8)]
 
@@ -59,7 +61,7 @@ def random_world(seed):
         )
         bid = round(prices[symbol] - rng.choice([0.01, 0.02]), 2)
         ask = rng.choice([prices[symbol]] * 8 + [bid - 0.01, 0.0])  # some are invalid
-        ticks.append(Tick(x, symbol, bid, ask))
+        ticks.append(quote_tick(x, symbol, bid, ask))
     # Half the seeds stop quoting early, so positions meet the close unquoted.
     if seed % 2:
         ticks = [t for t in ticks if t.t < start + 8 * 60 * SEC]
@@ -140,7 +142,7 @@ def test_d0006_limits_hold_at_every_event():
                 assert len(live) <= 5
                 assert len({p.symbol for p in live}) == len(live)
                 assert sum(p.cost_basis for p in live) <= 10_000  # exact: no tolerance
-                assert all(p.shares * dec(p.limit) <= 2000 for p in live)
+                assert all(p.shares * D(p.limit) <= 2000 for p in live)
 
 
 def test_nothing_is_open_after_the_flat_time_when_quotes_continue():
@@ -173,7 +175,7 @@ def test_a_halt_cancels_pending_orders_and_closes_open_positions_at_a_fresh_bid(
     sim.run(until=at("10:15:01.500"))
     sim.account(M1, name(), DAY).realized = Decimal("-1000.0")
     opened, waiting = positions(sim.run(until=at("10:16:00")))
-    assert (opened.state, opened.reason, opened.exit_price) == (CLOSED, "halt", 49.99)
+    assert (opened.state, opened.reason, opened.exit_price) == (CLOSED, "halt", D("49.99"))
     assert (waiting.state, waiting.reason) == (CANCELLED, "halt")
 
 
@@ -215,7 +217,7 @@ def test_a_position_stays_open_between_stop_and_target():
     p = one(
         simulator([tick("10:15:01", 50.00, 50.02), tick("10:16:30", 50.12, 50.14)], [case()]).run()
     )
-    assert (p.reason, p.exit_price, p.exit_quote.bid) == ("target", 50.10, 50.12)
+    assert (p.reason, p.exit_price, p.exit_quote.bid) == ("target", D("50.10"), D("50.12"))
 
 
 def test_decision_ties_go_by_symbol_and_news_variant_uses_the_news_answer_on_news_bars():
@@ -248,14 +250,15 @@ def test_threshold_prefers_strict_on_a_tie_and_falls_back_to_at_least():
 
 
 def test_fee_example_and_limits():
-    costs = Costs(cat_per_share=0.0)
+    costs = Costs(D(0))
     assert costs.sell_fees(DAY, 40, Decimal(2000)) == Decimal("0.0412") + Decimal("0.0078")
     assert costs.sell_fees(DAY, 1_000_000, Decimal(0)) == Decimal("9.79")
-    assert Costs("0.001").sell_fees(DAY, 40, Decimal(2000)) == Decimal("0.089")
-    changed = Costs(0.0, sec_rates=((date.min, "20.6e-6"), (date(2027, 1, 1), "30e-6")))
+    assert Costs(D("0.001")).sell_fees(DAY, 40, Decimal(2000)) == Decimal("0.089")
+    rates = ((date.min, D("20.6e-6")), (date(2027, 1, 1), D("30e-6")))
+    changed = Costs(D(0), sec_rates=rates)
     assert changed.sell_fees(date(2026, 12, 31), 0, Decimal(10**6)) == Decimal("20.6")
     assert changed.sell_fees(date(2027, 1, 1), 0, Decimal(10**6)) == Decimal(30)
-    for missing in (None, float("nan"), -1.0):
+    for missing in (None, D("nan"), D(-1)):
         with pytest.raises(ValueError):
             Costs(cat_per_share=missing)
     with pytest.raises(TypeError):
@@ -265,9 +268,9 @@ def test_fee_example_and_limits():
 def test_cat_is_charged_on_both_sides_and_daily_fees_round_up_once():
     cases = [case(symbol="A"), case(symbol="B")]
     ticks = [tick("10:15:01", 50.00, 50.02, s) for s in "AB"]
-    result = simulator(ticks, cases, costs=Costs(cat_per_share="0.001")).run()
+    result = simulator(ticks, cases, costs=Costs(cat_per_share=D("0.001"))).run()
     account = result.accounts[(M1, name(), DAY)]
-    sell = Costs(0).sell_fees(DAY, 39, 39 * Decimal("50.00"))
+    sell = Costs(D(0)).sell_fees(DAY, 39, 39 * Decimal("50.00"))
     assert account.fees == 2 * (sell + 2 * 39 * Decimal("0.001"))
     assert account.net_pnl() == 2 * 39 * Decimal("-0.02") - ceil_cent(account.fees)
 
@@ -285,7 +288,7 @@ def test_spread_fees_and_gap_add_up_to_the_cost_against_mids():
     )
     parts = p.cost_parts()
     at_mids = p.shares * (Decimal("50.02") - Decimal("50.01"))  # close mid - fill mid
-    gross = p.shares * (dec(p.exit_price) - dec(p.entry))
+    gross = p.shares * (D(p.exit_price) - D(p.entry))
     assert gross == at_mids - parts["spread"] - parts["imputation_gap"]
 
 
@@ -306,14 +309,14 @@ def test_execution_coverage_and_sample_day_thresholds():
     taus = [SESSION.tau(i) for i in SESSION.eligible_bars]  # 349: 95% is 332 (331.55)
 
     def book(fresh):
-        ticks = [Tick(t - FRESH, "A", 1.0, 1.1) for t in taus[:fresh]]
-        return QuoteBook([*ticks, Tick(SESSION.flat, "A", 1.0, 1.1)])
+        ticks = [quote_tick(t - FRESH, "A", 1.0, 1.1) for t in taus[:fresh]]
+        return QuoteBook([*ticks, quote_tick(SESSION.flat, "A", 1.0, 1.1)])
 
     def covered(fresh, ok=True):
         return execution_coverage(SESSION, ["A"], book(fresh), {"A": ok})
 
     assert covered(332) and not covered(331) and not covered(349, ok=False)
-    no_flat = QuoteBook([Tick(t, "A", 1.0, 1.1) for t in taus])
+    no_flat = QuoteBook([quote_tick(t, "A", 1.0, 1.1) for t in taus])
     assert not execution_coverage(SESSION, ["A"], no_flat, {"A": True})
     assert sample_day(True, 1745, 3490) and not sample_day(True, 1744, 3490)
     assert not sample_day(False, 3490, 3490)
@@ -326,7 +329,7 @@ def b2_inputs():
     symbols = [f"S{n}" for n in range(7)]
     rng = random.Random(7)
     ticks = [
-        Tick(at("11:00") + n * SEC, s, 50.0 - rng.random(), 50.0 + rng.random())
+        quote_tick(at("11:00") + n * SEC, s, 50.0 - rng.random(), 50.0 + rng.random())
         for n in range(1800)
         for s in symbols
     ]
@@ -342,7 +345,7 @@ def b2_inputs():
 
 def test_b2_replicates_are_reproducible_and_match_count_and_exact_durations():
     trades, sigmas, flats, book = b2_inputs()
-    costs = Costs(0.0)
+    costs = Costs(D(0))
 
     def run(**options):
         cutoff = float("inf")
@@ -386,7 +389,7 @@ def test_b2_discards_a_replicate_with_no_acceptable_candidate():
         flats,
         float("inf"),
         book,
-        Costs(0.0),
+        Costs(D(0)),
         wanted=5,
         max_tries=20,
     )
