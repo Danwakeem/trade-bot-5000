@@ -30,3 +30,4 @@ Facts in these files were checked on the date shown. Re-verify them before relyi
 | [D-0017](D-0017-evaluation-window.md) | Common window after the newest model, plus forward shadow |
 | [D-0018](D-0018-news.md) | Headline judgments as features, tested with and without news |
 | [D-0019](D-0019-agents-may-open-tunnels.md) | Agents may start OpenTunnel tunnels, and remove them after |
+| [D-0020](D-0020-no-project-harness-rules.md) | No project-wide harness permission rules; `AGENTS.md` rules bind by instruction |
