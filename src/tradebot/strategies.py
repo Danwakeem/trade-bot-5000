@@ -44,7 +44,8 @@ def choose_threshold(scores: Sequence[float], q: float = 0.01) -> Threshold | No
     above = float(np.mean(values > theta))
     if above == 0:
         return None if at_least > 10 * q else Threshold(theta, strict=False)
-    strict = abs(math.log(above / q)) <= abs(math.log(at_least / q))
+    over, under = abs(math.log(above / q)), abs(math.log(at_least / q))
+    strict = over < under or math.isclose(over, under)  # a tie goes to ">"
     return Threshold(theta, strict)
 
 

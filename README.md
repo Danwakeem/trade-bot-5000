@@ -2,7 +2,7 @@
 
 A day-trading research bot on [Alpaca](https://docs.alpaca.markets/us/) **paper trading**. It asks fast decision models, reached through [OpenRouter's Decisions API](https://openrouter.ai/docs/guides/features/decisions), whether a stock is likely to rise over the next few minutes. Ordinary code decides whether to trade and enforces the risk limits.
 
-**Status:** an offline replay harness exists (fake model, fake broker, synthetic data). Nothing calls Alpaca or OpenRouter yet, and there are no risk limits or kill switch. The first job is to test whether decision models have any edge at all.
+**Status:** an offline replay harness (fake model, fake broker, synthetic data) and the test plan's offline simulator exist. Nothing calls Alpaca or OpenRouter yet. The D-0006 limits are enforced in the simulator only: nothing places orders, and there is no kill switch. The first job is to test whether decision models have any edge at all.
 
 ## The question
 
@@ -21,7 +21,7 @@ after spread and fees, on data newer than the model? The test plan is written be
 | --- | --- |
 | Market | SPY, QQQ, AAPL, MSFT, NVDA, AMZN, META, GOOGL, TSLA, AMD, regular hours |
 | Speed | one decision per 1-minute bar; order out within 1,500 ms or skip |
-| Models | `typesafe/jev-1.14`, `cloudflare/clef-flash`, `liquid/d1.2`, `perplexity/pplx-decider-v1.3:free`, pinned, no fallback |
+| Models | `typesafe/jev-1.14`, `cloudflare/clef-flash`, `liquid/d1.2`, `perplexity/pplx-decider-v1.2`, pinned, no fallback |
 | Risk | 2% per position, 5 positions, 10% total exposure, 1% daily loss halts trading, long only, kill switch |
 | Spend | OpenRouter key capped at $15/month |
 | Stack | Python 3.13 + uv; dashboard in Vite + React + shadcn/ui on UI SDK |
@@ -65,9 +65,20 @@ With `use_news = true`, a failed, refused or unknown headline judgment means no 
 | `engine.py` | the decision loop, the 1,500 ms budget and the 5 s staleness check |
 | `decision.py` | fail-closed OpenRouter Decisions client; assumptions about the alpha API are marked there |
 | `features.py`, `news.py`, `question.py` | features and question wording (placeholders until the test plan) |
-| `broker.py` | fake broker and its fill rules |
+| `broker.py` | T-0002's fake broker with bar-based fills: **not** used by the test plan (§4.5) |
 | `market.py`, `datasource.py` | Parquet schemas (`bars`, `quotes`, `news`) and the replay data source |
 | `declog.py` | DuckDB decision log |
+
+### The test plan's simulator
+
+[`docs/research/edge-test-plan.md`](docs/research/edge-test-plan.md) §4.1 is implemented, offline, by modules that take recorded or synthetic events as input. There is no command for it yet, and it prints no P&L (plan §6.2). The replay command above does **not** use it.
+
+| Module in `src/tradebot/` | What it holds |
+| --- | --- |
+| `simulator.py` | the event procedure (§4.1): quote fills, stops, targets, exits, daily-loss halt, freezes, limits |
+| `strategies.py` | decision-model and momentum (B3) strategies, the threshold rule, random entries (B2) |
+| `sessions.py`, `support.py`, `costs.py` | timeline, support and sample days (§1.7), fees (§4.3) |
+| `schedule.py` | when M1 is sealed and when the test runs (§6.2, §7.6), as rules over counts |
 
 Recorded data goes in `data/` as `bars.parquet`, `quotes.parquet` and `news.parquet`; there is no recorder yet. The threshold, stop-loss and take-profit values in `tests/fixtures/replay.toml` are placeholders, not decisions. Regenerate the fixtures with `uv run python tests/fixtures/make_fixtures.py`.
 

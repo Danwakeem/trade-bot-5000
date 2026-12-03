@@ -1,4 +1,8 @@
-"""Brokers. Only the fake exists: there is no real broker in this task.
+"""NOT PART OF THE PRE-REGISTERED PLAN. Bar-based fills were not selected (plan §4.5,
+D-0022). Only T-0002's `tradebot replay` harness uses this module; no evaluation, shadow
+or test-plan code may. Fills, exits and limits of the plan are in `simulator.py`.
+
+Brokers. Only the fake exists: there is no real broker in this task.
 
 Fill rules of the fake, from 1-minute bars and deliberately pessimistic:
 - Nothing fills from a bar that started before the order was submitted: its range may
