@@ -36,17 +36,9 @@ TAF_MAX = Decimal("9.79")  # per trade
 
 _ERRORS = [InvalidOperation, DivisionByZero, Overflow]
 MONEY = Context(prec=50, rounding=ROUND_HALF_EVEN, traps=[*_ERRORS, Inexact])
-# Only for the rounding points of rule C5: the cent roundings and the B1/B2 divisions.
+# Only for the rounding regions of rule C5: the cent roundings, B1's computation (not
+# implemented here) and the B2 mean.
 ROUNDING = Context(prec=50, rounding=ROUND_HALF_EVEN, traps=_ERRORS)
-MAX_DIGITS, MAX_PLACES = 20, 10  # a price or size beyond these is invalid
-
-
-def within_limits(value: Decimal) -> bool:
-    """Finite, at most 20 significant digits and 10 decimal places, as written."""
-    if not value.is_finite():
-        return False
-    _, digits, exponent = value.as_tuple()
-    return len(digits) <= MAX_DIGITS and -exponent <= MAX_PLACES
 
 
 def exact(function):
@@ -71,8 +63,8 @@ def size(value: int, what: str = "a share count") -> int:
     """Shares, quote sizes and bar volumes are whole Python ints: not Decimal, float or bool."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"{what} must be an int, not {type(value).__name__} (rule C5)")
-    if value < 0 or value >= 10**MAX_DIGITS:
-        raise ValueError(f"{what} must be a non-negative whole number of at most 20 digits")
+    if value < 0:
+        raise ValueError(f"{what} must not be negative")
     return value
 
 

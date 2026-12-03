@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-from tradebot.costs import money, within_limits
+from tradebot.costs import money
 from tradebot.sessions import MINUTE, Session, et_ns, is_fresh
 
 
@@ -28,8 +28,9 @@ class Tick:
 
     @property
     def valid(self) -> bool:
-        usable = within_limits(self.bid) and within_limits(self.ask)
-        return usable and self.bid > 0 and self.ask >= self.bid
+        # No precision limit: no quote is dropped for it. Inexact arithmetic stops the run.
+        finite = self.bid.is_finite() and self.ask.is_finite()
+        return finite and self.bid > 0 and self.ask >= self.bid
 
 
 class QuoteBook:

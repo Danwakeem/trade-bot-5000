@@ -49,15 +49,17 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
   `S`, `T` from the exact `P_e ∓ D`. `N = int(Decimal("2000") // L)`.
 - **Inexact:** trapped; only the cent roundings and the B2 mean use a rounding context. An
   inexact sum raises `decimal.Inexact` and stops the run.
-- **Validity:** a quote with a price over 20 significant digits or 10 decimal places is invalid.
+- **No precision limit** (the draft's 20-digit / 10-place rule is being removed, per the
+  executive): no quote is dropped for precision; arithmetic that would be inexact raises.
+- **B1** is not implemented; its coming rounding region (half-even, no `Inexact` trap, daily
+  P&L to the cent) conflicts with nothing here.
 - **Support and outage:** support is decided at `κ`; `Case.computed` (bot up at `κ`) and
-  `Case.written_at` (commit return, no default) give the outage condition, fixed at `σ`.
+  `Case.written_at` (the stamp taken when the commit returns, no default; when the completion
+  entry is logged doesn't matter) give the outage condition, fixed at `σ`.
   Outage cases get no submissions and are no B2 candidates.
 - **Eligibility (step 1.1(b)):** the model must have been dispatched at `κ`, and a with-news
   answer needs a news bar outside replay.
 - Fixtures 25, 28 and 32 reproduce exactly; nothing in them had to be adjusted.
-- Because of the digit limit, tests can no longer use prices that differ "beyond float
-  precision"; they now use the finest valid step, `1e-10`.
 
 ## Review round 3 (verdict: fail), fixes
 
@@ -102,7 +104,7 @@ oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI:** `uv run pytest`: `467 passed, 1 skipped`. `scripts/ci-local` passes; the
+1. **Tests and CI:** `uv run pytest`: `465 passed, 1 skipped`. `scripts/ci-local` passes; the
    GitHub check is on the PR.
 2. **Fixtures and examples:** fixtures 1–32 and A1, A3–A10 reproduce the plan's outcomes.
    - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the

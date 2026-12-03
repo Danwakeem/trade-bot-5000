@@ -65,7 +65,9 @@ class Case:
     news_covered: bool = True
     news_bar: bool = False
     computed: bool = True  # False: the bot was down at kappa and dispatched nothing
-    # When the snapshot record's commit returned (None: never). No default (rule C8.5).
+    # The stamp taken (monotonic clock, on the simulator's time scale) when the snapshot
+    # record's commit returned; None: it never did. Only this stamp decides an outage, not
+    # when the completion entry itself was logged. No default (rule C8.5).
     written_at: int | None = field(kw_only=True)
 
     @property

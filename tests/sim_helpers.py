@@ -3,7 +3,7 @@
 from datetime import date
 from decimal import Decimal
 
-from tradebot.costs import Costs, within_limits
+from tradebot.costs import Costs
 from tradebot.sessions import MS, SEC, Session, et_ns
 from tradebot.simulator import MATCH, MISMATCH, Answer, Case, Copy, Simulator
 from tradebot.strategies import NO_NEWS, ModelStrategy, Momentum, Threshold
@@ -21,8 +21,8 @@ def D(value) -> Decimal:
     if isinstance(value, Decimal):
         return value
     out = Decimal(str(value))
-    # Float noise (41.400000000000006) would make a quote silently invalid.
-    assert not (isinstance(value, float) and out.is_finite()) or within_limits(out), value
+    # Float noise (41.400000000000006) is never a price a test means.
+    assert not (isinstance(value, float) and out.is_finite()) or len(out.as_tuple().digits) <= 12
     return out
 
 

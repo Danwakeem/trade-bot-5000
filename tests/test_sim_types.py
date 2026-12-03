@@ -4,7 +4,7 @@ Also the hard caps of rule C1.
 """
 
 from dataclasses import FrozenInstanceError, fields, replace
-from decimal import Decimal
+from decimal import Decimal, Inexact
 
 import numpy as np
 import pytest
@@ -15,8 +15,7 @@ from tradebot.simulator import CLOSED, OPEN, PENDING, Account, Position
 from tradebot.strategies import B2Result, RandomTrade, run_b2, shares_for
 from tradebot.support import QuoteBook, Tick
 
-TICK = Decimal("1e-10")  # the finest step a valid price can have
-EPS = Decimal("1e-20")  # for money only: no valid price carries it
+EPS = Decimal("1e-20")  # far below float64 spacing at these prices
 OK = Decimal("50.00")
 
 
@@ -78,26 +77,24 @@ def test_a_float_size_is_refused(enter):
     ):
         with pytest.raises(TypeError):
             enter(value)
-    for value in (-1, 10**20):
-        with pytest.raises(ValueError):
-            enter(value)
+    with pytest.raises(ValueError):
+        enter(-1)
     enter(39)
 
 
-@pytest.mark.parametrize(
-    "text,valid",
-    [
-        ("50.0000000000", True),
-        ("50.00000000000", False),  # 11 decimal places
-        ("1234567890.1234567890", True),  # 20 significant digits
-        ("12345678901.1234567890", False),
-        ("Infinity", False),
-    ],
-)
-def test_a_price_beyond_the_digit_limits_is_invalid(text, valid):
+@pytest.mark.parametrize("text", ["50.00000000000", "50.0200000000000000000000000001"])
+def test_no_quote_is_dropped_for_its_precision(text):
     price = D(text)
-    assert Tick(0, "FAKE", price, price).valid is valid
-    assert (QuoteBook([Tick(0, "FAKE", price, price)]).at("FAKE", 0) is not None) is valid
+    quote = Tick(0, "FAKE", price, price)
+    assert quote.valid and QuoteBook([quote]).at("FAKE", 0) is quote
+
+
+def test_a_price_too_long_for_exact_arithmetic_stops_the_run():
+    ask = D("50.01" + "0" * 55 + "1")  # more than 50 digits
+    assert Tick(0, "FAKE", ask, ask).valid
+    subject = case()
+    with pytest.raises(Inexact):
+        simulator([Tick(at("10:15:01"), "FAKE", D("50.00"), ask)], [subject]).run()
 
 
 # --- nothing written later can change an order ------------------------------------------
@@ -148,7 +145,7 @@ def test_the_bracket_cannot_be_moved_after_the_fill():
 
 def test_no_fill_ever_goes_above_the_original_limit():
     limit = D("50.02")
-    for ask in [limit + TICK, limit + D("0.01"), limit]:
+    for ask in [limit + EPS, limit + D("0.01"), limit]:
         sim, p = live_order()
         for value in (50.02, float(ask) + 1, ask + 1):
             with pytest.raises((TypeError, AttributeError)):
@@ -185,7 +182,7 @@ def test_no_price_in_a_finished_position_is_a_float():
     assert {type(v) for v in values} == {Decimal}
 
 
-# --- the finest differences a valid price can have -------------------------------------
+# --- values that differ only beyond float precision -------------------------------------
 
 LIMITS = ["12.34", "41.64", "50.02", "199.99", "1999.99"]
 
@@ -201,7 +198,7 @@ def run_ticks(subject, quotes, until=None):
 def test_the_limit_is_exact(limit):
     limit = D(limit)
     subject = case(bid=limit - D("0.04"), ask=limit)
-    for ask, state in [(limit - TICK, OPEN), (limit, OPEN), (limit + TICK, PENDING)]:
+    for ask, state in [(limit - EPS, OPEN), (limit, OPEN), (limit + EPS, PENDING)]:
         p, _ = run_ticks(subject, [("10:15:02", ask - D("0.01"), ask)], "10:15:02")
         assert p.state == state
 
@@ -213,12 +210,12 @@ def test_stop_and_target_are_exact(price):
     subject = case(bid=price - D("0.04"), ask=price, vol=0.0)
     stop, target = price - D("0.08"), price + D("0.08")
     for bid, reason in [
-        (stop - TICK, "stop"),
+        (stop - EPS, "stop"),
         (stop, "stop"),
-        (stop + TICK, None),
-        (target - TICK, None),
+        (stop + EPS, None),
+        (target - EPS, None),
         (target, "target"),
-        (target + TICK, "target"),
+        (target + EPS, "target"),
     ]:
         quotes = [("10:15:01", price - D("0.01"), price), ("10:16:00", bid, bid + D("0.02"))]
         p, _ = run_ticks(subject, quotes, "10:16:00")
@@ -230,9 +227,9 @@ def test_the_bracket_rounds_from_the_exact_entry(price):
     price = D(price)
     subject = case(bid=price - D("0.04"), ask=price + D("0.01"), vol=0.0)  # D = 0.10
     for entry, stop, target in [
-        (price - TICK, price - D("0.11"), price + D("0.10")),
+        (price - EPS, price - D("0.11"), price + D("0.10")),
         (price, price - D("0.10"), price + D("0.10")),
-        (price + TICK, price - D("0.10"), price + D("0.11")),
+        (price + EPS, price - D("0.10"), price + D("0.11")),
     ]:
         p, _ = run_ticks(subject, [("10:15:01", entry - D("0.01"), entry)], "10:15:01.500")
         assert (p.entry, p.stop, p.target) == (entry, stop, target)
@@ -243,7 +240,7 @@ def test_the_imputed_close_takes_the_lowest_bid_and_the_earliest_of_equals(bid):
     bid = D(bid)
     ask = bid + D("0.01")
     subject = case(bid=bid - D("0.01"), ask=ask)
-    for later_bid, chosen in [(bid - TICK, 1), (bid, 0), (D(str(bid)), 0), (bid + TICK, 0)]:
+    for later_bid, chosen in [(bid - EPS, 1), (bid, 0), (D(str(bid)), 0), (bid + EPS, 0)]:
         quotes = [("10:15:01", bid, ask), ("10:18:01", later_bid, ask + D("0.04"))]
         p, ticks = run_ticks(subject, quotes)
         assert p.imputed and p.exit_quote is ticks[chosen]
@@ -255,7 +252,7 @@ def test_the_imputed_close_takes_the_lowest_bid_and_the_earliest_of_equals(bid):
 
 def test_a_locked_quote_is_valid_and_a_barely_crossed_one_is_not():
     assert Tick(0, "FAKE", D("49.97"), D("49.97")).valid
-    assert not Tick(0, "FAKE", D("49.97") + TICK, D("49.97")).valid
+    assert not Tick(0, "FAKE", D("49.97") + EPS, D("49.97")).valid
     assert not Tick(0, "FAKE", D("NaN"), D("49.97")).valid
 
 
@@ -263,10 +260,10 @@ def test_a_locked_quote_is_valid_and_a_barely_crossed_one_is_not():
 def test_the_size_floor_is_exact(shares):
     price = D(2000) / shares
     if 2000 % shares:  # not exact: the largest 10-decimal price that still buys `shares`
-        price = price.quantize(TICK, rounding="ROUND_FLOOR")
+        price = price.quantize(EPS, rounding="ROUND_FLOOR")
         assert shares_for(price) == shares
     else:
-        assert (shares_for(price - TICK), shares_for(price), shares_for(price + TICK)) == (
+        assert (shares_for(price - EPS), shares_for(price), shares_for(price + EPS)) == (
             shares,
             shares,
             shares - 1,
@@ -274,7 +271,7 @@ def test_the_size_floor_is_exact(shares):
 
 
 def test_the_daily_loss_mark_is_exact():
-    for extra, halted in [(-TICK, True), (D(0), True), (TICK, False)]:
+    for extra, halted in [(-EPS, True), (D(0), True), (EPS, False)]:
         subject = case()
         quotes = [Tick(at("10:15:01"), "FAKE", D("50.00"), D("50.02"))]
         quotes.append(Tick(at("10:15:59"), "FAKE", D("49.99") + extra, D("50.03")))
