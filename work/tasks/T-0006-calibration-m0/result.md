@@ -5,21 +5,18 @@ author: worker
 
 ## Summary
 
-**In progress, state at 2026-12-03 19:18Z.** The code is complete, `origin/main` (4d14692, plan v1.2 at 80ec42a) is merged, and the real run is under way. **M0 is not written yet.** There is no PR yet.
+**In progress, state at 2026-12-03 20:15Z.** All calibration calls are complete; the training quote-window download is still running (109 of 283 days at 20:11Z). **M0 is not written yet.** There is no PR yet. The Mac restart stopped both jobs; they were restarted at 19:34Z and resumed without repeating a recorded call.
 
-Run state (counts only):
+23,217 decidable calibration cases and 204 headline pairs. Calls per model, in phases A (no-news), B (headlines), C (with-news):
 
-| Item | State |
-| --- | --- |
-| Bars and news | done: 3,440 units, none failed |
-| Quote windows | 91 of 283 days (all 21 calibration days done), none failed |
-| Calibration cases / headline pairs | 23,217 decidable cases; 204 pairs |
-| `typesafe/jev-1.14` | complete: 26,150 calls; 40 timeouts |
-| `liquid/d1.2` | complete: 26,150 calls; 80 timeouts, 2 HTTP 503 |
-| `perplexity/pplx-decider-v1.2` | 23,353 calls, in phase B; 63 timeouts |
-| `cloudflare/clef-flash` | 19,517 calls, in phase A; 222 timeouts |
-| Reported OpenRouter spend | about $1.05; projected total $1.22 (stop at $4) |
-| Identity failures | none seen |
+| Model | A / B / C | Failures | Identity | Reported cost |
+| --- | --- | --- | --- | --- |
+| `typesafe/jev-1.14` | 23,217 / 204 / 2,729 | 40 timeouts | one, pinned provider | $0.573 |
+| `cloudflare/clef-flash` | 23,217 / 204 / 2,693 | 337 timeouts | one, pinned provider | $0.314 |
+| `liquid/d1.2` | 23,217 / 204 / 2,729 | 80 timeouts, 2 HTTP 503 | one, pinned provider | $0.128 |
+| `perplexity/pplx-decider-v1.2` | 23,217 / 204 / 2,729 | 76 timeouts | one, pinned provider | $0.148 |
+
+Reported spend is $1.163 (timeouts report no cost), against a $4 stop.
 
 ## To finish
 
