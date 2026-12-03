@@ -37,3 +37,5 @@ Facts in these files were checked on the date shown. Re-verify them before relyi
 | [D-0024](D-0024-agents-merge-when-green.md) | Agents merge every PR once CI is green and the reviewer passes it (supersedes the founder-merge part of D-0015) |
 | [D-0025](D-0025-edge-test-plan-defaults.md) | Approve the edge-test plan's 18 defaults (stop and target, thresholds, paper-order gate, run timing, publication) |
 | [D-0026](D-0026-agents-do-the-work.md) | Agents do the work, including work that needs keys (through `scripts/with-keys`); the founder only decides |
+| [D-0027](D-0027-openrouter-cap-20.md) | OpenRouter cap raised to $20 per month (amends D-0008) |
+| [D-0028](D-0028-unattended-monitoring.md) | Unattended shadow sessions: no third-party alerts, a scheduled check after each close |
