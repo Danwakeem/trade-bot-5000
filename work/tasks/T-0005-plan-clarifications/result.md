@@ -58,7 +58,7 @@ Rule per item:
    - `D`'s volatility term is float64, `1.5 * (math.sqrt(5.0) * v / 10000.0) * float(P_e)`. It is converted once with `Decimal(repr(vt))`.
    - `N = int(Decimal("2000") // L)` is exact integer division and never exceeds the limit.
    - Any other inexact Decimal result is a defect and stops the run. The exceptions are the listed rounding points: the cent quantizes of `S` and `T`, the daily fee ceiling, the B1 and B2 divisions and `float()` for statistics.
-   - Prices and sizes with more than 20 significant digits or more than 10 decimal places are invalid. This bound keeps all `+ − ×` exact.
+   - (Round 3 also added a 20-digit / 10-decimal-place price limit. Round 4 removed it.)
    - I re-ran both fixtures with `decimal.Inexact` trapped outside the rounding points:
      - Fixture 28: `repr(vt) = "0.2500000025156"`, `P_e ∓ D = 41.3899999974844 / 41.8900000025156`, so `S = 41.38` and `T = 41.90`.
      - Fixture 25: `repr(vt) = "5.99881136663756"`, so `S = 44.00` and `T = 56.00`, with `N = 40` and `45`. B's fees are 0.049970880 and realized P&L is +0.400029120. The 15:47–15:50 checks give A −2.00 and B −1.599970880. At 15:51:00 A is −1000.00 and halts, and B is −999.999970880 and does not halt. No trap fired.
@@ -68,6 +68,25 @@ Rule per item:
    - Step 6 computes the snapshot, decides support, starts the write and dispatches without waiting for it. Step 7 skips outages.
    - §1.6, §1.7, step 1.1(a), C8.5, fixture 32 (a new late-commit bullet) and A10 agree.
 3. **Code-status claims:** removed from the plan (C8's closing sentence) and from this file. Recorder alignment is tracked in T-0004.
+
+
+### Round 4 (after the third review failed)
+
+1. **B1 rounding region:** the whole B1 computation (§5.2: `A_{s,d}`, `b_1/a_0`, fees, daily P&L) is a listed rounding region. It runs at Decimal precision 50, half-even, with `Inexact` not trapped. Fees round up to the cent, and the daily P&L rounds half-even to the cent at the end. The example uses cent prices: `N = 40`, `P_e = 50.00`, `h = 300 s`, `H_d = 21,238.5 s`, `a_0 = 50.00`, `b_1 = 50.25`, CAT 0.
+   - `A = 28.2505826682675330…`;
+   - gross `0.1412529133413…`;
+   - SEC `0.000584871813…` and TAF `0.000110177272…`, so fees round up to $0.01;
+   - P&L `0.1312529…`, which rounds to **$0.13**. I computed it with Python `decimal` at precision 50.
+2. **Precision limit:** removed, and §0's quote validity is unchanged.
+   - Alpaca prices are normally ≤ 4 decimal places and < 10^6, so `+ − ×` fit in 50 digits.
+   - If `Inexact` is raised outside the rounding points (feature rounding, the `D` conversion, the `S`/`T` cent roundings, the daily fee ceiling, the B1 region, the B2 mean, `float()` for statistics), the run stops with an error and is investigated. Nothing is dropped or changed.
+   - A non-integer size also stops the run rather than invalidating its quote.
+   - Fixtures 25 and 28 involve no inexact operation outside those points, as rechecked in round 3, so they are unchanged.
+3. **Outage timing:** only the commit's return stamp (monotonic, on the bot-clock timeline) decides an outage, by `stamp < σ_i`.
+   - The completion entry only records the stamp and may arrive after `σ_i`.
+   - Live mode decides at `σ_i` from its in-process record. Re-simulations read the stamp. A missing entry means an outage.
+   - §1.6, §1.7, step 1.1(a), step 6 and C8.5 match.
+   - Fixture 32 adds the case where the commit returns at 10:15:01.499 and the entry is written at 10:15:01.700: not an outage, and the trade proceeds.
 
 ## Acceptance criteria
 

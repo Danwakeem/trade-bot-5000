@@ -117,7 +117,7 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 
 ### 1.6 Case timeline (summary of §4.1)
 
-1. At `κ_i` the bot computes the snapshot (features from data meeting the receipt rule, the decidable flag and the news-coverage flag), decides support, and writes the **snapshot record**. If the record is not committed before `σ_i`, the case is an outage (§1.7).
+1. At `κ_i` the bot computes the snapshot (features from data meeting the receipt rule, the decidable flag and the news-coverage flag), decides support, and writes the **snapshot record**. If the record's log commit has not returned before `σ_i`, the case is an outage (§1.7).
 2. It dispatches every active model's price calls by `κ_i + 100 ms`. A call not sent by then is unsent.
 3. Answers count only for a call dispatched at this snapshot, sent in `[κ_i, κ_i + 100 ms]`, received in `(κ_i, σ_i]` and within 1,000 ms of sending (§4.1 step 1.1).
 4. At `σ_i`, all admitted orders are submitted.
@@ -131,7 +131,7 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 
 Support does not depend on any model's dispatch or answer: **an unsent, late, failed or invalid call is always model-local** (that model makes no trade; the case stays in support for everyone). If news entitlement is "no" in M0 (§6.2), condition (c) is dropped.
 
-**Outage (shadow only; §4.1 rule C8.5).** A case is an **outage** if its snapshot record was not durably written before `σ_i`. This includes a bot that was down at `κ_i`, which writes no record at all. Outage status is fixed at `σ_i`. An outage case is excluded for everyone, exactly like a case out of support. **Wherever this plan counts or trades cases "in support"** (§4.1 step 7, §5.3, §7.1, the 50% sample-day rule below, Appendix A10), it means in support at `κ_i` and not an outage.
+**Outage (shadow only; §4.1 rule C8.5).** A case is an **outage** unless the shadow-log commit of its snapshot record returned before `σ_i`. The commit's return stamp alone decides this (§4.1 rule C8.5). A bot that was down at `κ_i` writes no record at all, so its cases are outages. Outage status is fixed at `σ_i`. An outage case is excluded for everyone, exactly like a case out of support. **Wherever this plan counts or trades cases "in support"** (§4.1 step 7, §5.3, §7.1, the 50% sample-day rule below, Appendix A10), it means in support at `κ_i` and not an outage.
 
 **Execution coverage (sample days).** Checked after the session's execution data is downloaded. For **each** of the 10 symbols:
 
@@ -350,7 +350,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 
 1. **Freezes and answer receipts at `x`.** First, apply any **deferred freeze** scheduled for `x` (see below). Then process the responses received at `x`, one at a time in dispatch order. For each response:
    1. **Eligibility first.** A **price response** (a no-news or with-news price call for case `(s, i, d)` with `κ = κ_i`, `σ = σ_i`), with send time `e` and receipt time `r = x`, is **eligible** if and only if all of the following hold:
-      - (a) the case exists at `κ`: step 6 computed its snapshot at `κ` (in shadow; whether the record's write later completes is the separate outage condition of rule C8.5, applied at `σ`); in replay, which writes no record, the case was dispatched by replay's step 6 at `κ`;
+      - (a) the case exists at `κ`: step 6 computed its snapshot at `κ` (in shadow; whether the record's commit returns before `σ` is the separate outage condition of rule C8.5); in replay, which writes no record, the case was dispatched by replay's step 6 at `κ`;
       - (b) the response answers a call that step 6 dispatched at `κ` for this model, case and variant;
       - (c) `κ ≤ e ≤ κ + 100 ms`;
       - (d) `κ < r ≤ σ`. Because step 1 runs before step 6 at the same timestamp, a receipt at exactly `κ` is processed before that case's dispatch and is ineligible. Because step 1 runs before step 7, a receipt at exactly `σ` is eligible and counts at that `σ`'s submissions;
@@ -475,6 +475,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
     - sent 10:15:00.550, received 10:15:01.500 (= `σ`, latency 950 ms): **eligible**. The decision is recorded in step 1 and the order is admitted in step 7 at the same `σ`;
     - sent 10:15:00.520, received 10:15:01.000, but the bot was down at `κ`, computed no snapshot and dispatched nothing: **ineligible** by (a) and (b), no decision, and the case is an outage;
     - the snapshot is computed and the call dispatched at `κ`, the response (sent 10:15:00.520, received 10:15:01.000) is eligible and its decision recorded, but the record's commit returns at 10:15:01.501 (`≥ σ`): at `σ` the case becomes an **outage**, so there is no submission for any strategy, B3 and B4 included;
+    - the commit returns at 10:15:01.499 (stamp before `σ`), but its completion entry is written at 10:15:01.700 (after `σ`): **not an outage**. The case stays in support, the eligible decision trades at `σ` as usual, and a later re-simulation that reads the stamp 10:15:01.499 gives the same result;
     - variant of the first bullet with an identity mismatch: ineligible, so the freeze is deferred to the next scheduled eligible `κ` strictly after 10:15:00.400. That is 10:15:00.500, applied in step 1 before that timestamp's step 6, so model 1 is not dispatched for the 10:15 case.
 
 **Clarifications (version 1.1, normative: C1–C8).** Each rule below closes one implementation choice. They are part of this procedure.
@@ -484,10 +485,10 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 - **C3. Deferred freeze timing (step 1).** A deferred freeze takes effect at the first **scheduled eligible** snapshot time strictly after the receipt: the earliest `κ_j = τ_j + 0.5 s` with `30 ≤ j ≤ i_last`, over all regular sessions on Alpaca's calendar, that is strictly after the receipt time, whether or not a snapshot record is written at `κ_j`. A receipt after the session's last eligible `κ` (or on a non-session day) therefore freezes at 10:01:00.500 of the next regular session. The time therefore depends only on the calendar and the receipt time, never on bot uptime or data.
 - **C4. Fees on an imputed close (step 3c, §4.3).** An imputed close valuation is charged the sell-side fees of a sale of `N` shares at the valuation price: SEC on proceeds `N ×` valuation price, TAF on `N` shares (with its cap) and CAT on `N` shares. They join that day's fee sum before daily rounding and count in the "fees" cost part. Reason: every closed position must eventually be sold, and leaving these fees out would make imputed closes cheaper than real exits, favoring strategies with more of them.
 - **C5. Numeric conventions.**
-  - **Which type holds what.** **Decimal (precision 50):** every bar and quote price (bid, ask, open, high, low, close, VWAP), `L`, `P_e`, exposure, `D`, `S`, `T`, P&L, fees, and B1 and B2 values. **Python `int` (whole shares, exact):** share counts `N` and `N_j`, quote sizes and bar volumes. A size or volume that is not a non-negative integer makes its quote or bar invalid. **float64:** features (§2), including `vol_1m_bps` and the volatility term of `D`, plus model and baseline scores, `θ` and statistics (§7). Nothing else exists.
-  - **Parsing and storage.** API prices and sizes are parsed from the response's JSON text straight into `decimal.Decimal`, and sizes into `int` (for example `json.loads(…, parse_float=Decimal)`, with integer prices converted to `Decimal`). They are stored losslessly, as decimal text or a Parquet/DuckDB `DECIMAL` wide enough for the value, and read back as `Decimal`. A price or size never passes through float on any path that reaches the simulator, sizing, limits, fills, exits, marks, fees, B1 or B2. The live stream and the historical download use the same parser. A float conversion on such a path is a defect. A price or size is invalid, and so is its quote or bar (§0), if its text is not a finite decimal, has more than 20 significant digits or has more than 10 decimal places. No real quote comes close to these limits. With that bound, every sum, difference and product below is exact at precision 50.
+  - **Which type holds what.** **Decimal (precision 50):** every bar and quote price (bid, ask, open, high, low, close, VWAP), `L`, `P_e`, exposure, `D`, `S`, `T`, P&L, fees, and B1 and B2 values. **Python `int` (whole shares, exact):** share counts `N` and `N_j`, quote sizes and bar volumes. A size or volume whose text is not an integer stops the run with an error. **float64:** features (§2), including `vol_1m_bps` and the volatility term of `D`, plus model and baseline scores, `θ` and statistics (§7). Nothing else exists.
+  - **Parsing and storage.** API prices and sizes are parsed from the response's JSON text straight into `decimal.Decimal`, and sizes into `int` (for example `json.loads(…, parse_float=Decimal)`, with integer prices converted to `Decimal`). They are stored losslessly, as decimal text or a Parquet/DuckDB `DECIMAL` wide enough for the value, and read back as `Decimal`. A price or size never passes through float on any path that reaches the simulator, sizing, limits, fills, exits, marks, fees, B1 or B2. The live stream and the historical download use the same parser. A float conversion on such a path is a defect. §0's quote-validity definition is unchanged. No quote is dropped or changed because of its number of digits.
   - **Converting to float64.** Feature code converts Decimal inputs with `float()` (correctly rounded) when it computes a feature. A float64 value enters money only through the `D` rule below.
-  - **Money arithmetic.** It uses `decimal.Decimal` with context precision 50 and `ROUND_HALF_EVEN`. Sums, differences and products of prices, share counts, money and the constants are exact under the bound above. With every input in cents, ten-thousandths or a few more decimal places, no such result needs more than 50 digits. **Any inexact Decimal result is a defect that stops the run (fail closed)**, except at the rounding points listed below and the one float64-to-Decimal conversion of `D`. Implementations trap `decimal.Inexact` outside those points. The `D` conversion is exact text, and the directed cent roundings use `quantize`. Constants are the decimal literals written in this plan: `E = 100000`, SEC `0.0000206` (or a newly published rate as written), TAF `0.000195`, TAF cap `9.79`, the CAT rate exactly as recorded in M2.
+  - **Money arithmetic.** It uses `decimal.Decimal` with context precision 50 and `ROUND_HALF_EVEN`. Alpaca's prices normally have at most 4 decimal places and are below 10^6, so sums, differences and products of prices, share counts, money and the constants fit in 50 digits and are exact. Implementations trap `decimal.Inexact` everywhere outside the rounding points listed below (which include the B1 region) and the one float64-to-Decimal conversion of `D`. **If any operation outside them raises `Inexact` on real data, the run stops with an error and is investigated.** No value is rounded, dropped or changed to continue, so no fill, size or exit can change silently. The `D` conversion is exact text, and the directed cent roundings use `quantize`. Constants are the decimal literals written in this plan: `E = 100000`, SEC `0.0000206` (or a newly published rate as written), TAF `0.000195`, TAF cap `9.79`, the CAT rate exactly as recorded in M2.
   - **Distance `D`, computed once per position at its fill:**
     - The volatility term is float64, in Python, evaluated left to right: `vt = 1.5 * (math.sqrt(5.0) * v / 10000.0) * float(P_e)`, where `v` is the rounded float64 `vol_1m_bps` of the case.
     - It is converted to Decimal once, as `Decimal(repr(vt))` (Python's shortest round-trip text). This is the only float-to-money conversion.
@@ -498,7 +499,8 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
     - the one conversion `Decimal(repr(vt))` above;
     - `S = max(P_e − D, 0.01)` rounded toward −∞ to the cent, and `T = P_e + D` rounded toward +∞ to the cent, both from the exact Decimal `P_e ± D`;
     - each account's daily fee sum, rounded toward +∞ to the cent once at the end of the session (for B2, per replicate, before the mean over replicates);
-    - the divisions in B1 (`A_{s,d}`, `b_1/a_0`) and the B2 mean over replicates, rounded half-even at precision 50. These affect reported P&L only, never which trades happen;
+    - **the B1 region:** the whole B1 computation of §5.2, from `A_{s,d}` and `b_1/a_0` through the fees and the daily P&L. Inside it, Decimal runs at precision 50 with `ROUND_HALF_EVEN`, and `Inexact` is not trapped. The fee sum is rounded up to the cent as in §4.3. B1's daily P&L is then rounded **half-even to the cent**, once, at the end. B1 is a benchmark, so it never affects which trades happen;
+    - the B2 mean over replicates, rounded half-even at precision 50;
     - the `float()` conversion for statistics.
 
     Per-trade fees, realized P&L, step 4's day P&L, exposure and marks are never rounded.
@@ -528,10 +530,11 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
   4. **Bar corrections:** shadow does not subscribe to `updatedBars`. The bar used for minute `j` is the first received version of bar `j`, under the receipt rule. History and replay use the historical bars (§1.5).
   5. **Support time and write outage (§1.7):**
      - **At `κ_i`:** step 6 computes the snapshot (features, `Q_i`, flags) from data received by `κ_i`, and decides support then, once. Dispatch uses that snapshot and does not wait for the record to be written.
-     - **What "written" means:** the snapshot record's commit to the shadow log has returned. After the commit returns, the bot reads its clock and appends that completion time as a separate log entry. A start-of-write timestamp does not count.
-     - **At `σ_i`, before step 1:** the case is an **outage** if there is no completion entry or its completion time is `≥ σ_i`. Outage status is then fixed.
+     - **What decides an outage: only the commit's return time.** When the shadow-log commit of the snapshot record returns, the bot takes a stamp from its monotonic clock, on the bot-clock timeline of §0. If that stamp is before `σ_i`, the case is not an outage; otherwise, or if the commit never returns, it is. A start-of-write time counts for nothing.
+     - **The completion entry only records the stamp.** The bot appends the stamp to the log as a separate completion entry. That entry may be written, or arrive, after `σ_i` without changing anything.
+     - **Who decides when:** in live shadow mode, the bot decides at `σ_i`, before step 1, from its own in-process record of whether the commit had returned, and with what stamp. Any later re-simulation of a shadow session (readiness evaluations, the run) reads the stamp from the completion entry. Both apply the same predicate, `stamp < σ_i`, so they agree. A missing completion entry means no stamp, so the case is an outage.
      - **Effect:** an outage case is excluded for everyone. It gets no submissions in step 7, is no B2 candidate and does not count as in support in §1.7 or §7. Model decisions recorded for it are kept as telemetry only.
-     - In replay there is no record and no outage.
+     - In replay (§1.5 sensitivity) there is no record and no outage.
   6. **News calls for a frozen model:** once `Φ_m` has taken effect, the shadow news worker sends no further headline calls for `m`, and pairs still queued for `m` are dropped. This changes nothing that can trade. The January B4-news training-headline calls are history, not the shadow worker, and are unaffected.
   7. **Headline drop time (§2.1):** a pair is sent only if its send time is strictly before `r + 10 min`. A pair unsent at exactly `r + 10 min` is dropped.
   8. **Duplicate JSON keys:** a response body with a duplicate key at any level is unparsable, so it is class 1 (failure, §3.3) and not an identity observation.
@@ -599,6 +602,14 @@ For session `d` and symbol `s`:
 - `H_d = e_1 − e_0`. If a quote is missing or `H_d ≤ 0`, B1 contributes 0 for `(s, d)`, and that is flagged.
 - `A_{s,d} = Σ_n N_n P_e,n h_n / H_d` over `Z`'s completed trades in `s`.
 - P&L = `A_{s,d}(b_1/a_0 − 1)` minus SEC on proceeds `A_{s,d} b_1/a_0`, TAF on `A_{s,d}/a_0` shares, and CAT on both sides, with daily rounding.
+- **Arithmetic** (the B1 rounding region of §4.1 rule C5): Decimal at precision 50 with `ROUND_HALF_EVEN`, `Inexact` not trapped. Durations are exact Decimal seconds. The day's B1 fee sum is rounded up to the cent, and B1's daily P&L is rounded half-even to the cent at the end.
+- **Example** (invented, cent prices, CAT assumed 0): `Z` has one completed trade in `s`, with `N = 40`, `P_e = 50.00` and `h = 300 s`. `e_0` = 10:01:01.500 with `a_0 = 50.00`, and `e_1` = 15:55:00.000 with `b_1 = 50.25`, so `H_d = 21,238.5 s`.
+  - `A = 40 × 50.00 × 300 / 21,238.5 = 28.250582668267533017868493537679214633801822162582` (rounded at 50 digits);
+  - `b_1/a_0 = 1.005`, so gross `= A × 0.005 = 0.14125291334133766508934246768839607316900911081291`;
+  - SEC `= 28.391835581608870682957836005367610706970831273395 × 0.0000206 = 0.000584871812981…`;
+  - TAF `= 0.56501165336535066035736987075358429267603644325164 × 0.000195 = 0.000110177272406…`;
+  - fees `0.000695049085387…` round up to **$0.01**;
+  - P&L `= 0.14125291334… − 0.01 = 0.13125291334…`, rounded half-even to **$0.13**.
 
 B1 has no loss halt. It may hold all ten symbols at once, at small amounts.
 
@@ -998,5 +1009,10 @@ All are below 1,745, so the session is excluded for all strategies, does not cou
   - (g) Rewrites C5's arithmetic. Prices and money are Decimal at precision 50, and share counts are `int`. `D`'s volatility term is float64, converted once with `Decimal(repr(·))`. `N` uses exact integer division. Any other inexact Decimal result stops the run. Fixtures 25 and 28 are re-derived under this rule.
   - (h) Gives support one decision time, `κ_i`. The snapshot write is a separate outage condition, fixed at `σ_i`: no commit before `σ_i` means an outage for everyone. Condition (b) leaves the support list. Step 6, step 7, §1.6, §1.7, C8.5, fixture 32 and A10 now agree.
   - (i) Drops C8's closing statement about the recorder's code; the plan states rules only.
+
+  After the third review (fail), the version also does the following:
+  - (j) Makes the whole B1 computation a listed rounding region: Decimal at precision 50, half-even, `Inexact` not trapped. B1's daily P&L is rounded half-even to the cent. §5.2 adds an example.
+  - (k) Removes the 20-significant-digit and 10-decimal-place price limit, leaving §0's quote validity unchanged. An `Inexact` outside the rounding points now stops the run for investigation; nothing is dropped or changed.
+  - (l) Makes the commit's return stamp the only thing that decides an outage (`stamp < σ_i`). The completion entry only records it and may arrive after `σ_i`. Fixture 32 adds that case.
 
   §12 now follows D-0024: a new version is merged by its assignee after CI and an independent review pass, and that merge commit is its pre-registration; the fresh-data rule for changes made after any result has been seen is unchanged. No founder-set value changed. **No evaluation-window data, evaluation-window shadow snapshot (the T-0004 smoke runs used only pre-window dates), model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.
