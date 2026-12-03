@@ -55,5 +55,4 @@ none
 
 ## Proposals
 
-- **§12 vs D-0024 (founder awareness, no change made).** §12 says each new plan version needs "its own founder merge". D-0024, which is later, says agents merge every PR once CI and the reviewer pass, and the contract follows D-0024. I did not edit §12. Recommendation: the founder confirms that an agent merge of v1.1 counts as its pre-registration, or asks for §12 to be reworded to match D-0024 in a later version.
-- No item required changing a founder-set value, so there are no value-change proposals.
+none. No item required changing a founder-set value. §12 was updated to match D-0024 on the executive's instruction: a new version is merged by its assignee after CI and an independent review pass, and its merge commit is the pre-registration. The fresh-data rule for changes made after any result has been seen is unchanged.
