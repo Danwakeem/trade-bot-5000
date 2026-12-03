@@ -60,7 +60,7 @@ def random_world(seed):
             40.0, round(prices[symbol] + rng.choice([-0.1, -0.02, 0, 0.02, 0.1]), 2)
         )
         bid = round(prices[symbol] - rng.choice([0.01, 0.02]), 2)
-        ask = rng.choice([prices[symbol]] * 8 + [bid - 0.01, 0.0])  # some are invalid
+        ask = rng.choice([prices[symbol]] * 8 + [round(bid - 0.01, 2), 0.0])  # some are invalid
         ticks.append(quote_tick(x, symbol, bid, ask))
     # Half the seeds stop quoting early, so positions meet the close unquoted.
     if seed % 2:
@@ -329,7 +329,9 @@ def b2_inputs():
     symbols = [f"S{n}" for n in range(7)]
     rng = random.Random(7)
     ticks = [
-        quote_tick(at("11:00") + n * SEC, s, 50.0 - rng.random(), 50.0 + rng.random())
+        quote_tick(
+            at("11:00") + n * SEC, s, round(50.0 - rng.random(), 2), round(50.0 + rng.random(), 2)
+        )
         for n in range(1800)
         for s in symbols
     ]

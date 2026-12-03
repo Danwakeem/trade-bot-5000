@@ -1,7 +1,8 @@
 """Fixtures 25-31 of plan version 1.1 (§4.1 rules C1-C7), one test or group per number."""
 
+import math
 from datetime import date
-from decimal import Decimal, localcontext
+from decimal import Decimal, Inexact, localcontext
 
 import numpy as np
 import pytest
@@ -17,6 +18,7 @@ from sim_helpers import (
     case,
     name,
     one,
+    only_copy,
     positions,
     quote_tick,
     simulator,
@@ -28,6 +30,7 @@ from tradebot.costs import Costs, ceil_cent
 from tradebot.sessions import SEC, Session, et_ns
 from tradebot.simulator import (
     CLOSED,
+    MATCH,
     MISMATCH,
     OPEN,
     Answer,
@@ -49,53 +52,53 @@ from tradebot.support import QuoteBook
 
 
 def test_fixture_25_halt_scope_and_boundary():
-    a_symbols = [f"A{n}" for n in range(5)]
-    b_symbols = [f"B{n}" for n in range(5)]
-    early = case("10:15:00", symbol="EARLY", bid=44.41, ask=44.43, vol=0.0)
-    # Q_i's 3.00 spread gives the extreme D = 6.00, so S = 44.00 at 50.00.
+    a_symbols = [f"SYA{n}" for n in range(1, 6)]
+    b_symbols = [f"SYB{n}" for n in range(1, 6)]
+    early = case("10:15:00", symbol="SYB1", bid=44.41, ask=44.43, vol=0.0)
     held = [
-        case("15:46:00", symbol=s, quote=tick("15:45:59", 47.0, 50.0, s), vol=0.0)
+        case("15:46:00", symbol=s, quote=quote_tick(at("15:46:00"), s, "49.99", "50.00"), vol=357.7)
         for s in a_symbols + b_symbols
     ]
     ticks = [
-        tick("10:15:01", 44.42, 44.43, "EARLY"),
-        tick("10:20:00", 44.44, 44.46, "EARLY"),
+        tick("10:15:01", 44.42, 44.43, "SYB1"),
+        tick("10:20:00", 44.44, 44.46, "SYB1"),
     ]
+    seconds = range(at("15:46:01"), at("15:50:57") + 1, SEC)
     for symbol in a_symbols + b_symbols:
-        ticks.append(tick("15:46:01", 49.99, 50.00, symbol))
-        # Fresh, harmless marks at each earlier tau.
-        ticks += [tick(f"15:{m}:59", 49.99, 50.01, symbol) for m in (46, 47, 48, 49)]
-        bid = 44.99 if symbol == "B4" else 45.00
-        ticks.append(tick("15:50:58", bid, 50.01, symbol))
+        ticks += [quote_tick(t, symbol, "49.99", "50.00") for t in seconds]
+        bid = 44.99 if symbol == "SYB5" else 45.00
+        ticks.append(tick("15:50:58", bid, 45.02, symbol))
     answers = [answer(c, model=M1) for c in held if c.symbol in a_symbols]
-    answers += [answer(c, model=M2) for c in [early, *held] if c.symbol not in a_symbols]
+    answers += [answer(c, model=M2) for c in [early, *held] if c.symbol in b_symbols]
     a, b = ModelStrategy(M1, False, ABOVE_HALF), ModelStrategy(M2, False, ABOVE_HALF)
-    copies = [Copy("one", None, (a, b)), Copy("other", None, (b,))]
-    sim = simulator(ticks, [early, *held], answers, copies)
-    result = sim.run(until=at("15:50:59"))
-    accounts = {k[:2]: v for k, v in result.accounts.items()}
-    assert not any(v.halted for v in accounts.values())
-    first = accounts[("one", b.name)].positions[0]
-    assert (first.shares, first.entry, first.exit_price, first.reason) == (
-        45,
-        D("44.43"),
-        D("44.44"),
-        "time",
-    )
-    assert accounts[("one", b.name)].fees == Decimal("0.04119588") + Decimal("0.008775")
-    at_risk = accounts[("one", a.name)].positions
-    assert {(p.shares, p.entry, p.stop, p.state) for p in at_risk} == {(40, 50.0, 44.0, OPEN)}
+    sim = simulator(ticks, [early, *held], answers, [Copy("one", None, (a, b))])
+    result = sim.run(until=at("15:46:01.500"))
+    accounts = [result.accounts[("one", s.name, DAY)] for s in (a, b)]
+    (first, *rest) = accounts[1].positions
+    assert (first.shares, first.entry, first.exit_price) == (45, D("44.43"), D("44.44"))
+    assert (first.reason, accounts[1].fees) == ("time", D("0.04119588") + D("0.008775"))
+    for p in [*accounts[0].positions, *rest]:
+        assert (p.shares, p.entry, p.f) == (40, D("50.00"), at("15:46:01.500"))
+        assert (p.stop, p.target) == (D("44.00"), D("56.00"))
+    assert repr(1.5 * (math.sqrt(5.0) * 357.7 / 10000.0) * 50.0) == "5.99881136663756"
 
-    assert sim.day_pnl(accounts[("one", a.name)], at("15:51:00")) == Decimal("-1000.00")
-    assert sim.day_pnl(accounts[("one", b.name)], at("15:51:00")) == Decimal("-999.99997088")
-    sim.run(until=at("15:51:00"))
-    assert accounts[("one", a.name)].halted
+    for minute in (47, 48, 49, 50):
+        tau = at(f"15:{minute}:00")
+        sim.run(until=tau)
+        assert [sim.day_pnl(x, tau) for x in accounts] == [D("-2.00"), D("-1.59997088")]
+    sim.run(until=at("15:50:59"))
+    assert not any(x.halted for x in accounts)
+    at_risk = accounts[0].live()
+    assert [p.state for x in accounts for p in x.live()] == [OPEN] * 10
+
+    tau = at("15:51:00")
+    assert [sim.day_pnl(x, tau) for x in accounts] == [D("-1000.00"), D("-999.99997088")]
+    sim.run(until=tau)
+    assert [x.halted for x in accounts] == [True, False]
     assert {(p.state, p.reason, p.exit_price, p.exit_time) for p in at_risk} == {
-        (CLOSED, "halt", 45.0, at("15:51:00"))
+        (CLOSED, "halt", D("45.00"), tau)
     }
-    for key in [("one", b.name), ("other", b.name)]:
-        assert not accounts[key].halted
-        assert [p.state for p in accounts[key].live()] == [OPEN] * 5
+    assert [p.state for p in accounts[1].live()] == [OPEN] * 5
 
 
 # --- 26: deferred freeze at a scheduled snapshot ----------------------------------------
@@ -108,7 +111,7 @@ def late_mismatch(subject, received: str) -> Answer:
 
 def test_fixture_26_a_deferred_freeze_ignores_bot_uptime():
     subject = case("10:15:00")
-    offline = [case(f"10:{m}:00", symbol="FAKF", recorded=False) for m in range(16, 20)]
+    offline = [case(f"10:{m}:00", symbol="FAKF", computed=False) for m in range(16, 20)]
     back = case("10:20:00", symbol="FAKF")
     result = simulator(
         cases=[subject, *offline, back],
@@ -150,6 +153,7 @@ def test_fixture_27_imputed_close_fees():
 
 
 def test_fixture_28_bracket_rounding_from_the_full_precision_distance():
+    assert repr(1.5 * (math.sqrt(5.0) * 17.9 / 10000.0) * 41.64) == "0.2500000025156"
     subject = case(bid=41.60, ask=41.64, vol=17.9)
     entry = [tick("10:15:01", 41.62, 41.64)]
     with localcontext() as context:
@@ -160,7 +164,7 @@ def test_fixture_28_bracket_rounding_from_the_full_precision_distance():
     sim = simulator([*entry, tick("10:16:00", 41.39, 41.41)], [subject])
     assert one(sim.run(until=at("10:16:00"))).state == OPEN
     for bid, reason in [(41.38, "stop"), (41.90, "target")]:
-        sim = simulator([*entry, tick("10:16:00", bid, bid + 0.02)], [subject])
+        sim = simulator([*entry, tick("10:16:00", bid, round(bid + 0.02, 2))], [subject])
         assert one(sim.run(until=at("10:16:00"))).reason == reason
 
 
@@ -215,6 +219,93 @@ def test_fixture_31_replay_composition():
         with pytest.raises(ValueError, match="no news strategy"):
             simulator(cases=[subject], copies=[model_copy(M1, ABOVE_HALF, news, None)],
                       replay=True)  # fmt: skip
+
+
+# --- 32: price-response causality -------------------------------------------------------
+
+
+def scenario(sent, received, *, kind=MATCH, score=0.55, **flags):
+    """Model 1's response to the 10:15 case of FAKE, which B3 also signals on."""
+    subject = case(ret_15m_bps=40.0, **flags)
+    given = Answer(
+        at(received), at(sent), 0, M1, kind, score if kind == MATCH else None, subject.key,
+        "no_news",
+    )  # fmt: skip
+    copies = [only_copy(momentum=ABOVE_HALF)]
+    result = simulator(cases=[subject], answers=[given], copies=copies).run()
+    admitted = {s: len(result.positions(M1, s)) for s in (name(), "B3")}
+    return result, admitted, result.telemetry[0][3]
+
+
+@pytest.mark.parametrize("sent,received", [("10:15:00.300", "10:15:00.400"),
+                                           ("10:15:00.500", "10:15:00.500")])  # fmt: skip
+def test_fixture_32_a_response_before_dispatch_is_ineligible(sent, received):
+    result, admitted, eligible = scenario(sent, received)
+    assert not eligible and result.decisions == {} and admitted[name()] == 0
+
+
+def test_fixture_32_a_receipt_at_sigma_trades_at_that_sigma():
+    result, admitted, eligible = scenario("10:15:00.550", "10:15:01.500")
+    (position,) = result.positions(M1, name())
+    assert eligible and position.sigma == at("10:15:01.500")
+
+
+def test_fixture_32_a_bot_down_at_kappa_dispatched_nothing():
+    result, admitted, eligible = scenario("10:15:00.520", "10:15:01.000", computed=False)
+    assert not eligible and result.decisions == {}
+    assert admitted == {name(): 0, "B3": 0} and result.sigmas == {}
+
+
+@pytest.mark.parametrize("written", ["10:15:01.501", "10:15:01.500", None])
+def test_fixture_32_a_late_record_commit_is_an_outage(written):
+    written_at = None if written is None else at(written)
+    result, admitted, eligible = scenario("10:15:00.520", "10:15:01.000", written_at=written_at)
+    assert eligible and list(result.decisions.values()) == [{(M1, "no_news"): 0.55}]
+    assert admitted == {name(): 0, "B3": 0} and result.sigmas == {}
+
+
+def test_a_commit_just_before_sigma_is_not_an_outage():
+    _, admitted, _ = scenario("10:15:00.520", "10:15:01.000", written_at=at("10:15:01.499999999"))
+    assert admitted == {name(): 1, "B3": 1}
+
+
+def test_fixture_32_an_early_mismatch_freezes_before_that_snapshots_dispatch():
+    result, admitted, eligible = scenario("10:15:00.300", "10:15:00.400", kind=MISMATCH)
+    kappa = at("10:15:00.500")
+    assert not eligible and result.freezes == {M1: kappa}
+    assert result.active_at[kappa] == (M2,)
+    assert admitted == {name(): 0, "B3": 0}
+
+
+@pytest.mark.parametrize("change", ["frozen model", "unlisted model", "news variant"])
+def test_only_a_dispatched_call_can_be_answered(change):
+    subject = case()
+    options = {}
+    given = answer(subject, variant="news" if change == "news variant" else "no_news")
+    if change == "frozen model":
+        options["models"] = {M1: "not tested"}
+    if change == "unlisted model":
+        options["models"] = (M2,)
+    result = simulator(cases=[subject], answers=[given], **options).run()
+    assert result.decisions == {} and result.telemetry[0][3] is False
+
+
+# --- inexact results stop the run (rule C5) ----------------------------------------------
+
+
+def test_an_inexact_sum_stops_instead_of_rounding():
+    with pytest.raises(Inexact):
+        Costs(D("1e-60")).sell_fees(DAY, 1, D("1"))
+    sim = simulator([tick("10:15:01", 50.00, 50.02)], [case()])
+    sim.run(until=at("10:15:01.500"))
+    sim.account(M1, name(), DAY).realized = D("1e-60")
+    with pytest.raises(Inexact):
+        sim.run()
+
+
+def test_the_listed_rounding_points_still_round():
+    assert ceil_cent(D("0.05000108")) == D("0.06")
+    assert (D(1) / D(3)).adjusted() == -1  # the caller's own context is untouched
 
 
 # --- rules without a fixture of their own -----------------------------------------------

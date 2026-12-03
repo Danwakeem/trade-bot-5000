@@ -24,6 +24,7 @@ from tradebot.strategies import (
     EQUITY,
     MAX_EXPOSURE,
     MAX_POSITIONS,
+    NO_NEWS,
     Completed,
     ModelStrategy,
     Momentum,
@@ -63,7 +64,9 @@ class Case:
     decidable: bool = True
     news_covered: bool = True
     news_bar: bool = False
-    recorded: bool = True  # False: the bot wrote no snapshot record
+    computed: bool = True  # False: the bot was down at kappa and dispatched nothing
+    # When the snapshot record's commit returned (None: never). No default (rule C8.5).
+    written_at: int | None = field(kw_only=True)
 
     @property
     def key(self) -> CaseKey:
@@ -262,7 +265,8 @@ class Result:
     decisions: dict[CaseKey, dict[tuple[str, str], float]] = field(repr=False)
     telemetry: list[tuple[int, str, str, bool]] = field(repr=False)  # x, model, class, eligible
     active_at: dict[int, tuple[str, ...]] = field(repr=False)  # snapshot time -> models
-    sigmas: dict[tuple[date, str], list[int]] = field(repr=False)  # of in-support cases
+    # sigma of the cases in support and not an outage
+    sigmas: dict[tuple[date, str], list[int]] = field(repr=False)
 
     def cutoff(self, model: str | None) -> float:
         return self.freezes.get(model, math.inf)
@@ -334,7 +338,7 @@ class Simulator:
         self.sigmas: dict[tuple[date, str], list[int]] = {}
 
         self._cases: set[CaseKey] = set()
-        self._recorded: set[CaseKey] = set()  # cases whose calls can be dispatched
+        self._dispatched: dict[CaseKey, Case] = {}  # cases step 6 computes and dispatches
         self._snapshots: dict[int, list[Case]] = {}
         self._submissions: dict[int, list[Case]] = {}
         for case in cases:
@@ -379,8 +383,8 @@ class Simulator:
         if case.key in self._cases:
             raise ValueError("duplicate case")
         self._cases.add(case.key)
-        if not case.recorded and not self.replay:
-            return
+        if not (case.computed or self.replay):
+            return  # nothing computed or dispatched: an outage
         tau, quote = session.tau(case.i), case.quote
         if case.decidable and not (
             quote is not None
@@ -393,15 +397,23 @@ class Simulator:
             and case.vol_1m_bps is not None
         ):
             raise ValueError("a decidable case needs a usable snapshot quote and volatility")
-        self._recorded.add(case.key)
+        self._dispatched[case.key] = case
         self._snapshots.setdefault(session.kappa(case.i), []).append(case)
         self._submissions.setdefault(session.sigma(case.i), []).append(case)
 
     def in_support(self, case: Case) -> bool:
+        """Decided once, at kappa: decidable and news-covered (§1.7)."""
         if self.replay:
             return case.decidable
         news_ok = case.news_covered or not self.news_entitled
-        return case.recorded and case.decidable and news_ok
+        return case.computed and case.decidable and news_ok
+
+    def outage(self, case: Case) -> bool:
+        """Fixed at sigma: the record's commit had not returned before it (rule C8.5)."""
+        if self.replay:
+            return False
+        sigma = self._by_date[case.session].sigma(case.i)
+        return not case.computed or case.written_at is None or case.written_at >= sigma
 
     def account(self, copy: str, strategy: str, day: date) -> Account:
         return self.accounts.setdefault((copy, strategy, day), Account())
@@ -449,21 +461,24 @@ class Simulator:
             self._receive(x, answer)
 
     def _eligible(self, answer: Answer) -> bool:
-        """Step 1.1. A price call is dispatched at step 6 of its case's kappa, so it has
-        no snapshot record, no send before kappa, and no receipt at or before kappa
-        (step 1 of kappa precedes that dispatch).
+        """Step 1.1 (a)-(e). A receipt at exactly kappa precedes that timestamp's dispatch
+        (step 1 before step 6), so it is ineligible; one at exactly sigma is eligible.
         """
         if not 0 <= answer.received - answer.sent <= LATENCY_LIMIT:
             return False
         if not answer.is_price:
             return True
-        if answer.case not in self._recorded:
+        case = self._dispatched.get(answer.case)
+        if case is None:
             return False
+        if answer.variant != NO_NEWS and (self.replay or not case.news_bar):
+            return False  # no with-news call was dispatched for this case
         day, i, _ = answer.case
         session = self._by_date[day]
         kappa = session.kappa(i)
         return (
-            kappa <= answer.sent <= kappa + SEND_LIMIT
+            answer.model in self.active_at.get(kappa, ())  # step 6 dispatched this model
+            and kappa <= answer.sent <= kappa + SEND_LIMIT
             and kappa < answer.received <= session.sigma(i)
         )
 
@@ -530,17 +545,15 @@ class Simulator:
 
     def _fill(self, position: Position, account: Account, x: int, tick: Tick) -> None:
         price = tick.ask
-        # vol_1m_bps is a float64 feature: it enters as its written decimal (rule C5).
-        sigma_5 = Decimal(5).sqrt() * Decimal(repr(float(position.vol_1m_bps))) / 10_000
-        distance = max(  # §4.2, at the context's full precision (rule C5)
-            Decimal("1.5") * sigma_5 * price,
-            2 * position.quote_spread,
-            MIN_DISTANCE,
-        )
+        # Rule C5: the volatility term is float64, left to right, and is converted once.
+        # This is the only float-to-money conversion.
+        v = float(position.vol_1m_bps)
+        vt = 1.5 * (math.sqrt(5.0) * v / 10000.0) * float(price)
+        distance = max(Decimal(repr(vt)), 2 * position.quote_spread, MIN_DISTANCE)  # §4.2
         position.state = OPEN
         position.f = x
         position.entry = price
-        # Rounded once, from the exact values; they stay Decimal.
+        # Rounded once, from the exact P_e -/+ D; they stay Decimal.
         position.stop = floor_cent(max(price - distance, CENT))
         position.target = ceil_cent(price + distance)
         position.fill_quote = position.low_quote = tick
@@ -658,15 +671,13 @@ class Simulator:
         if not cases:
             return
         self.active_at[x] = tuple(m for m, s in self.status.items() if s == ACTIVE)
-        for case in sorted(cases, key=lambda c: c.symbol):
-            if self.in_support(case):
-                sigma = self._by_date[case.session].sigma(case.i)
-                self.sigmas.setdefault((case.session, case.symbol), []).append(sigma)
 
     def _step7_submissions(self, x: int) -> None:
-        cases = [c for c in self._submissions.get(x, ()) if self.in_support(c)]
-        if not cases:
-            return
+        cases = [
+            c for c in self._submissions.get(x, ()) if self.in_support(c) and not self.outage(c)
+        ]
+        for case in sorted(cases, key=lambda c: c.symbol):
+            self.sigmas.setdefault((case.session, case.symbol), []).append(x)
         for copy in self.copies:
             if x >= self.freezes.get(copy.model, math.inf):
                 continue

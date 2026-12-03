@@ -4,8 +4,8 @@ the fill prices.
 Prices, sizes and money are `Decimal` from the moment they enter (`money`): a float is
 refused, never converted. There is no float path for a price or a size (rule C5).
 Features and scores stay float64. A value is rounded only where the plan says so (the stop,
-the target, a day's fees), and only once. Inexact intermediates use a 50-digit, half-even
-context (rule C5): see `exact`.
+the target, a day's fees), and only once. Arithmetic runs at 50 digits with `Inexact`
+trapped (rule C5): an inexact result anywhere but a listed rounding point stops the run.
 
 The CAT per-share rate is recorded by the founder in manifest M2 (§6.2). It has no
 default here: nothing can be simulated for the test without stating it.
@@ -13,7 +13,18 @@ default here: nothing can be simulated for the test without stating it.
 
 from dataclasses import dataclass
 from datetime import date
-from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, localcontext
+from decimal import (
+    ROUND_CEILING,
+    ROUND_FLOOR,
+    ROUND_HALF_EVEN,
+    Context,
+    Decimal,
+    DivisionByZero,
+    Inexact,
+    InvalidOperation,
+    Overflow,
+    localcontext,
+)
 from functools import wraps
 
 ZERO = Decimal(0)
@@ -23,7 +34,19 @@ TAF_PER_SHARE = Decimal("0.000195")
 TAF_MAX = Decimal("9.79")  # per trade
 
 
-MONEY = Context(prec=50, rounding=ROUND_HALF_EVEN)
+_ERRORS = [InvalidOperation, DivisionByZero, Overflow]
+MONEY = Context(prec=50, rounding=ROUND_HALF_EVEN, traps=[*_ERRORS, Inexact])
+# Only for the rounding points of rule C5: the cent roundings and the B1/B2 divisions.
+ROUNDING = Context(prec=50, rounding=ROUND_HALF_EVEN, traps=_ERRORS)
+MAX_DIGITS, MAX_PLACES = 20, 10  # a price or size beyond these is invalid
+
+
+def within_limits(value: Decimal) -> bool:
+    """Finite, at most 20 significant digits and 10 decimal places, as written."""
+    if not value.is_finite():
+        return False
+    _, digits, exponent = value.as_tuple()
+    return len(digits) <= MAX_DIGITS and -exponent <= MAX_PLACES
 
 
 def exact(function):
@@ -44,27 +67,25 @@ def money(value: Decimal, what: str) -> Decimal:
     return value
 
 
-def size(value, what: str = "a share count"):
-    """`value` itself if it is an int or a finite Decimal; floats of any kind are refused.
-    Which of the two sizes must be is not settled yet, so neither is converted.
-    """
-    if isinstance(value, bool) or not isinstance(value, int | Decimal):
-        raise TypeError(f"{what} must be an int or a Decimal, not {type(value).__name__}")
-    if isinstance(value, Decimal) and not value.is_finite():
-        raise TypeError(f"{what} must be finite")
+def size(value: int, what: str = "a share count") -> int:
+    """Shares, quote sizes and bar volumes are whole Python ints: not Decimal, float or bool."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{what} must be an int, not {type(value).__name__} (rule C5)")
+    if value < 0 or value >= 10**MAX_DIGITS:
+        raise ValueError(f"{what} must be a non-negative whole number of at most 20 digits")
     return value
 
 
-@exact
 def floor_cent(value: Decimal) -> Decimal:
     money(value, "a value to round")
-    return value.quantize(CENT, rounding=ROUND_FLOOR)
+    with localcontext(ROUNDING):
+        return value.quantize(CENT, rounding=ROUND_FLOOR)
 
 
-@exact
 def ceil_cent(value: Decimal) -> Decimal:
     money(value, "a value to round")
-    return value.quantize(CENT, rounding=ROUND_CEILING)
+    with localcontext(ROUNDING):
+        return value.quantize(CENT, rounding=ROUND_CEILING)
 
 
 @dataclass(frozen=True)

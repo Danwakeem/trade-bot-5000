@@ -303,7 +303,7 @@ def simulated_counts(number: int):
     cases, answers, ticks = [], [], []
     for session in days:
         quote = quote_tick(et_ns(session.date, "10:14:58"), "FAKE", 49.98, 50.02)
-        subject = Case(session.date, 44, "FAKE", quote, 4.0)
+        subject = Case(session.date, 44, "FAKE", quote, 4.0, written_at=session.kappa(44) + 1)
         kappa = session.kappa(subject.i)
         cases.append(subject)
         answers.append(Answer(kappa + 600 * MS, kappa, 0, M1, MATCH, 0.9, subject.key, NO_NEWS))

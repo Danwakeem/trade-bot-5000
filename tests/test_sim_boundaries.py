@@ -3,6 +3,7 @@ share the implementation's arithmetic: stop and target levels, the day's fee rou
 the 1% loss limit, the threshold tie rule, and the dispatch / receipt / deadline instants.
 """
 
+import math
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
 
 import pytest
@@ -52,11 +53,11 @@ def filled(entry: int, spread: int, vol: float):
 
 
 def expected_bracket(entry: int, spread: int, vol: float) -> tuple[Decimal, Decimal]:
+    p = Decimal(entry) / 100
+    vt = 1.5 * (math.sqrt(5.0) * vol / 10000.0) * float(p)  # rule C5, as written
     with localcontext() as context:
         context.prec = 60
-        p = Decimal(entry) / 100
-        by_vol = Decimal("1.5") * Decimal(5).sqrt() * Decimal(repr(vol)) / 10_000 * p
-        d = max(by_vol, 2 * Decimal(spread) / 100, Decimal("0.02"))
+        d = max(Decimal(repr(vt)), 2 * Decimal(spread) / 100, Decimal("0.02"))
         stop = max(p - d, CENT).quantize(CENT, ROUND_FLOOR)
         return stop, (p + d).quantize(CENT, ROUND_CEILING)
 
@@ -272,8 +273,8 @@ def test_headline_calls_need_only_their_latency():
         simulator(answers=[news_answer("09:00:01", "09:00:00")])
 
 
-def test_an_answer_for_a_case_with_no_snapshot_record_is_never_eligible():
-    unrecorded = case(recorded=False)
+def test_an_answer_for_a_case_that_was_never_computed_is_never_eligible():
+    unrecorded = case(computed=False)
     result = simulator(cases=[unrecorded], answers=[answer(unrecorded)]).run()
     assert result.decisions == {} and result.telemetry[0][3] is False
     result = simulator(cases=[], answers=[answer(case())]).run()

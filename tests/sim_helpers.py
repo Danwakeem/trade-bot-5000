@@ -3,7 +3,7 @@
 from datetime import date
 from decimal import Decimal
 
-from tradebot.costs import Costs
+from tradebot.costs import Costs, within_limits
 from tradebot.sessions import MS, SEC, Session, et_ns
 from tradebot.simulator import MATCH, MISMATCH, Answer, Case, Copy, Simulator
 from tradebot.strategies import NO_NEWS, ModelStrategy, Momentum, Threshold
@@ -18,7 +18,12 @@ FREE_CAT = Costs(cat_per_share=Decimal(0))
 
 def D(value) -> Decimal:
     """A test's price or amount, as the decimal it is written as."""
-    return value if isinstance(value, Decimal) else Decimal(str(value))
+    if isinstance(value, Decimal):
+        return value
+    out = Decimal(str(value))
+    # Float noise (41.400000000000006) would make a quote silently invalid.
+    assert not (isinstance(value, float) and out.is_finite()) or within_limits(out), value
+    return out
 
 
 def quote_tick(t, symbol, bid, ask, received=None) -> Tick:
@@ -40,6 +45,7 @@ def tick(clock: str, bid: float, ask: float, symbol: str = "FAKE", **extra) -> T
 
 def case(tau="10:15:00", symbol="FAKE", bid=49.98, ask=50.02, vol=4.0, quote=None, **extra) -> Case:
     quote = quote or quote_tick(at(tau) - 1800 * MS, symbol, bid, ask)
+    extra.setdefault("written_at", at(tau) + 700 * MS if extra.get("computed", True) else None)
     return Case(DAY, bar(tau), symbol, quote, vol, **extra)
 
 

@@ -293,7 +293,9 @@ def a10_in_support(first_record="13:30:00.500", reconnected=None):
         covered = reconnected is None or news_covered(SESSION, tau, [(at(reconnected), None)])
         for symbol in symbols:
             quote = quote_tick(tau, symbol, 49.98, 50.02)
-            cases.append(Case(DAY, i, symbol, quote, 4.0, recorded=online, news_covered=covered))
+            written = SESSION.kappa(i) + 1 if online else None
+            flags = dict(computed=online, news_covered=covered, written_at=written)
+            cases.append(Case(DAY, i, symbol, quote, 4.0, **flags))
     result = simulator(cases=cases, answers=[], news_entitled=reconnected is not None).run()
     return sum(map(len, result.sigmas.values())), len(cases)
 

@@ -6,9 +6,9 @@ author: worker
 ## Summary
 
 The edge-test plan's simulator is implemented offline in new modules, against **plan
-version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `bf5842a`; not merged
+version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `b90b08a`; not merged
 into this branch). It has no CLI and no data wiring. This branch's copy of the plan is still
-v1.0, so PR #11 should merge for the tests' fixture numbers 25–31 to have their source.
+v1.0, so PR #11 should merge for the tests' fixture numbers 25–32 to have their source.
 
 Files:
 
@@ -21,7 +21,7 @@ Files:
   - `schedule.py`: §6.2 M1 sealing and §7.6 stopping, needed by fixtures 18–24
 - `decision.py`: only the `PINNED_MODELS` constant (D-0021)
 - `broker.py`, `engine.py`, `cli.py`: marked as not part of the plan (§4.5)
-- tests: `sim_helpers.py`, `test_sim_fixtures.py` (1–24), `test_sim_v11.py` (25–31),
+- tests: `sim_helpers.py`, `test_sim_fixtures.py` (1–24), `test_sim_v11.py` (25–32),
   `test_sim_appendix.py`, `test_sim_properties.py`, `test_sim_boundaries.py`, `test_sim_types.py`
 - `pyproject.toml`, `uv.lock`: `numpy>=2`; `README.md`
 
@@ -41,6 +41,24 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
 - **C7:** replay raises on any news strategy; `replay_copy` builds replay copies.
 - A6 and A10 tests use v1.1's values; the ERRATUM markers and strict xfails are gone.
 
+## Plan v1.1 C5 rewrite and support timing (`b90b08a`)
+
+- **Types:** share counts are Python `int` (`Decimal`, `bool`, float and NumPy ints are
+  refused); prices and money are `Decimal`. The simulator holds no quote sizes or volumes.
+- **`D`:** the float64 volatility term as written, converted once with `Decimal(repr(vt))`;
+  `S`, `T` from the exact `P_e ∓ D`. `N = int(Decimal("2000") // L)`.
+- **Inexact:** trapped; only the cent roundings and the B2 mean use a rounding context. An
+  inexact sum raises `decimal.Inexact` and stops the run.
+- **Validity:** a quote with a price over 20 significant digits or 10 decimal places is invalid.
+- **Support and outage:** support is decided at `κ`; `Case.computed` (bot up at `κ`) and
+  `Case.written_at` (commit return, no default) give the outage condition, fixed at `σ`.
+  Outage cases get no submissions and are no B2 candidates.
+- **Eligibility (step 1.1(b)):** the model must have been dispatched at `κ`, and a with-news
+  answer needs a news bar outside replay.
+- Fixtures 25, 28 and 32 reproduce exactly; nothing in them had to be adjusted.
+- Because of the digit limit, tests can no longer use prices that differ "beyond float
+  precision"; they now use the finest valid step, `1e-10`.
+
 ## Review round 3 (verdict: fail), fixes
 
 1. **Sizes:** `Position`, `RandomTrade`, `buy_fees` and `sell_fees` refuse floats (including
@@ -51,10 +69,6 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
    `Answer` are frozen. This guards ordinary assignment; Python's `object.__setattr__` can
    still bypass it.
 3. **Stored floats:** the recommendation to recover prices from float64 is removed.
-
-**Held for plan v1.1's C5 rewrite, deliberately unchanged:** whether share counts are `int`
-or `Decimal` (both are accepted now; the simulator produces `int`), and whether inexact
-`Decimal` addition stops the run or rounds (it still rounds at 50 digits).
 
 ## Review round 2 (verdict: fail), two blockers fixed
 
@@ -88,9 +102,9 @@ oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI:** `uv run pytest`: `448 passed, 1 skipped`. `scripts/ci-local` passes; the
+1. **Tests and CI:** `uv run pytest`: `467 passed, 1 skipped`. `scripts/ci-local` passes; the
    GitHub check is on the PR.
-2. **Fixtures and examples:** fixtures 1–31 and A1, A3–A10 reproduce the plan's outcomes.
+2. **Fixtures and examples:** fixtures 1–32 and A1, A3–A10 reproduce the plan's outcomes.
    - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the
      `schedule.py` rules; only 18 takes counts from a real simulation.
    - Fixture 31: the strategies this task implements. B1 and B4-no-news don't exist yet.
@@ -122,13 +136,11 @@ none
 
 ## Limitations and follow-ups
 
-- **Where the code goes beyond v1.1's text:** §4.1 step 1 states no lower bound on a price
-  call's send or receipt time. The code requires `sent >= κ`, `received > κ` and a snapshot
-  record (review blocker 4; step 6 dispatches at `κ`, after step 1). Consider stating it.
 - C5's "parse prices from JSON text into `Decimal`" belongs to the data wiring, which doesn't
   exist yet.
 - `run_b2`'s `wanted` and `max_tries` can only lower the plan's 1,000 and 10,000 (tests).
-- Inputs are `Case`, `Answer` (already classified per §3.3) and `Tick` objects. T-0004's
+- Inputs are `Case` (with `computed` and `written_at`), `Answer` (already classified per §3.3)
+  and `Tick` objects (`Decimal` prices). T-0004's
   classifier, identity check, features and news-bar flag have to supply them.
 - `support.snapshot_quote`, `decidable` and `news_covered` may duplicate T-0004's logic.
 - A2 needs a test against T-0004's news features once merged.

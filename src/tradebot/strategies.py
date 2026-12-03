@@ -7,13 +7,13 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from typing import Protocol
 
 import numpy as np
 
-from tradebot.costs import ZERO, Costs, ceil_cent, exact, money, size
+from tradebot.costs import ROUNDING, ZERO, Costs, ceil_cent, exact, money, size
 from tradebot.support import QuoteBook
 
 NO_NEWS, WITH_NEWS = "no_news", "news"  # price-call variants
@@ -29,7 +29,7 @@ B2_TRIES = 10_000
 
 @exact
 def shares_for(price: Decimal) -> int:
-    return int(POSITION_CAP // money(price, "a price"))  # the exact floor
+    return int(Decimal("2000") // money(price, "a price"))  # the exact integer part
 
 
 @dataclass(frozen=True)
@@ -247,5 +247,6 @@ def run_b2(
         accepted += 1
         for day, pnl in daily_pnl(replicate, costs).items():
             totals[day] += pnl
-    daily = {day: total / accepted for day, total in totals.items()} if accepted else {}
+    with localcontext(ROUNDING):  # the B2 mean is a listed rounding point (rule C5)
+        daily = {day: total / accepted for day, total in totals.items()} if accepted else {}
     return B2Result(accepted, tried, daily)
