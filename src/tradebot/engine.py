@@ -13,7 +13,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from tradebot.broker import Broker, Order
-from tradebot.clock import Clock, ms_between
+from tradebot.clock import Clock, elapsed_ms
 from tradebot.config import Config
 from tradebot.datasource import DataSource
 from tradebot.decision import DecisionClient, error_class
@@ -31,6 +31,9 @@ from tradebot.question import (
 
 SUBMIT_BUDGET_MS = 1500  # D-0003: bar close to order submitted
 MAX_DATA_AGE = timedelta(seconds=5)  # D-0006
+# A wall clock this far from where it was when the process started is not trusted to
+# compare with exchange timestamps. Engineering tolerance, not a decided limit.
+MAX_CLOCK_DRIFT = timedelta(milliseconds=250)
 
 log = logging.getLogger(__name__)
 
@@ -84,23 +87,31 @@ class Engine:
             model=self._config.model,
             question_hash=question_hash(PRICE_QUESTIONS),
         )
+        # Both on the monotonic scale; every later check compares against these directly.
+        closed_ns = self._clock.monotonic_ns_at(closes_at)
+        deadline_ns = closed_ns + SUBMIT_BUDGET_MS * 1_000_000
         try:
-            row.action, row.reason = self._decide(row, symbol, closes_at)
+            row.action, row.reason = self._decide(row, symbol, closes_at, deadline_ns)
         except Exception as error:  # fail closed, and still log the bar
             log.error("decision failed for %s: %s", symbol, error_class(error))
             row.action, row.reason = "skipped", f"error:{error_class(error)}"
             self._broker.cancel(symbol)
-        row.total_ms = ms_between(closes_at, self._clock.now())
+        row.total_ms = elapsed_ms(closed_ns, self._clock.monotonic_ns())
         self._log.decision(row)
         return row
 
-    def _late(self, closes_at: datetime) -> bool:
-        return ms_between(closes_at, self._clock.now()) > SUBMIT_BUDGET_MS
+    def _late(self, deadline_ns: int) -> bool:
+        return self._clock.monotonic_ns() > deadline_ns
 
     def _stale(self, closes_at: datetime, quote: Quote) -> bool:
-        return self._clock.now() - min(closes_at, quote.ts) > MAX_DATA_AGE
+        measured = self._clock.monotonic_ns_at(min(closes_at, quote.ts))
+        return (
+            elapsed_ms(measured, self._clock.monotonic_ns()) > MAX_DATA_AGE.total_seconds() * 1000
+        )
 
-    def _decide(self, row: DecisionRow, symbol: str, closes_at: datetime) -> tuple[str, str]:
+    def _decide(
+        self, row: DecisionRow, symbol: str, closes_at: datetime, deadline_ns: int
+    ) -> tuple[str, str]:
         bar = self._data.bar(symbol, closes_at)
         if bar is None:
             return "skipped", "data_gap"
@@ -109,7 +120,11 @@ class Engine:
         # Fill earlier orders from the finished bar before deciding anything new.
         for trade in self._broker.on_bar(bar):
             self._log.trade(self._run_id, trade)
-        if self._late(closes_at):
+        if abs(self._clock.wall_drift()) > MAX_CLOCK_DRIFT:
+            return "skipped", "clock_drift"
+        if self._clock.monotonic_ns() < self._clock.monotonic_ns_at(closes_at):
+            return "skipped", "clock_behind_data"
+        if self._late(deadline_ns):
             return "skipped", "budget_exceeded"
         quote = self._data.quote(symbol, closes_at)
         if quote is None:
@@ -117,11 +132,11 @@ class Engine:
         if self._stale(closes_at, quote):
             return "skipped", "stale_data"
 
-        started = self._clock.now()
+        started = self._clock.monotonic_ns()
         history = self._data.history(symbol, closes_at)
         features, missing = compute_features(history, quote, closes_at)
         row.features = dict(features)
-        row.feature_ms = ms_between(started, self._clock.now())
+        row.feature_ms = elapsed_ms(started, self._clock.monotonic_ns())
         if missing:
             return "skipped", "missing_features:" + ",".join(missing)
         news = None
@@ -132,7 +147,7 @@ class Engine:
                 # absent, never "neutral". Only a run configured without news ignores news.
                 return "no_decision", f"news_unavailable:{failure}"
             row.features["news"] = news
-        if self._late(closes_at):
+        if self._late(deadline_ns):
             return "skipped", "budget_exceeded"
 
         reply = self._client.decide(price_state(symbol, features, news))
@@ -142,7 +157,7 @@ class Engine:
         row.alert = row.alert or reply.alert
         if reply.cost is not None:
             row.cost = (row.cost or 0) + reply.cost
-        if self._late(closes_at):
+        if self._late(deadline_ns):
             return "skipped", "budget_exceeded" + (f":{reply.reason}" if reply.reason else "")
         if reply.reason is not None:
             return "no_decision", reply.reason
@@ -161,11 +176,13 @@ class Engine:
         if self._stale(closes_at, quote):
             return "skipped", "stale_data"
 
-        # The budget is checked on the very time the order is stamped with, with nothing
-        # but the order's construction between this and the submit (D-0003).
-        started = self._clock.now()
-        if ms_between(closes_at, started) > SUBMIT_BUDGET_MS:
+        # One reading both passes the deadline and stamps the order, with nothing but the
+        # order's construction between it and the submit (D-0003). The stamp is derived
+        # from it, so a wall-clock step cannot move the order in time.
+        started = self._clock.monotonic_ns()
+        if started > deadline_ns:
             return "skipped", "budget_exceeded"
+        since_close = started - self._clock.monotonic_ns_at(closes_at)
         self._broker.submit(
             Order(
                 symbol=symbol,
@@ -174,11 +191,11 @@ class Engine:
                 stop_loss_frac=self._config.stop_loss_frac,
                 take_profit_frac=self._config.take_profit_frac,
                 decided_at=closes_at,
-                submitted_at=started,
+                submitted_at=closes_at + timedelta(microseconds=since_close // 1000),
             )
         )
-        row.submit_ms = ms_between(started, self._clock.now())
-        if self._late(closes_at):
+        row.submit_ms = elapsed_ms(started, self._clock.monotonic_ns())
+        if self._late(deadline_ns):
             self._broker.cancel(symbol)
             return "skipped", "submit_budget_exceeded"
         return "order", "up_above_threshold"

@@ -58,7 +58,7 @@ uv run tradebot replay --data tests/fixtures/market --config tests/fixtures/repl
 
 The replay uses a **fake model** (a toy momentum rule) and a **fake broker** on invented prices, so its trades mean nothing. It appends to `data/decisions.duckdb` (gitignored; change with `--log`), tables `decisions` (one row per symbol per minute, including skipped bars and why), `trades` and `news`.
 
-With `use_news = true`, a failed, refused or unknown headline judgment means no trade for that symbol while the headline is within 60 minutes. The fake broker fills nothing from a minute that was already under way when the order was submitted.
+With `use_news = true`, a failed, refused or unknown headline judgment means no trade for that symbol while the headline is within 60 minutes. Budgets, timeouts and data ages are measured on a monotonic clock; if the wall clock moves more than 250 ms from where it was at start-up, every bar is skipped (`clock_drift`) until the process is restarted or the clock returns. The fake broker fills nothing from a minute that was already under way when the order was submitted.
 
 | Module in `src/tradebot/` | What it holds |
 | --- | --- |

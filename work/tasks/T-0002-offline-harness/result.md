@@ -7,6 +7,18 @@ author: worker
 
 The harness is built, and `work-check (ubuntu-latest)` is green on PR #3, including the Python tests. The worker's permissions deny edits under `.github/`, so the executive added the `Install uv` workflow step (`pipx install uv==0.13.12`, commit `2c88d11`).
 
+## Review round 2: R2-1, elapsed time from the wall clock
+
+`SystemClock` combined wall and monotonic samples, so a pause between two reads could be lost. The fix removes the whole class:
+
+- `Clock` separates `now()` (timestamps) from `monotonic_ns()` (all elapsed time). `monotonic_ns_at(bar close)` uses one anchor taken when the clock is made, monotonic side first, so a pause there only makes events look older.
+- The engine computes the deadline once per bar as a monotonic instant and compares it directly. The same reading passes the deadline and stamps the order's `submitted_at`.
+- Audited and moved to monotonic readings: budget checks, data age, client timeout, `model_ms`, `feature_ms`, `submit_ms`, `total_ms`, news latency. `Event.wait` is already monotonic and is followed by a monotonic check. Windows between recorded timestamps (features, news lookback, time exit) are market time, not processing time.
+- The source is `CLOCK_BOOTTIME` (Linux) or `CLOCK_MONOTONIC` (macOS), which keep counting during sleep; `time.monotonic_ns()` does not on macOS.
+- The wall clock is only compared with the anchor: more than 250 ms apart gives `skipped / clock_drift`; a bar closing in the future gives `clock_behind_data`.
+
+`tests/test_clock.py` drives the real `SystemClock`: backward and forward steps with a 1.6 s pause before entry, during the model call and before submit; a disturbance inside every single clock read; steps without a pause; client timeout and data age.
+
 ## Review round 1: changes per blocking finding
 
 1. **News failure still ordered.** With news on, any needed judgment that failed (timeout, connection or client error, 402, 403, other non-2xx, malformed, refusal, unknown or missing answer, wrong served model) now gives `no_decision / news_unavailable:<reason>`; the price question is not asked. The failure is cached, so later bars that rely on that headline are blocked too. News off is unaffected. Tests: `test_a_failed_news_judgment_means_no_trade`, `test_the_same_bar_orders_when_news_succeeds_or_is_switched_off`.
@@ -17,7 +29,7 @@ The harness is built, and `work-check (ubuntu-latest)` is green on PR #3, includ
 6. **Late submit then cancel.** The budget is checked on the timestamp the order is stamped with, immediately before `submit`. The cancel after a slow `submit` stays. Test: `test_the_budget_is_checked_immediately_before_submit` (the reviewer's 590 + 900 + 11 ms case).
 7. **CODEOWNERS.** Added by the executive (`fc4efa5`). This round adds no other file that handles the key or places orders.
 
-Suggestion taken: `SystemClock` now never falls behind the monotonic clock (`tests/test_clock.py`). Not taken: transport cancellation on timeout (follow-up below).
+Suggestion on a monotonic deadline: see round 2 above. Not taken: transport cancellation on timeout (follow-up below).
 
 ## Delivered
 
@@ -26,7 +38,7 @@ Suggestion taken: `SystemClock` now never falls behind the monotonic clock (`tes
 
 - `pyproject.toml`, `uv.lock`, `.python-version`: package `tradebot`.
 - `src/tradebot/`: `clock`, `market` (Parquet schemas and loaders), `datasource`, `features`, `news`, `question`, `decision` (client), `broker` (fake), `engine`, `declog`, `config`, `fakes`, `cli`.
-- `tests/`: 167 tests, synthetic fixtures (invented symbols `SYNA`, `SYNB`) and their generator.
+- `tests/`: 206 tests, synthetic fixtures (invented symbols `SYNA`, `SYNB`) and their generator.
 - `scripts/ci-local` step 6 (ruff, format check, pytest) with tests in `scripts/ci-local.test.sh`; `scripts/doctor` now requires `uv`.
 - `README.md`, `work/README.md`.
 
@@ -50,12 +62,12 @@ uv run tradebot replay --data tests/fixtures/market --config tests/fixtures/repl
 scripts/agent-git fetch origin && scripts/ci-local
 ```
 
-`scripts/ci-local` on this Mac, after the review fixes:
+`scripts/ci-local` on this Mac, after the round 2 fix:
 
 ```text
 All checks passed!
 24 files already formatted
-167 passed
+206 passed
 PASS  1 lint (default bash)
 PASS  2 tests (default bash)
 N/A  3 lint and tests (/bin/bash 3.x)
@@ -96,10 +108,11 @@ trades by exit: {'stop': 2, 'target': 2, 'time': 1}
 **Interpretations to confirm:**
 
 - Executive ruling applied: a failed news judgment means no trade (D-0006); D-0018 says how it is represented. Because the failure is cached and not retried, it blocks the symbol for up to 60 minutes after the headline arrives, including for an ordinary refusal. The reviewer noted the founder may want to narrow this.
-- One position or pending order per symbol. The entry limit is the quoted ask and lives for one bar: the first whole minute after submission, so normally the second minute after the decision. This is pessimistic (it misses immediate fills in a rising market). The time exit stays 5 minutes after the decision, so a position is held at most 4. T-0001 should settle both.
+- One position or pending order per symbol. The entry limit is the quoted ask and lives for one bar: the first whole minute after submission, so normally the second minute after the decision. This is pessimistic (it misses immediate fills in a rising market). The time exit stays 5 minutes after the decision. So with normal submit latency and contiguous bars a position is held at most 4 minutes; an order submitted exactly on a minute boundary can be held 5, and a missing deadline bar exits at the next bar's open. The reviewer accepted this and the 60-minute news block as offline defaults; T-0001 should settle both before the pre-registered run.
 
 **Not done (later tasks):**
 
+- The 250 ms clock-drift tolerance is an engineering choice, not a decision. A legitimate clock correction, or drift accumulated by a long-running process, stops trading until restart; a live runner should start a new process each session. The anchor also assumes the wall clock was right at start-up.
 - Risk limits, kill switch, HALT. The engine must not be wired to a real broker before them.
 - One model per run; shadow mode needs all four on every bar.
 - The served-model block and identity baseline last one process. `baseline=` exists but nothing loads it from the log yet; persist it before evaluating or going live.

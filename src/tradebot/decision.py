@@ -24,10 +24,9 @@ import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Protocol
 
-from tradebot.clock import Clock, ms_between
+from tradebot.clock import Clock, elapsed_ms
 from tradebot.news import Judgment
 from tradebot.question import (
     DIRECTION_KEY,
@@ -265,7 +264,7 @@ class OpenRouterClient:
         return self._ask(NewsReply, state, NEWS_QUESTIONS, _parse_news)
 
     def _ask(self, reply_type, state: dict, questions: dict, parse: Callable):
-        started = self._clock.now()
+        started = self._clock.monotonic_ns()
         seen: dict = {}
         answer: dict = {}
         reason = None
@@ -282,10 +281,10 @@ class OpenRouterClient:
             reason = failure.reason
         except Exception as error:  # fail closed on anything; message and class are dropped
             reason = f"client_error:{error_class(error)}"
-        latency = ms_between(started, self._clock.now())
+        latency = elapsed_ms(started, self._clock.monotonic_ns())
         return reply_type(self.model, reason, latency, **seen, **answer)
 
-    def _call(self, key: str, state: dict, questions: dict, started: datetime) -> bytes:
+    def _call(self, key: str, state: dict, questions: dict, started: int) -> bytes:
         payload = json.dumps(
             {
                 "model": self.model,
@@ -311,7 +310,7 @@ class OpenRouterClient:
         # A socket timeout is per read; waiting on the thread bounds the whole call.
         threading.Thread(target=run, daemon=True).start()
         finished = done.wait(timeout_s)
-        if not finished or ms_between(started, self._clock.now()) > self._timeout_ms:
+        if not finished or elapsed_ms(started, self._clock.monotonic_ns()) > self._timeout_ms:
             raise _Unusable("timeout")
         error = result.get("error")
         if error is not None:
