@@ -1,6 +1,6 @@
 # Executive handoff
 
-Last updated: 2026-12-03 (before the founder's macOS upgrade tonight).
+Last updated: 2026-12-03 evening (founder's macOS upgrade imminent).
 
 ## Current focus
 
@@ -25,25 +25,29 @@ INIT-001: collect the edge test's primary sample. The pre-registered plan (`docs
 
 ## In-flight work
 
+Done since the last handoff: T-0003 (simulator, #9), T-0004 (shadow recorder, #12), T-0005 (plan v1.1, #11), plan v1.2 (#13), T-0007 (`scripts/shadow-schedule`, #14). Main is at 925e2eb or later.
+
 | Task | Assignee | Worktree / branch | State |
 | --- | --- | --- | --- |
-| T-0003 Implement the pre-registered simulator and strategies offline | worker | `.worktrees/T-0003` / `t-0003-plan-simulator` | PR #9, fixing round-1 findings |
-| T-0004 Record live sessions in shadow mode (critical path) | worker | `.worktrees/T-0004` / `t-0004-shadow-recorder` | in progress |
-| T-0005 Clarify the edge-test plan before any evaluation data (v1.1) | architect | `.worktrees/T-0005` / `t-0005-plan-clarifications` | in progress |
+| T-0006 Run calibration, fit B4-no-news and write M0 | worker | `.worktrees/T-0006` / `t-0006-calibration-m0` | real run in progress (2026-12-03 evening) |
 
-Both push work in progress at least every 45 minutes, so a restart loses little. If their sessions were lost, resume each with a fresh worker on the same worktree and branch: "continue from result.md and the branch".
+T-0006's two background jobs write to the main checkout's `data/` and resume where they stopped. If the Mac restarted, restart them from `/Users/danwakeem/projects/trade-bot-5000`:
+
+```bash
+# pre-window download (bars, news done; training quote windows resume by day)
+nohup .worktrees/T-0006/data/download.sh >> data/calib/download.log 2>&1 < /dev/null &
+# calibration model calls (resume by call; spend gate $4, about $1.24 projected)
+TRADEBOT_DATA=$PWD/data nohup scripts/with-keys caffeinate -i -m -s uv run --project .worktrees/T-0006 --locked python -m tradebot.calibrate calls >> data/calib/calls.log 2>&1 < /dev/null &
+```
+
+Then resume the T-0006 worker ("continue from result.md and the branch"); it fits B4-no-news, computes thresholds, writes M0, verifies it with `tradebot.gate.load_m0` and opens the PR.
 
 ## Next actions
 
-1. **After the macOS upgrade**, in order:
-   - `scripts/doctor` (git now comes from Homebrew, so a missing Xcode Command Line Tools doesn't break it; reinstall with `xcode-select --install` if doctor says so);
-   - `scripts/with-keys true` and `uv run pytest`;
-   - check the OpenCode server isn't restart-looping (`grep -c 'shutdown started' ~/.local/share/opencode/log/opencode.log`; see the launchd lesson in `work/LOG.md`);
-   - resume T-0003 and T-0004 if their sessions ended.
-2. Review and merge T-0003 and T-0004 as they report.
-3. Contract **T-0006: calibration and M0** (after T-0005 merges, so it uses plan v1.1). Pre-window calibration calls (about $2.45, plan §8.4), thresholds, B4-no-news fit, endpoint pins and identities, news entitlement → `data/manifest/M0.json`. M0 must exist before the first shadow snapshot and before any window download.
-4. Once T-0004 is merged and M0 exists: schedule `scripts/shadow-session` for each regular session (start 08:50 ET), plus the post-close check from D-0028 (an automation that reports coverage counts or a missed session). The Mac stays awake (HDMI dummy plug, D-0028).
-5. Then: replay (sensitivity), M1 training headlines on 2027-01-01 to 2027-01-04, M2 (CAT rate), readiness evaluations, the run.
+1. **After any restart:** `scripts/doctor`; `scripts/with-keys true`; `grep -c 'shutdown started' ~/.local/share/opencode/log/opencode.log` is not climbing (see the launchd lesson); restart T-0006's jobs as above if `pgrep -fl tradebot.calibrate` shows nothing.
+2. Review and merge T-0006. M0 must be reviewed before the first shadow session, since it can't change afterwards.
+3. Then `scripts/shadow-schedule install` (session 08:25 ET, after-close 16:25 ET, weekdays) and create the D-0028 post-close automation: after each after-close run, read `data/shadow/coverage/DATE.json` (counts only) and report a missed or degraded session. First live day: check `price:used` vs timeouts, `event:news_connected`, and that `internal_error:*`, `event:classifier_failed`, `event:bad_frame`, `*_stream_error` are zero.
+4. Later: replay sensitivity; M1 training headlines 2027-01-01 to 2027-01-04; M2 (CAT $0.000003/share, both sides); readiness evaluations; the final run, which must stop with "integrity failure" on any sealed-log hash mismatch (follow-up from T-0004).
 
 ## Working from more than one machine
 
