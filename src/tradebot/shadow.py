@@ -1,0 +1,708 @@
+"""`python -m tradebot.shadow run|after-close|download|smoke`. Run through scripts/shadow-session.
+
+Shadow mode places NO ORDERS: there is no broker, order type or trading request here.
+"""
+
+import argparse
+import logging
+import os
+import queue
+import signal
+import statistics
+import sys
+import threading
+import uuid
+from collections import Counter, deque
+from collections.abc import Callable, Sequence
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+from tradebot import store, stream
+from tradebot.afterclose import after_close
+from tradebot.alpaca_data import AlpacaData, DownloadError, Session, credentials
+from tradebot.clock import Clock, SystemClock
+from tradebot.decision import (
+    KEY_ENV,
+    KEY_PATH,
+    PINNED_MODELS,
+    SEND_WINDOW,
+    SESSION_ESTIMATE_USD,
+    PersistentCaller,
+    api_get,
+    endpoints_path,
+    error_class,
+    key_allows,
+    pin_endpoint,
+)
+from tradebot.download import FEEDS, KINDS, Unit, days_between, download, units
+from tradebot.gate import WINDOW_START, GateError, ModelPin, Paths, load_m0, open_paths
+from tradebot.market import ET
+from tradebot.news import SYMBOLS
+from tradebot.runner import ModelStatus, SessionRunner
+from tradebot.shadowlog import ShadowLog
+
+PRICE_WORKERS = 4 * len(SYMBOLS) * 2  # peak: 80 price calls at one bar close (plan §8.4)
+WARM_BEFORE = timedelta(seconds=8)
+FINALIZE_AFTER = timedelta(seconds=4)
+HISTORY_SESSIONS = 25  # at least the 20 earlier full sessions rel_volume_5m needs
+SMOKE_BUDGET_USD = 0.05
+
+
+class Dispatcher:
+    """One thread and connection per concurrent price call, and one news worker per model."""
+
+    def __init__(
+        self,
+        make_caller: Callable[[], object],
+        inbox: stream.Inbox,
+        clock: Clock,
+        workers: int = PRICE_WORKERS,
+    ):
+        self._make_caller, self._inbox, self._clock = make_caller, inbox, clock
+        self._queues = [queue.SimpleQueue() for _ in range(workers)]
+        self._threads = [
+            threading.Thread(target=self._price_worker, args=(q,), daemon=True)
+            for q in self._queues
+        ]
+        self._news_threads: list[threading.Thread] = []
+        self._stop_news = threading.Event()
+        for thread in self._threads:
+            thread.start()
+
+    def _price_worker(self, jobs: queue.SimpleQueue) -> None:
+        caller = self._make_caller()
+        while True:
+            job = jobs.get()
+            if job is None:
+                caller.close()
+                return
+            if job == "warm":
+                caller.warm()
+                continue
+            outcome = caller.call(job.body, not_after=job.kappa + SEND_WINDOW)
+            self._inbox.put("result", "price", (job, outcome))
+
+    def warm(self) -> None:
+        for jobs in self._queues:
+            jobs.put("warm")
+
+    def dispatch(self, jobs: Sequence) -> None:
+        """In the given order, one per worker."""
+        for n, job in enumerate(jobs):
+            self._queues[n % len(self._queues)].put(job)
+
+    def start_news(self, runner: SessionRunner) -> None:
+        for model in PINNED_MODELS:
+            thread = threading.Thread(target=self._news_worker, args=(runner, model), daemon=True)
+            self._news_threads.append(thread)
+            thread.start()
+
+    def _news_worker(self, runner: SessionRunner, model: str) -> None:
+        """One request at a time, on its own connection (plan §2.1)."""
+        caller = self._make_caller()
+        while not self._stop_news.is_set():
+            job, dropped = runner.news_job(model, self._clock.now())
+            if dropped:
+                self._inbox.put("dropped", model, dropped)
+            if job is None:
+                self._stop_news.wait(0.05)
+                continue
+            self._inbox.put("result", "news", (job, caller.call(job.body)))
+        caller.close()
+
+    def stop(self) -> None:
+        """Wait for calls in flight; nothing new is started."""
+        self._stop_news.set()
+        for jobs in self._queues:
+            jobs.put(None)
+        for thread in self._threads + self._news_threads:
+            thread.join(5)
+
+
+def process(runner: SessionRunner, items: Sequence[tuple]) -> None:
+    for at, kind, source, payload in items:
+        if kind == "frame":
+            stream.feed(runner, source, payload, at)
+        elif kind == "result":
+            runner.on_result(*payload)
+        elif kind == "lost":
+            runner.event(f"{source}_closed", "", at)
+            if source == "news":
+                runner.on_news_connection(False, at)
+        elif kind == "dropped":
+            runner.pair_dropped(source, payload)
+        elif kind == "ntp":
+            runner.event("clock_offset_ms", str(payload), at)
+
+
+def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock: Clock) -> None:
+    """Run `(when, action)` events in order. Everything received at or before `when` is
+    processed before the action, so answers precede snapshots at the same time (§4.1)."""
+    pending = deque(sorted(events, key=lambda e: e[0]))
+    while pending:
+        when, action = pending[0]
+        wait = (when - clock.now()).total_seconds()
+        if wait > 0:
+            process(runner, inbox.drain(min(wait, 0.2)))
+            continue
+        items = inbox.drain()
+        process(runner, [x for x in items if x[0] <= when])
+        action()
+        process(runner, [x for x in items if x[0] > when])
+        pending.popleft()
+
+
+def bar_events(
+    session: Session,
+    bars: Sequence[int],
+    runner: SessionRunner,
+    dispatcher,
+    flush: Callable[[], None],
+) -> list[tuple]:
+    events = []
+    for i in bars:
+        events.append((session.kappa(i) - WARM_BEFORE, dispatcher.warm))
+        events.append((session.kappa(i), lambda i=i: dispatcher.dispatch(runner.snapshot(i))))
+
+        def after(i=i):
+            runner.finalize(i)
+            flush()
+
+        events.append((session.kappa(i) + FINALIZE_AFTER, after))
+    return events
+
+
+class _Flusher:
+    """Writes recorded stream data off the main thread, away from snapshot times."""
+
+    def __init__(self, recorder: store.Recorder):
+        self._recorder = recorder
+        self._thread: threading.Thread | None = None
+        self.failed = 0
+
+    def __call__(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(target=self._write, daemon=True)
+        self._thread.start()
+
+    def _write(self) -> None:
+        try:
+            self._recorder.flush()
+        except Exception as error:
+            self.failed += 1
+            print(f"recording flush failed: {error_class(error)}", file=sys.stderr)
+
+    def close(self) -> None:
+        if self._thread is not None:
+            self._thread.join(60)
+        self._write()
+
+
+def history_sessions(calendar: list[Session], day: date) -> list[Session]:
+    """The earlier full sessions whose IEX volumes the features need, oldest first."""
+    return [s for s in calendar if s.day < day and s.full][-HISTORY_SESSIONS:]
+
+
+def earlier_volumes(paths: Paths, sessions: list[Session], symbols: Sequence[str]) -> dict:
+    out: dict[str, list] = {s: [] for s in symbols}
+    for session in sessions:
+        open_ns = store.to_ns(session.open)
+        for symbol in symbols:
+            unit = Unit("bars", "iex", symbol, session.day)
+            if not unit.done(paths):
+                raise GateError("warm-up history is incomplete; features would be wrong")
+            rows = store.read_columns(unit.path(paths), "ts_ns, volume")
+            volumes = {}
+            for ts_ns, volume in rows:
+                i = (ts_ns - open_ns) // 60_000_000_000
+                if 0 <= i < 390:
+                    volumes[i] = volume
+            if volumes:  # "sessions with IEX data"
+                out[symbol].append(volumes)
+    return out
+
+
+def fetch_history(
+    paths: Paths, source, calendar: list[Session], day: date, symbols: Sequence[str]
+) -> dict:
+    sessions = history_sessions(calendar, day)
+    wanted = units(["bars"], ["iex"], symbols, [s.day for s in sessions])
+    counts = download(wanted, source, paths, report=lambda line: None)
+    print(f"warm-up history: {counts}")
+    return earlier_volumes(paths, sessions, symbols)
+
+
+def todays_session(calendar: list[Session], now: datetime) -> Session:
+    day = now.astimezone(ET).date()
+    session = next((s for s in calendar if s.day == day), None)
+    if session is None:
+        raise GateError(f"{day} is not a regular session")
+    if now >= session.close:
+        raise GateError(f"the {day} session has closed")
+    return session
+
+
+def require_budget(key: str, needed_usd: float, get=api_get) -> None:
+    """`GET /api/v1/key` before a batch (D-0008, plan §8.4). The balance is not shown."""
+    status, body = get(KEY_PATH, key)
+    if not key_allows(status, body, needed_usd):
+        raise GateError(
+            f"OpenRouter key check failed (HTTP {int(status)}) or less than "
+            f"${needed_usd} of its limit remains"
+        )
+
+
+def openrouter_key() -> str:
+    key = os.environ.get(KEY_ENV, "").strip()
+    if not key or not key.isascii() or not key.isprintable():
+        raise GateError("OPENROUTER_API_KEY is missing or malformed; use scripts/with-keys")
+    return key
+
+
+def run_session(
+    paths: Paths,
+    session: Session,
+    pins: dict,
+    news_entitlement: bool,
+    earlier: dict,
+    m0_sha256: str,
+    exec_feed: str,
+    key: str,
+    clock: Clock,
+    bars: Sequence[int],
+    symbols: Sequence[str],
+    start_streams: Callable[[stream.Inbox, SessionRunner], tuple[list, Callable]],
+    make_caller: Callable[[], object] | None = None,
+    end: datetime | None = None,
+    workers: int = PRICE_WORKERS,
+) -> SessionRunner:
+    """Wire the runner to streams, workers and the schedule, and run until `end`.
+
+    `start_streams(inbox, runner)` returns the scheduled events that start and stop the
+    data sources, and a function that stops whatever is still running."""
+    run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    day = session.day.isoformat()
+    log = ShadowLog(paths.log)
+    inbox = stream.Inbox(clock)
+    dispatcher = None
+    flusher = None
+    stop_streams = None
+    runner = None
+    try:
+        status = ModelStatus(paths.shadow / "model_status.json", m0_sha256, pins)
+        recorder = store.Recorder(paths.shadow / "recorded" / f"date={day}", run_id)
+        seen: dict[str, list] = {}
+        for row in log.rows(
+            "SELECT model, article_id, symbol FROM calls WHERE session = ? AND kind = 'news'",
+            [day],
+        ):
+            seen.setdefault(row["model"], []).append((row["article_id"], row["symbol"]))
+        runner = SessionRunner(
+            session, pins, news_entitlement, status, log, recorder, earlier, clock, run_id,
+            symbols=symbols, seen_pairs=seen, key=key,
+        )  # fmt: skip
+        log.add(
+            "runs",
+            {
+                "run_id": run_id,
+                "session": day,
+                "started_at": clock.now(),
+                "smoke": paths.smoke,
+                "m0_sha256": m0_sha256,
+                "exec_feed": exec_feed,
+                "news_entitlement": news_entitlement,
+            },
+        )
+        flusher = _Flusher(recorder)
+        dispatcher = Dispatcher(
+            make_caller or (lambda: PersistentCaller(key, clock)), inbox, clock, workers
+        )
+        if news_entitlement:
+            dispatcher.start_news(runner)
+
+        def check_clock() -> None:
+            threading.Thread(
+                target=lambda: inbox.put("ntp", "bot", stream.sntp_offset_ms()), daemon=True
+            ).start()
+
+        now = clock.now()
+        due = [i for i in bars if session.sigma(i) > now]
+        if len(due) < len(bars):
+            runner.event("snapshots_missed_before_start", str(len(bars) - len(due)))
+        events, stop_streams = start_streams(inbox, runner)
+        events += bar_events(session, due, runner, dispatcher, flusher)
+        end = end or session.close + timedelta(seconds=5)
+        if not paths.smoke:
+            at = now
+            while at < end:
+                events.append((at, check_clock))
+                at += timedelta(minutes=30)
+        events.append((session.close, runner.close))
+        events.append((end, lambda: None))
+        drive([e for e in events if e[0] <= max(end, session.close)], runner, inbox, clock)
+    finally:
+        if stop_streams:
+            stop_streams()
+        if dispatcher:
+            dispatcher.stop()
+        if runner:
+            process(runner, inbox.drain())
+            for i in bars:
+                runner.finalize(i)
+        if flusher:
+            flusher.close()
+        log.close()
+    return runner
+
+
+def live_streams(session: Session, news_entitlement: bool, alpaca_keys: tuple[str, str]):
+    def start(inbox: stream.Inbox, runner: SessionRunner):
+        bars = stream.stock_stream(*alpaca_keys, runner.symbols, inbox)
+        news = stream.news_stream(*alpaca_keys, inbox) if news_entitlement else None
+        # Both streams start at 08:55, or at once if that has passed.
+        events = [(session.news_connect, bars.start)]
+        if news:
+            events.append((session.news_connect, news.start))
+
+            def close_news():  # the news stream disconnects at the close (§2.1)
+                news.stop()
+
+            events.append((session.close, close_news))
+
+        def stop():
+            if news:
+                news.stop()
+            bars.stop()
+
+        return events, stop
+
+    return start
+
+
+def cmd_run(args) -> int:
+    paths = open_paths(args.data, smoke=False)
+    m0 = load_m0(paths.root)  # no shadow snapshot before M0 (D-0017)
+    keys = credentials()
+    key = openrouter_key()
+    clock = SystemClock()
+    source = AlpacaData()
+    today = clock.now().astimezone(ET).date()
+    calendar = source.calendar(today - timedelta(days=70), today)
+    session = todays_session(calendar, clock.now())
+    require_budget(key, SESSION_ESTIMATE_USD["full" if session.full else "half"])
+    earlier = fetch_history(paths, source, calendar, session.day, sorted(SYMBOLS))
+    print(f"session {session.day}: waiting; no orders are ever placed")
+    sys.stdout.flush()
+    # A fresh clock: the anchor is taken after the downloads.
+    runner = run_session(
+        paths, session, m0.models, m0.news_entitlement, earlier, m0.sha256, m0.exec_feed, key,
+        SystemClock(), list(session.eligible_bars()), sorted(SYMBOLS),
+        live_streams(session, m0.news_entitlement, keys),
+    )  # fmt: skip
+    print_counts(runner)
+    return 0
+
+
+def print_counts(runner: SessionRunner) -> None:
+    for name, count in sorted(runner.counts.items()):
+        print(f"{count:8d}  {name}")
+    print(f"OpenRouter usage this run: ${runner.cost_usd:.5f}")
+
+
+def cmd_after_close(args) -> int:
+    paths = open_paths(args.data, smoke=False)
+    m0 = load_m0(paths.root)
+    source = AlpacaData()
+    now = datetime.now(UTC)
+    day = args.date or now.astimezone(ET).date()
+    calendar = source.calendar(day - timedelta(days=30), day)
+    session = next((s for s in calendar if s.day == day), None)
+    if session is None:
+        raise GateError(f"{day} is not a regular session")
+    log = ShadowLog(paths.log)
+    try:
+        results = after_close(paths, session, calendar, m0.exec_feed, source, log, now)
+    finally:
+        log.close()
+    for summary in results:
+        print(
+            f"{summary['session']}: download_complete={summary['download_complete']} "
+            f"execution_ok={summary['execution_ok']} support_ok={summary['support_ok']} "
+            f"sample_day={summary['sample_day']} support_cases={summary['cases']['support']}"
+            f"/{summary['eligible_cases']}"
+        )
+    return 0 if all(s["download_complete"] for s in results) else 1
+
+
+def cmd_download(args) -> int:
+    paths = open_paths(args.data, smoke=args.smoke)
+    wanted = units(args.kinds, args.feeds, args.symbols, days_between(args.start, args.end))
+    counts = download(wanted, AlpacaData, paths)  # gated before the source is even made
+    print(counts)
+    return 0 if not counts["failed"] else 1
+
+
+# --- smoke -----------------------------------------------------------------------------
+
+
+class ShiftedClock(SystemClock):
+    """The real clock, read as if it were `offset` earlier: for replaying a past minute."""
+
+    def __init__(self, offset: timedelta):
+        super().__init__(wall=lambda: datetime.now(UTC) - offset)
+
+
+def test_stream_check(keys: tuple[str, str], clock: Clock, seconds: float) -> Counter:
+    """The real stream code against Alpaca's test stream (invented symbol FAKEPACA)."""
+    inbox = stream.Inbox(clock)
+    connection = stream.stock_stream(*keys, ["FAKEPACA"], inbox, url=stream.TEST_STREAM_URL)
+    counts: Counter = Counter()
+    connection.start()
+    deadline = clock.now() + timedelta(seconds=seconds)
+    try:
+        while clock.now() < deadline:
+            for _, kind, _, payload in inbox.drain(0.5):
+                if kind != "frame":
+                    counts[kind] += 1
+                    continue
+                for message in stream.decode(payload):
+                    counts[f"msg:{message.get('T')}"] += 1
+    finally:
+        connection.stop()
+    return counts
+
+
+def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[int], headlines):
+    """Pre-window data as `(receipt time, source, message)`, receipt times assumed."""
+    messages = []
+    unit = Unit("bars", "iex", symbol, session.day)
+    columns = "ts_ns, open, high, low, close, volume, vwap"
+    for ts_ns, o, h, low, c, v, vw in store.read_columns(unit.path(paths), columns):
+        message = {"T": "b", "S": symbol, "t": _rfc3339(ts_ns), "o": o, "h": h, "l": low}
+        message |= {"c": c, "v": v, "vw": vw}
+        received = _instant(ts_ns) + timedelta(seconds=60.2)
+        if received <= session.kappa(bars[-1]):
+            messages.append((received, "stocks", message))
+    unit = Unit("quotes", "iex", symbol, session.day)
+    first = store.to_ns(session.tau(bars[0]) - timedelta(minutes=2))
+    last = store.to_ns(session.kappa(bars[-1]))
+    rows = store.read_columns(
+        unit.path(paths), "ts_ns, bid, ask", f"ts_ns BETWEEN {first} AND {last}", "ts_ns"
+    )
+    for ts_ns, bid, ask in rows:
+        message = {"T": "q", "S": symbol, "t": _rfc3339(ts_ns), "bp": bid, "ap": ask}
+        messages.append((_instant(ts_ns) + timedelta(milliseconds=50), "stocks", message))
+    messages.append((session.news_connect, "news", {"T": "subscription"}))
+    at = session.kappa(bars[0]) - timedelta(seconds=15)
+    for news_id, headline, created, updated in headlines:
+        message = {"T": "n", "id": news_id, "symbols": [symbol], "headline": headline}
+        message |= {"created_at": _rfc3339(created), "updated_at": _rfc3339(updated)}
+        messages.append((at, "news", message))
+    return sorted(messages, key=lambda m: m[0])
+
+
+def _instant(ns: int) -> datetime:
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(microseconds=ns // 1000)
+
+
+def _rfc3339(ns: int) -> str:
+    return f"{_instant(ns):%Y-%m-%dT%H:%M:%S}.{ns % 1_000_000_000:09d}Z"
+
+
+def replay_streams(messages: list):
+    """Feed recorded messages into the inbox when the (shifted) clock reaches them."""
+
+    def start(inbox: stream.Inbox, runner: SessionRunner):
+        stopped = threading.Event()
+        clock = runner._clock
+
+        def run():
+            for at, source, message in messages:
+                while not stopped.is_set() and (wait := (at - clock.now()).total_seconds()) > 0:
+                    stopped.wait(min(wait, 0.2))
+                if stopped.is_set():
+                    return
+                inbox.put("frame", source, [message], at=at)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+
+        def stop():
+            stopped.set()
+            thread.join(5)
+
+        return [], stop
+
+    return start
+
+
+def percentiles(values: list[float]) -> str:
+    if not values:
+        return "n=0"
+    return (
+        f"n={len(values)} min={min(values):.0f} median={statistics.median(values):.0f} "
+        f"max={max(values):.0f}"
+    )
+
+
+def smoke_report(paths: Paths) -> None:
+    """Counts, latencies, served identities and spend. No prices, features or balances."""
+    log = ShadowLog(paths.log)
+    try:
+        latest = log.rows("SELECT max(run_id) AS r FROM runs")[0]["r"]
+        where = [latest]
+        for kind in ("price", "news"):
+            calls = log.rows(
+                "SELECT c.*, s.kappa AS k FROM calls c LEFT JOIN snapshots s ON s.run_id = "
+                "c.run_id AND s.symbol = c.symbol AND s.i = c.i WHERE c.run_id = ? AND kind = ?",
+                [latest, kind],
+            )
+            latencies = [c["latency_ms"] for c in calls if c["latency_ms"] is not None]
+            print(f"{kind} calls: {len(calls)}; latency ms: {percentiles(latencies)}")
+            if kind == "price":
+                sends = [
+                    (c["sent_at"] - c["k"]).total_seconds() * 1000 for c in calls if c["sent_at"]
+                ]
+                print(f"  sent after kappa, ms: {percentiles(sends)}")
+        for title, sql in (
+            (
+                "outcomes",
+                "SELECT model, kind, class, coalesce(reason, 'used') AS reason, count(*) AS n "
+                "FROM calls WHERE run_id = ? GROUP BY ALL ORDER BY ALL",
+            ),
+            (
+                "served identities",
+                "SELECT model, served_model, provider, count(*) AS n FROM calls WHERE run_id = ? "
+                "AND served_model IS NOT NULL GROUP BY ALL ORDER BY ALL",
+            ),
+            (
+                "snapshots",
+                "SELECT decidable, news_covered, support, reasons, count(*) AS n FROM snapshots "
+                "WHERE run_id = ? GROUP BY ALL ORDER BY ALL",
+            ),
+            (
+                "decisions",
+                "SELECT variant, reason, from_no_news, count(*) AS n FROM decisions "
+                "WHERE run_id = ? GROUP BY ALL ORDER BY ALL",
+            ),
+        ):
+            print(f"{title}:")
+            for row in log.rows(sql, where):
+                print("  " + " ".join(f"{k}={v}" for k, v in row.items()))
+    finally:
+        log.close()
+
+
+def cmd_smoke(args) -> int:
+    if args.date >= WINDOW_START:
+        raise GateError("the smoke test replays pre-window data only (before 2026-11-17)")
+    paths = open_paths(args.data, smoke=True)
+    keys = credentials()
+    key = openrouter_key()
+    require_budget(key, SMOKE_BUDGET_USD)
+    if args.stream_seconds > 0:
+        counts = test_stream_check(keys, SystemClock(), args.stream_seconds)
+        print(f"test stream ({args.stream_seconds:.0f} s): {dict(sorted(counts.items()))}")
+    source = AlpacaData()
+    calendar = source.calendar(args.date - timedelta(days=70), args.date)
+    session = next((s for s in calendar if s.day == args.date), None)
+    if session is None:
+        raise GateError(f"{args.date} is not a regular session")
+    symbols = [args.symbol]
+    earlier = fetch_history(paths, source, calendar, session.day, symbols)
+    today = [session.day]
+    wanted = units(["bars", "quotes"], ["iex"], symbols, today)
+    wanted += units(["news"], [], symbols, today)
+    print(f"replay day: {download(wanted, source, paths, report=lambda line: None)}")
+
+    pins = {}
+    for model in PINNED_MODELS:
+        status, body = api_get(endpoints_path(model))
+        pin = pin_endpoint(status, body, model)
+        print(f"endpoint {model}: HTTP {status} " + (f"tag={pin[0]}" if pin else "no endpoint"))
+        pins[model] = ModelPin(*(pin or ("", "")), None, None if pin else "no endpoint")
+
+    bars = list(range(args.bar, args.bar + args.bars))
+    rows = store.read_columns(
+        Unit("news", "", args.symbol, session.day).path(paths),
+        "news_id, headline, epoch_us(created_at) * 1000, epoch_us(updated_at) * 1000",
+        order="updated_at, news_id",
+    )
+    messages = replay_messages(paths, session, args.symbol, bars, rows[: args.headlines])
+    print(f"replaying {len(messages)} messages, {len(bars)} bars, {min(len(rows), args.headlines)}"
+          " headlines; receipt times are assumed")  # fmt: skip
+    first = session.kappa(bars[0]) - timedelta(seconds=20)
+    clock = ShiftedClock(datetime.now(UTC) - first)
+    (paths.shadow / "model_status.json").unlink(missing_ok=True)  # smoke state only
+    runner = run_session(
+        paths, session, pins, True, earlier, "smoke", "sip", key, clock, bars, symbols,
+        replay_streams(messages), end=session.kappa(bars[-1]) + FINALIZE_AFTER + timedelta(
+            seconds=1
+        ), workers=8,
+    )  # fmt: skip
+    smoke_report(paths)
+    print_counts(runner)
+    return 0
+
+
+def default_data() -> Path:
+    return Path(os.environ.get("TRADEBOT_DATA") or Path(__file__).parents[2] / "data")
+
+
+def parser() -> argparse.ArgumentParser:
+    out = argparse.ArgumentParser(prog="shadow-session", description=__doc__)
+    out.add_argument("--data", type=Path, default=default_data(), help="data directory")
+    commands = out.add_subparsers(dest="command", required=True)
+    commands.add_parser("run", help="record today's regular session in shadow mode")
+    after = commands.add_parser("after-close", help="execution quotes, final bars, coverage")
+    after.add_argument("--date", type=date.fromisoformat)
+    down = commands.add_parser("download", help="historical bars, quotes and news")
+    down.add_argument("--start", type=date.fromisoformat, required=True)
+    down.add_argument("--end", type=date.fromisoformat, required=True)
+    down.add_argument("--symbols", nargs="+", default=list(SYMBOLS), choices=SYMBOLS)
+    down.add_argument("--kinds", nargs="+", default=list(KINDS), choices=KINDS)
+    down.add_argument("--feeds", nargs="+", default=list(FEEDS), choices=FEEDS)
+    down.add_argument("--smoke", action="store_true", help="write to <data>/smoke")
+    smoke = commands.add_parser("smoke", help="tiny live check on pre-window data")
+    smoke.add_argument("--smoke", action="store_true", required=True, help="confirm smoke mode")
+    smoke.add_argument("--date", type=date.fromisoformat, default=date(2026, 10, 15))
+    smoke.add_argument("--symbol", default="AAPL", choices=SYMBOLS)
+    smoke.add_argument("--bar", type=int, default=60)
+    smoke.add_argument("--bars", type=int, default=3, choices=range(1, 6))
+    smoke.add_argument("--headlines", type=int, default=2, choices=range(0, 6))
+    smoke.add_argument("--stream-seconds", type=float, default=65)
+    return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    args.data = args.data.expanduser()
+    logging.basicConfig(level=logging.WARNING)
+    stream.quiet_libraries()
+    signal.signal(signal.SIGTERM, _interrupt)
+    commands = {"run": cmd_run, "after-close": cmd_after_close}
+    commands |= {"download": cmd_download, "smoke": cmd_smoke}
+    try:
+        return commands[args.command](args)
+    except (GateError, DownloadError) as refusal:
+        print(f"shadow-session: refused: {refusal}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("shadow-session: interrupted", file=sys.stderr)
+        return 130
+    except Exception as error:  # messages and tracebacks could carry request data
+        trace = error.__traceback__
+        while trace and trace.tb_next:
+            trace = trace.tb_next
+        where = f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}"
+        print(f"shadow-session: failed: {error_class(error)} at {where}", file=sys.stderr)
+        return 1
+
+
+def _interrupt(*_) -> None:
+    raise KeyboardInterrupt
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -5,8 +5,11 @@ description = "Day-trading research bot (paper trading only): offline replay har
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "alpaca-py>=0.45.0",
+    "alpaca-py==0.45.0",  # stream.py relies on private stream internals
     "duckdb>=2.0",
+    "msgpack>=1.0",
+    "numpy>=2",
+    "pandas>=2",
 ]
 
 [project.scripts]

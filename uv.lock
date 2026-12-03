@@ -345,6 +345,9 @@ source = { editable = "." }
 dependencies = [
     { name = "alpaca-py" },
     { name = "duckdb" },
+    { name = "msgpack" },
+    { name = "numpy" },
+    { name = "pandas" },
 ]
 
 [package.dev-dependencies]
@@ -355,8 +358,11 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "alpaca-py", specifier = ">=0.45.0" },
+    { name = "alpaca-py", specifier = "==0.45.0" },
     { name = "duckdb", specifier = ">=2.0" },
+    { name = "msgpack", specifier = ">=1.0" },
+    { name = "numpy", specifier = ">=2" },
+    { name = "pandas", specifier = ">=2" },
 ]
 
 [package.metadata.requires-dev]
