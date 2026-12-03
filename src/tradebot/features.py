@@ -9,6 +9,7 @@ import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 from tradebot.market import BAR, ET, SESSION_OPEN, Bar, Quote, et_time, session_date
 
@@ -110,12 +111,13 @@ class SnapshotQuote:
 
     t_ns: int
     received_ns: int
-    bid: float
-    ask: float
+    bid: Decimal
+    ask: Decimal
 
 
-def valid_quote(bid: float, ask: float) -> bool:
-    return math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask >= bid
+def valid_quote(bid: Decimal, ask: Decimal) -> bool:
+    """Plan §0, compared exactly."""
+    return bid.is_finite() and ask.is_finite() and bid > 0 and ask >= bid
 
 
 def volume_5m(volumes: Mapping[int, float], i: int) -> float:
@@ -163,8 +165,8 @@ def plan_features(
     if quote is None or not valid_quote(quote.bid, quote.ask):
         missing.append("spread_bps")
     else:
-        mid = (quote.ask + quote.bid) / 2
-        out["spread_bps"] = round(1e4 * (quote.ask - quote.bid) / mid, 1)
+        bid, ask = float(quote.bid), float(quote.ask)  # features are float64 (C5)
+        out["spread_bps"] = round(1e4 * (ask - bid) / ((ask + bid) / 2), 1)
     history = list(earlier)[-EARLIER_SESSIONS:]
     if len(history) < MIN_EARLIER_SESSIONS:
         missing.append("rel_volume_5m")

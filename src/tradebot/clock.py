@@ -7,6 +7,7 @@ either direction, cannot shrink or reset an age. `sample` also reports such a st
 drift) so that the caller can refuse to act; drift is never used to measure anything.
 """
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -81,6 +82,35 @@ class SystemClock:
             for mono in (before, after)
         )
         return Reading(after, max(drifts, key=abs))
+
+
+class SteadyClock(SystemClock):
+    """The recorder's bot clock. `now()` is the wall time at the last anchor plus monotonic
+    time since, so a wall-clock step cannot move receipts across a cutoff, and it never
+    goes backwards. `resync` takes in a wall correction, and is called only between
+    snapshots, when no deadline is pending."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lock = threading.Lock()
+        self._last = self._anchor[0]
+
+    def now(self) -> datetime:
+        with self._lock:
+            wall, mono = self._anchor
+            steady = wall + timedelta(microseconds=(self._monotonic_ns() - mono) // 1000)
+            self._last = max(self._last, steady)
+            return self._last
+
+    def resync(self) -> timedelta:
+        """Re-anchor to the wall clock; returns how far the wall clock had moved."""
+        with self._lock:
+            before = self._monotonic_ns()
+            wall = self._wall()
+            anchor_wall, anchor_mono = self._anchor
+            moved = wall - anchor_wall - timedelta(microseconds=(before - anchor_mono) // 1000)
+            self._anchor = (wall, before)
+            return moved
 
 
 class SimulatedClock:

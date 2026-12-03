@@ -10,8 +10,9 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from tradebot import store
-from tradebot.alpaca_data import DownloadError
-from tradebot.gate import WINDOW_START, Paths, require_dates
+from tradebot.alpaca_data import DownloadError, decimal_field
+from tradebot.features import valid_quote
+from tradebot.gate import WINDOW_START, WINDOW_START_NS, Paths, Permit
 from tradebot.market import ET
 
 KINDS = ("bars", "quotes", "news")
@@ -81,16 +82,17 @@ def _rows(unit: Unit, page: list, seq: int) -> list[tuple]:
         out = []
         for r in page:
             ns = store.parse_ns(r["t"])
-            values = (r["o"], r["h"], r["l"], r["c"], r["v"], r["vw"])
-            out.append((unit.symbol, ns, *map(float, values), ns))
+            values = tuple(decimal_field(r[k]) for k in ("o", "h", "l", "c", "v", "vw"))
+            out.append((unit.symbol, ns, *values, ns))
         return out
     if unit.kind == "quotes":
         out = []
         for n, r in enumerate(page):
             ns = store.parse_ns(r["t"])
-            bid, ask = float(r["bp"]), float(r["ap"])
-            sizes = (float(r.get("bs", 0)), float(r.get("as", 0)))
-            out.append((unit.symbol, ns, bid, ask, ns, seq + n, *sizes))
+            bid, ask = decimal_field(r["bp"]), decimal_field(r["ap"])
+            sizes = (decimal_field(r.get("bs", 0)), decimal_field(r.get("as", 0)))
+            valid = valid_quote(bid, ask)
+            out.append((unit.symbol, ns, bid, ask, ns, seq + n, *sizes, valid))
         return out
     return [
         (
@@ -108,14 +110,22 @@ def _rows(unit: Unit, page: list, seq: int) -> list[tuple]:
 _COLUMNS = {"bars": store.BARS, "quotes": store.QUOTES, "news": store.NEWS_HISTORY}
 
 
-def download_unit(unit: Unit, source, paths: Paths) -> int:
+def _interval(unit: Unit) -> tuple[int, int]:
+    """The request's own bounds, both inclusive."""
+    params = _params(unit)
+    return store.parse_ns(params["start"]), store.parse_ns(params["end"])
+
+
+def download_unit(unit: Unit, source, permit: Permit) -> int:
     """Fetch every page and write them. Returns the row count."""
-    require_dates(paths.root, [unit.day], paths.smoke)
+    paths = permit.paths
+    permit.require_days([unit.day])
     pages = 0
+    low, high = _interval(unit)
     # A pre-window article updated inside the window is window data: leave it out.
     limit = None
     if unit.kind == "news" and unit.day < WINDOW_START:
-        limit = store.to_ns(datetime.combine(WINDOW_START, time(0), ET))
+        limit = WINDOW_START_NS
 
     def batches():
         nonlocal pages
@@ -127,29 +137,33 @@ def download_unit(unit: Unit, source, paths: Paths) -> int:
                 raise DownloadError("malformed record") from None
             pages += 1
             seq += len(rows)
+            # A market row outside what was asked for is not stored, whatever its date.
+            if unit.kind != "news" and any(not low <= r[1] <= high for r in rows):
+                raise DownloadError("a row is outside the requested interval")
             if limit:
                 rows = [r for r in rows if r[2] < limit and r[3] < limit]
             yield rows
 
     columns = _COLUMNS[unit.kind]
-    count = store.write_table(unit.path(paths), columns, batches(), spill=True)
-    store.write_json(unit.sidecar(paths), {"pages": pages, "rows": count, "complete": True})
+    count = store.write_table(permit, unit.path(paths), columns, batches(), spill=True)
+    sidecar = {"pages": pages, "rows": count, "complete": True}
+    store.write_json(permit, unit.sidecar(paths), sidecar)
     return count
 
 
-def download(wanted: Sequence[Unit], source, paths: Paths, report=print) -> dict:
+def download(wanted: Sequence[Unit], source, permit: Permit, report=print) -> dict:
     """Download what is missing. The gate is checked for the whole request first, so a
     refused request fetches nothing. `source` may be a function returning the source."""
-    require_dates(paths.root, [u.day for u in wanted], paths.smoke)
+    permit.require_days([u.day for u in wanted])
     counts = {"downloaded": 0, "skipped": 0, "failed": 0}
     for unit in wanted:
-        if unit.done(paths):
+        if unit.done(permit.paths):
             counts["skipped"] += 1
             continue
         if callable(source):
             source = source()
         try:
-            rows = download_unit(unit, source, paths)
+            rows = download_unit(unit, source, permit)
         except DownloadError as error:
             counts["failed"] += 1
             report(f"FAILED {unit.kind} {unit.feed} {unit.symbol} {unit.day}: {error}")

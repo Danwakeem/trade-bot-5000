@@ -2,12 +2,13 @@
 
 import json
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from tradebot import store
 from tradebot.alpaca_data import Session, parse_calendar
 from tradebot.clock import SimulatedClock
 from tradebot.decision import PINNED_MODELS, CallOutcome
-from tradebot.gate import ModelPin, manifest_hash
+from tradebot.gate import ModelPin, authorize, manifest_hash
 from tradebot.runner import ModelStatus, SessionRunner
 from tradebot.shadowlog import ShadowLog
 
@@ -31,25 +32,31 @@ def pins(**not_tested) -> dict[str, ModelPin]:
     }
 
 
-def m0_body(news="yes") -> dict:
-    models = {
-        m: {
-            "tag": m.split("/")[0],
-            "provider_name": "P",
-            "identity": {"model": m, "provider": "P"},
-            "not_tested": None,
+def m0_body(news="yes", model_pins=None) -> dict:
+    """A complete synthetic manifest whose pins and identities match `pins()`."""
+    models = {}
+    for model, pin in (model_pins or pins()).items():
+        listing = [{"tag": "other/fp8", "provider_name": "Other"},
+                   {"tag": pin.tag, "provider_name": pin.provider_name}]  # fmt: skip
+        served, provider = pin.identity
+        models[model] = {
+            "endpoint_listing": listing,
+            "tag": pin.tag,
+            "provider_name": pin.provider_name,
+            "identity": None if pin.not_tested else {"model": served, "provider": provider},
+            "not_tested": pin.not_tested,
         }
-        for m in PINNED_MODELS
-    }
+    threshold = {"theta": 0.5, "comparator": ">"}
+    names = [f"{m}|{v}" for m in PINNED_MODELS for v in ("no_news", "news")] + ["b3"]
     return {
-        "plan_commit": "a" * 40,
+        "plan_commit": "0123456789abcdef" * 2 + "01234567",
         "exec_feed": "sip",
-        "probe_lines": ["synthetic"],
+        "probe_lines": ["synthetic", "outcome: EXEC_FEED = sip (synthetic)"],
         "panel": list(PINNED_MODELS),
         "models": models,
         "news_entitlement": news,
-        "thresholds": {"synthetic": 1},
-        "b4_no_news": {"synthetic": 1},
+        "thresholds": {n: dict(threshold) for n in names},
+        "b4_no_news": {"C": 0.1, "coefficients_sha256": "ab" * 32, "threshold": dict(threshold)},
     }
 
 
@@ -60,6 +67,16 @@ def write_m0(root, body=None, digest=None):
     document = {"manifest": "M0", "body": body, "sha256": digest or manifest_hash(body)}
     path.write_text(json.dumps(document))
     return path
+
+
+def permit(root, news="yes", model_pins=None):
+    """An evaluation permit on a synthetic M0 under `root`."""
+    write_m0(root, m0_body(news, model_pins))
+    return authorize(root, smoke=False)
+
+
+def D(value) -> Decimal:
+    return Decimal(str(value))
 
 
 def price_reply(model=JEV, up=0.6, served=None, provider=None, **extra) -> bytes:
@@ -107,30 +124,36 @@ def earlier(sessions=20, volume=100.0) -> list[dict]:
     return [{i: volume for i in range(390)} for _ in range(sessions)]
 
 
+NEXT_SESSION = parse_calendar([{"date": "2026-12-08", "open": "09:30", "close": "16:00"}])[0]
+
+
 class World:
-    """A SessionRunner on a simulated clock, with its log and status in `root`."""
+    """A SessionRunner on a simulated clock under a synthetic M0 in `root`."""
 
     def __init__(self, root, symbols=("AAPL",), news=True, model_pins=None, session=SESSION):
         self.session: Session = session
         self.symbols = symbols
         self.clock = SimulatedClock(session.open)
-        self.log = ShadowLog(root / "log.duckdb")
-        self.recorder = store.Recorder(root / "recorded", "run")
-        model_pins = model_pins or pins()
-        self.status = ModelStatus(root / "status.json", "hash", model_pins)
+        self.permit = permit(root, "yes" if news else "no", model_pins)
+        self.log = ShadowLog(self.permit)
+        self.recorder = store.Recorder(self.permit, self.permit.paths.shadow / "recorded", "run")
+        self.status = ModelStatus(self.permit, self.permit.m0.sha256, self.permit.m0.models)
         self.runner = SessionRunner(
-            session, model_pins, news, self.status, self.log, self.recorder,
-            {s: earlier() for s in symbols}, self.clock, "run", symbols=symbols,
+            self.permit, session, self.status, self.log, self.recorder,
+            {s: earlier() for s in symbols}, self.clock, "run", [session, NEXT_SESSION],
+            symbols=symbols,
         )  # fmt: skip
 
-    def bar(self, i, symbol="AAPL", close=None, received: datetime | None = None, volume=100.0):
-        close = close or 100 + i * 0.01
+    def bar(self, i, symbol="AAPL", close=None, received: datetime | None = None, volume=100):
+        close = D(close or round(100 + i * 0.01, 2))
         t_ns = store.to_ns(self.session.tau(i) - timedelta(minutes=1))
-        values = (close, close, close, close, volume, close)
+        values = (close, close, close, close, D(volume), close)
         self.runner.on_bar(symbol, t_ns, values, received or self.session.tau(i) + ms(200))
 
     def quote(self, at: datetime, bid=100.0, ask=100.02, symbol="AAPL", received=None):
-        self.runner.on_quote(symbol, store.to_ns(at), bid, ask, (1, 1), received or at + ms(20))
+        sizes = (D(1), D(1))
+        received = received or at + ms(20)
+        self.runner.on_quote(symbol, store.to_ns(at), D(bid), D(ask), sizes, received)
 
     def market(self, i, symbols=None):
         """Bars 0..i and a fresh quote for the snapshot of bar i."""

@@ -15,17 +15,17 @@ import uuid
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
-from tradebot import store, stream
+from tradebot import redact, store, stream
 from tradebot.afterclose import after_close
 from tradebot.alpaca_data import AlpacaData, DownloadError, Session, credentials
-from tradebot.clock import Clock, SystemClock
+from tradebot.clock import Clock, SteadyClock
 from tradebot.decision import (
     KEY_ENV,
     KEY_PATH,
     PINNED_MODELS,
-    SEND_WINDOW,
     SESSION_ESTIMATE_USD,
     PersistentCaller,
     api_get,
@@ -35,7 +35,7 @@ from tradebot.decision import (
     pin_endpoint,
 )
 from tradebot.download import FEEDS, KINDS, Unit, days_between, download, units
-from tradebot.gate import WINDOW_START, GateError, ModelPin, Paths, load_m0, open_paths
+from tradebot.gate import WINDOW_START, GateError, ModelPin, Paths, Permit, authorize
 from tradebot.market import ET
 from tradebot.news import SYMBOLS
 from tradebot.runner import ModelStatus, SessionRunner
@@ -72,24 +72,35 @@ class Dispatcher:
     def _price_worker(self, jobs: queue.SimpleQueue) -> None:
         caller = self._make_caller()
         while True:
-            job = jobs.get()
-            if job is None:
+            item = jobs.get()
+            if item is None:
                 caller.close()
                 return
+            job, runner = item if item != "warm" else ("warm", None)
             if job == "warm":
                 caller.warm()
                 continue
-            outcome = caller.call(job.body, not_after=job.kappa + SEND_WINDOW)
-            self._inbox.put("result", "price", (job, outcome))
+            self._call(caller, runner, job)
+
+    def _call(self, caller, runner, job) -> None:
+        """The receipt time and the publication share the inbox lock: receipt order."""
+        caller.call(
+            job.body,
+            may_send=lambda at: runner.may_send(job, at),
+            publish=lambda outcome: self._inbox.put(
+                "result", job.kind, (job, outcome), at=outcome.received_at
+            ),
+            lock=self._inbox.lock,
+        )
 
     def warm(self) -> None:
         for jobs in self._queues:
             jobs.put("warm")
 
-    def dispatch(self, jobs: Sequence) -> None:
+    def dispatch(self, runner: SessionRunner, jobs: Sequence) -> None:
         """In the given order, one per worker."""
         for n, job in enumerate(jobs):
-            self._queues[n % len(self._queues)].put(job)
+            self._queues[n % len(self._queues)].put((job, runner))
 
     def start_news(self, runner: SessionRunner) -> None:
         for model in PINNED_MODELS:
@@ -107,7 +118,7 @@ class Dispatcher:
             if job is None:
                 self._stop_news.wait(0.05)
                 continue
-            self._inbox.put("result", "news", (job, caller.call(job.body)))
+            self._call(caller, runner, job)
         caller.close()
 
     def stop(self) -> None:
@@ -130,7 +141,13 @@ def guarded(runner: SessionRunner, work: Callable[[], None]) -> None:
 
 
 def process(runner: SessionRunner, items: Sequence[tuple]) -> None:
-    for item in items:
+    """In receipt order; replies received at the same instant in dispatch order (step 1)."""
+
+    def order(item: tuple) -> tuple:
+        at, kind, _, payload = item
+        return (at, 0, payload[0].seq) if kind == "result" else (at, 1, 0)
+
+    for item in sorted(items, key=order):
         guarded(runner, lambda item=item: _process_one(runner, *item))
 
 
@@ -143,6 +160,8 @@ def _process_one(runner: SessionRunner, at, kind: str, source: str, payload) -> 
         runner.event(f"{source}_closed", "", at)
         if source == "news":
             runner.on_news_connection(False, at)
+    elif kind == "error":
+        runner.event(f"{source}_stream_error", str(int(payload)), at)
     elif kind == "dropped":
         runner.pair_dropped(source, payload)
     elif kind == "ntp":
@@ -166,21 +185,35 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
         pending.popleft()
 
 
+def resync(runner: SessionRunner, clock: Clock) -> None:
+    """Take in a wall-clock correction, only between snapshots."""
+    if hasattr(clock, "resync"):
+        moved = clock.resync() / timedelta(milliseconds=1)
+        if abs(moved) >= 1:
+            runner.event("clock_resync_ms", f"{moved:.1f}")
+
+
 def bar_events(
     session: Session,
     bars: Sequence[int],
     runner: SessionRunner,
     dispatcher,
     flush: Callable[[], None],
+    clock: Clock,
 ) -> list[tuple]:
     events = []
+    if bars:
+        events.append((session.kappa(bars[0]) - WARM_BEFORE, lambda: resync(runner, clock)))
     for i in bars:
         events.append((session.kappa(i) - WARM_BEFORE, dispatcher.warm))
-        events.append((session.kappa(i), lambda i=i: dispatcher.dispatch(runner.snapshot(i))))
+        events.append(
+            (session.kappa(i), lambda i=i: dispatcher.dispatch(runner, runner.snapshot(i)))
+        )
 
         def after(i=i):
             runner.finalize(i)
             flush()
+            resync(runner, clock)
 
         events.append((session.kappa(i) + FINALIZE_AFTER, after))
     return events
@@ -231,22 +264,22 @@ def earlier_volumes(paths: Paths, sessions: list[Session], symbols: Sequence[str
             for ts_ns, volume in rows:
                 i = (ts_ns - open_ns) // 60_000_000_000
                 if 0 <= i < 390:
-                    volumes[i] = volume
+                    volumes[i] = float(volume)  # a feature input (C5)
             if volumes:  # "sessions with IEX data"
                 out[symbol].append(volumes)
     return out
 
 
 def fetch_history(
-    paths: Paths, source, calendar: list[Session], day: date, symbols: Sequence[str]
+    permit: Permit, source, calendar: list[Session], day: date, symbols: Sequence[str]
 ) -> dict:
     sessions = history_sessions(calendar, day)
     wanted = units(["bars"], ["iex"], symbols, [s.day for s in sessions])
-    counts = download(wanted, source, paths, report=lambda line: None)
+    counts = download(wanted, source, permit, report=lambda line: None)
     if counts["failed"]:  # one more pass: a missing day would refuse the whole session
-        counts = download(wanted, source, paths, report=print)
+        counts = download(wanted, source, permit, report=print)
     print(f"warm-up history: {counts}")
-    return earlier_volumes(paths, sessions, symbols)
+    return earlier_volumes(permit.paths, sessions, symbols)
 
 
 def todays_session(calendar: list[Session], now: datetime) -> Session:
@@ -277,13 +310,10 @@ def openrouter_key() -> str:
 
 
 def run_session(
-    paths: Paths,
+    permit: Permit,
     session: Session,
-    pins: dict,
-    news_entitlement: bool,
+    calendar: list[Session],
     earlier: dict,
-    m0_sha256: str,
-    exec_feed: str,
     key: str,
     clock: Clock,
     bars: Sequence[int],
@@ -292,22 +322,31 @@ def run_session(
     make_caller: Callable[[], object] | None = None,
     end: datetime | None = None,
     workers: int = PRICE_WORKERS,
+    smoke_pins: dict | None = None,
 ) -> SessionRunner:
     """Wire the runner to streams, workers and the schedule, and run until `end`.
 
-    `start_streams(inbox, runner)` returns the scheduled events that start and stop the
-    data sources, and a function that stops whatever is still running."""
+    The permit decides: an evaluation run needs its M0 and takes pins, identities, feed
+    and entitlement from it. `start_streams(inbox, runner)` returns the scheduled events
+    that start and stop the data sources, and a function that stops what still runs."""
+    permit.require_snapshot(session.day)  # before anything is opened or connected
+    m0 = None if permit.smoke else permit.require_m0()
+    sha = "smoke" if m0 is None else m0.sha256
+    pins = dict(smoke_pins or {}) if m0 is None else m0.models
+    entitled = True if m0 is None else m0.news_entitlement
+    redact.register(key)
+    paths = permit.paths
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
     day = session.day.isoformat()
-    log = ShadowLog(paths.log)
+    log = ShadowLog(permit)
     inbox = stream.Inbox(clock)
     dispatcher = None
     flusher = None
     stop_streams = None
     runner = None
     try:
-        status = ModelStatus(paths.shadow / "model_status.json", m0_sha256, pins)
-        recorder = store.Recorder(paths.shadow / "recorded" / f"date={day}", run_id)
+        status = ModelStatus(permit, sha, pins)
+        recorder = store.Recorder(permit, paths.shadow / "recorded" / f"date={day}", run_id)
         seen: dict[str, list] = {}
         for row in log.rows(
             "SELECT model, article_id, symbol FROM calls WHERE session = ? AND kind = 'news'",
@@ -315,8 +354,8 @@ def run_session(
         ):
             seen.setdefault(row["model"], []).append((row["article_id"], row["symbol"]))
         runner = SessionRunner(
-            session, pins, news_entitlement, status, log, recorder, earlier, clock, run_id,
-            symbols=symbols, seen_pairs=seen, key=key,
+            permit, session, status, log, recorder, earlier, clock, run_id, calendar,
+            symbols=symbols, seen_pairs=seen, smoke_pins=smoke_pins, key=key,
         )  # fmt: skip
         log.add(
             "runs",
@@ -324,17 +363,17 @@ def run_session(
                 "run_id": run_id,
                 "session": day,
                 "started_at": clock.now(),
-                "smoke": paths.smoke,
-                "m0_sha256": m0_sha256,
-                "exec_feed": exec_feed,
-                "news_entitlement": news_entitlement,
+                "smoke": permit.smoke,
+                "m0_sha256": sha,
+                "exec_feed": None if m0 is None else m0.exec_feed,
+                "news_entitlement": entitled,
             },
         )
         flusher = _Flusher(recorder)
         dispatcher = Dispatcher(
             make_caller or (lambda: PersistentCaller(key, clock)), inbox, clock, workers
         )
-        if news_entitlement:
+        if entitled:
             dispatcher.start_news(runner)
 
         def check_clock() -> None:
@@ -347,9 +386,9 @@ def run_session(
         if len(due) < len(bars):
             runner.event("snapshots_missed_before_start", str(len(bars) - len(due)))
         events, stop_streams = start_streams(inbox, runner)
-        events += bar_events(session, due, runner, dispatcher, flusher)
+        events += bar_events(session, due, runner, dispatcher, flusher, clock)
         end = end or session.close + timedelta(seconds=5)
-        if not paths.smoke:
+        if not permit.smoke:
             at = now
             while at < end:
                 events.append((at, check_clock))
@@ -398,24 +437,26 @@ def live_streams(session: Session, news_entitlement: bool, alpaca_keys: tuple[st
 
 
 def cmd_run(args) -> int:
-    paths = open_paths(args.data, smoke=False)
-    m0 = load_m0(paths.root)  # no shadow snapshot before M0 (D-0017)
+    permit = authorize(args.data, smoke=False)
+    permit.require_m0()  # no shadow snapshot before M0 (D-0017)
     keys = credentials()
     key = openrouter_key()
-    clock = SystemClock()
+    redact.register(*keys, key)
+    clock = SteadyClock()
     source = AlpacaData()
     today = clock.now().astimezone(ET).date()
-    calendar = source.calendar(today - timedelta(days=70), today)
+    # Two weeks ahead: a deferred freeze takes effect at a later session's first kappa.
+    calendar = source.calendar(today - timedelta(days=70), today + timedelta(days=14))
     session = todays_session(calendar, clock.now())
     require_budget(key, SESSION_ESTIMATE_USD["full" if session.full else "half"])
-    earlier = fetch_history(paths, source, calendar, session.day, sorted(SYMBOLS))
+    earlier = fetch_history(permit, source, calendar, session.day, sorted(SYMBOLS))
     print(f"session {session.day}: waiting; no orders are ever placed")
     sys.stdout.flush()
+    entitled = permit.require_m0().news_entitlement
     # A fresh clock: the anchor is taken after the downloads.
     runner = run_session(
-        paths, session, m0.models, m0.news_entitlement, earlier, m0.sha256, m0.exec_feed, key,
-        SystemClock(), list(session.eligible_bars()), sorted(SYMBOLS),
-        live_streams(session, m0.news_entitlement, keys),
+        permit, session, calendar, earlier, key, SteadyClock(), list(session.eligible_bars()),
+        sorted(SYMBOLS), live_streams(session, entitled, keys),
     )  # fmt: skip
     print_counts(runner)
     return 0
@@ -428,8 +469,8 @@ def print_counts(runner: SessionRunner) -> None:
 
 
 def cmd_after_close(args) -> int:
-    paths = open_paths(args.data, smoke=False)
-    m0 = load_m0(paths.root)
+    permit = authorize(args.data, smoke=False)
+    permit.require_m0()
     source = AlpacaData()
     now = datetime.now(UTC)
     day = args.date or now.astimezone(ET).date()
@@ -437,9 +478,9 @@ def cmd_after_close(args) -> int:
     session = next((s for s in calendar if s.day == day), None)
     if session is None:
         raise GateError(f"{day} is not a regular session")
-    log = ShadowLog(paths.log)
+    log = ShadowLog(permit)
     try:
-        results = after_close(paths, session, calendar, m0.exec_feed, source, log, now)
+        results = after_close(permit, session, calendar, source, log, now)
     finally:
         log.close()
     for summary in results:
@@ -453,9 +494,9 @@ def cmd_after_close(args) -> int:
 
 
 def cmd_download(args) -> int:
-    paths = open_paths(args.data, smoke=args.smoke)
+    permit = authorize(args.data, smoke=args.smoke)
     wanted = units(args.kinds, args.feeds, args.symbols, days_between(args.start, args.end))
-    counts = download(wanted, AlpacaData, paths)  # gated before the source is even made
+    counts = download(wanted, AlpacaData, permit)  # gated before the source is even made
     print(counts)
     return 0 if not counts["failed"] else 1
 
@@ -463,7 +504,7 @@ def cmd_download(args) -> int:
 # --- smoke -----------------------------------------------------------------------------
 
 
-class ShiftedClock(SystemClock):
+class ShiftedClock(SteadyClock):
     """The real clock, read as if it were `offset` earlier: for replaying a past minute."""
 
     def __init__(self, offset: timedelta):
@@ -496,8 +537,9 @@ def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[
     unit = Unit("bars", "iex", symbol, session.day)
     columns = "ts_ns, open, high, low, close, volume, vwap"
     for ts_ns, o, h, low, c, v, vw in store.read_columns(unit.path(paths), columns):
-        message = {"T": "b", "S": symbol, "t": _rfc3339(ts_ns), "o": o, "h": h, "l": low}
-        message |= {"c": c, "v": v, "vw": vw}
+        message = {"T": "b", "S": symbol, "t": _rfc3339(ts_ns)}
+        values = map(Decimal, (o, h, low, c, v, vw))
+        message |= dict(zip(("o", "h", "l", "c", "v", "vw"), values, strict=True))
         received = _instant(ts_ns) + timedelta(seconds=60.2)
         if received <= session.kappa(bars[-1]):
             messages.append((received, "stocks", message))
@@ -508,7 +550,8 @@ def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[
         unit.path(paths), "ts_ns, bid, ask", f"ts_ns BETWEEN {first} AND {last}", "ts_ns"
     )
     for ts_ns, bid, ask in rows:
-        message = {"T": "q", "S": symbol, "t": _rfc3339(ts_ns), "bp": bid, "ap": ask}
+        message = {"T": "q", "S": symbol, "t": _rfc3339(ts_ns)}
+        message |= {"bp": Decimal(bid), "ap": Decimal(ask)}
         messages.append((_instant(ts_ns) + timedelta(milliseconds=50), "stocks", message))
     messages.append((session.news_connect, "news", {"T": "subscription"}))
     at = session.kappa(bars[0]) - timedelta(seconds=15)
@@ -563,9 +606,9 @@ def percentiles(values: list[float]) -> str:
     )
 
 
-def smoke_report(paths: Paths) -> None:
+def smoke_report(permit: Permit) -> None:
     """Counts, latencies, served identities and spend. No prices, features or balances."""
-    log = ShadowLog(paths.log)
+    log = ShadowLog(permit)
     try:
         latest = log.rows("SELECT max(run_id) AS r FROM runs")[0]["r"]
         where = [latest]
@@ -614,24 +657,26 @@ def smoke_report(paths: Paths) -> None:
 def cmd_smoke(args) -> int:
     if args.date >= WINDOW_START:
         raise GateError("the smoke test replays pre-window data only (before 2026-11-17)")
-    paths = open_paths(args.data, smoke=True)
+    permit = authorize(args.data, smoke=True)
+    paths = permit.paths
     keys = credentials()
     key = openrouter_key()
+    redact.register(*keys, key)
     require_budget(key, SMOKE_BUDGET_USD)
     if args.stream_seconds > 0:
-        counts = test_stream_check(keys, SystemClock(), args.stream_seconds)
+        counts = test_stream_check(keys, SteadyClock(), args.stream_seconds)
         print(f"test stream ({args.stream_seconds:.0f} s): {dict(sorted(counts.items()))}")
     source = AlpacaData()
-    calendar = source.calendar(args.date - timedelta(days=70), args.date)
+    calendar = source.calendar(args.date - timedelta(days=70), args.date + timedelta(days=7))
     session = next((s for s in calendar if s.day == args.date), None)
     if session is None:
         raise GateError(f"{args.date} is not a regular session")
     symbols = [args.symbol]
-    earlier = fetch_history(paths, source, calendar, session.day, symbols)
+    earlier = fetch_history(permit, source, calendar, session.day, symbols)
     today = [session.day]
     wanted = units(["bars", "quotes"], ["iex"], symbols, today)
     wanted += units(["news"], [], symbols, today)
-    print(f"replay day: {download(wanted, source, paths, report=lambda line: None)}")
+    print(f"replay day: {download(wanted, source, permit, report=lambda line: None)}")
 
     pins = {}
     for model in PINNED_MODELS:
@@ -656,12 +701,12 @@ def cmd_smoke(args) -> int:
     for stale in (paths.shadow / "model_status.json", paths.log):
         stale.unlink(missing_ok=True)
     runner = run_session(
-        paths, session, pins, True, earlier, "smoke", "sip", key, clock, bars, symbols,
+        permit, session, calendar, earlier, key, clock, bars, symbols,
         replay_streams(messages), end=session.kappa(bars[-1]) + FINALIZE_AFTER + timedelta(
             seconds=1
-        ), workers=8,
+        ), workers=8, smoke_pins=pins,
     )  # fmt: skip
-    smoke_report(paths)
+    smoke_report(permit)
     print_counts(runner)
     return 0
 
@@ -698,7 +743,15 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     args.data = args.data.expanduser()
-    logging.basicConfig(level=logging.WARNING)
+    with redact.guard():  # everything printed or logged from here is scrubbed
+        logging.basicConfig(level=logging.WARNING, force=True, stream=sys.stderr)
+        try:
+            return _dispatch_command(args)
+        finally:
+            logging.basicConfig(force=True, stream=sys.__stderr__)
+
+
+def _dispatch_command(args) -> int:
     stream.quiet_libraries()
     signal.signal(signal.SIGTERM, _interrupt)
     commands = {"run": cmd_run, "after-close": cmd_after_close}

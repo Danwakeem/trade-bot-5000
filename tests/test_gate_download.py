@@ -4,14 +4,14 @@ import os
 from datetime import date, datetime, time, timedelta
 
 import pytest
-from plan_helpers import DAY, SESSION, m0_body, write_m0
+from plan_helpers import DAY, SESSION, D, permit
 
 from tradebot import shadow, store
 from tradebot.afterclose import after_close, session_units
 from tradebot.alpaca_data import AlpacaData, DownloadError, parse_calendar
 from tradebot.download import Unit, download, units
-from tradebot.gate import GateError, load_m0, open_paths
-from tradebot.market import ET, read_parquet
+from tradebot.gate import GateError, authorize, open_paths
+from tradebot.market import ET
 from tradebot.shadowlog import ShadowLog
 
 WINDOW = date(2026, 11, 17)
@@ -43,56 +43,20 @@ def never():
 
 
 def test_window_dates_need_a_valid_m0(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
+    unarmed = authorize(tmp_path, smoke=False)
     wanted = units(["bars", "quotes", "news"], ["iex", "sip"], ["AAPL"], [BEFORE, WINDOW])
     with pytest.raises(GateError, match="M0 does not exist"):
-        download(wanted, never, paths)
-    assert not list(paths.market.rglob("*.parquet"))  # not even the pre-window units
+        download(wanted, never, unarmed)
+    assert not list(unarmed.paths.market.rglob("*.parquet"))  # not even the pre-window units
     source = Source()
-    download(units(["bars"], ["iex"], ["AAPL"], [BEFORE]), source, paths, report=str)
+    download(units(["bars"], ["iex"], ["AAPL"], [BEFORE]), source, unarmed, report=str)
     assert len(source.calls) == 1
-    write_m0(tmp_path)
-    assert download(wanted, source, paths, report=str)["failed"] == 0
-
-
-@pytest.mark.parametrize(
-    "change,what",
-    [
-        (lambda b: b.update(exec_feed="otc"), "exec_feed"),
-        (lambda b: b.update(panel=b["panel"][:3]), "panel"),
-        (lambda b: b.update(news_entitlement="maybe"), "news_entitlement"),
-        (lambda b: b.update(thresholds={}), "thresholds"),
-        (lambda b: b.update(plan_commit="abc"), "plan_commit"),
-        (lambda b: b["models"]["liquid/d1.2"].update(identity=None), "identity"),
-        (lambda b: b.pop("b4_no_news"), "unreadable"),
-    ],
-)
-def test_an_incomplete_m0_is_refused(tmp_path, change, what):
-    body = m0_body()
-    change(body)
-    write_m0(tmp_path, body)
-    with pytest.raises(GateError, match=what):
-        load_m0(tmp_path)
-
-
-def test_a_tampered_m0_is_refused(tmp_path):
-    write_m0(tmp_path, digest="0" * 64)
-    with pytest.raises(GateError, match="hash"):
-        load_m0(tmp_path)
-    (tmp_path / "manifest/M0.json").write_text("{")
-    with pytest.raises(GateError):
-        load_m0(tmp_path)
-
-
-def test_smoke_never_downloads_window_data_even_with_m0(tmp_path):
-    write_m0(tmp_path)
-    paths = open_paths(tmp_path, smoke=True)
-    with pytest.raises(GateError, match="smoke"):
-        download(units(["bars"], ["iex"], ["AAPL"], [WINDOW]), never, paths)
+    armed = permit(tmp_path)
+    assert download(wanted, source, armed, report=str)["failed"] == 0
 
 
 def test_smoke_writes_only_under_its_own_directory(tmp_path):
-    smoke = open_paths(tmp_path, smoke=True)
+    smoke = authorize(tmp_path, smoke=True).paths
     assert smoke.log == tmp_path / "smoke/shadow/decisions.duckdb"
     real = open_paths(tmp_path, smoke=False)
     assert real.log != smoke.log
@@ -116,7 +80,7 @@ def test_smoke_cannot_write_into_the_evaluation_log_through_a_link(tmp_path, lin
         maker = os.symlink if link == "log_symlink" else os.link
         maker(real.log, smoke / "shadow/decisions.duckdb")
     with pytest.raises(GateError):
-        open_paths(tmp_path, smoke=True)
+        authorize(tmp_path, smoke=True)
     assert real.log.read_bytes() == b"evaluation"
 
 
@@ -189,55 +153,54 @@ def test_half_sessions():
 # --- the downloader --------------------------------------------------------------------
 
 
-def quote_row(ts, bid=10.0, ask=10.1):
-    return {"t": ts, "bp": bid, "ap": ask, "bs": 1, "as": 2}
+def quote_row(ts, bid="10.0", ask="10.1"):
+    return {"t": ts, "bp": D(bid), "ap": D(ask), "bs": 1, "as": 2}
 
 
 def test_download_is_idempotent_resumable_and_exact(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
+    arm = permit(tmp_path)
+    paths = arm.paths
     rows = {"quotes": [[quote_row("2026-10-15T14:00:00.000000001Z")],
-                       [quote_row("2026-10-15T14:00:00.000000001Z", 11, 11.1)]]}  # fmt: skip
+                       [quote_row("2026-10-15T14:00:00.000000001Z", "11", "11.1")]]}  # fmt: skip
     wanted = units(["quotes"], ["sip"], ["AAPL", "MSFT"], [date(2026, 10, 15)])
     broken = Source(rows, fail={("quotes", "sip", "MSFT")})
-    assert download(wanted, broken, paths, report=str) == {
+    assert download(wanted, broken, arm, report=str) == {
         "downloaded": 1, "skipped": 0, "failed": 1,
     }  # fmt: skip
     assert not wanted[1].done(paths) and not wanted[1].path(paths).exists()
     again = Source(rows)
-    counts = download(wanted, again, paths, report=str)
+    counts = download(wanted, again, arm, report=str)
     assert (counts["downloaded"], counts["skipped"], len(again.calls)) == (1, 1, 1)
     stored = store.read_columns(wanted[0].path(paths), "ts_ns, epoch_us(ts), seq, bid", order="seq")
     ns = store.parse_ns("2026-10-15T14:00:00.000000001Z")
-    assert stored == [(ns, ns // 1000 + 1, 0, 10.0), (ns, ns // 1000 + 1, 1, 11.0)]
+    assert stored == [(ns, ns // 1000 + 1, 0, "10.0"), (ns, ns // 1000 + 1, 1, "11")]
     assert again.calls[0][1]["feed"] == "sip"
 
 
-def test_downloaded_bars_load_with_the_harness_schema(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
-    bar = {"t": "2026-10-15T13:30:00Z", "o": 1, "h": 2, "l": 1, "c": 2, "v": 5, "vw": 1.5}
+def test_downloaded_prices_are_text_columns(tmp_path):
+    arm = permit(tmp_path)
+    bar = {"t": "2026-10-15T13:30:00Z", "o": 1, "h": 2, "l": 1, "c": D("2.50"), "v": 5,
+           "vw": D("1.5")}  # fmt: skip
     unit = Unit("bars", "iex", "AAPL", date(2026, 10, 15))
-    download([unit], Source({"bars": [[bar]]}), paths, report=str)
-    folder = tmp_path / "view"
-    folder.mkdir()
-    (folder / "bars.parquet").write_bytes(unit.path(paths).read_bytes())
-    assert read_parquet(folder, "bars")[0].close == 2
+    download([unit], Source({"bars": [[bar]]}), arm, report=str)
+    assert store.read_columns(unit.path(arm.paths), "close, typeof(close)") == [("2.50", "VARCHAR")]
 
 
 def test_pre_window_news_updated_inside_the_window_is_left_out(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
+    arm = permit(tmp_path)
     item = {"id": 1, "headline": "h", "created_at": "2026-11-16T10:00:00Z",
             "updated_at": "2026-11-16T10:00:00Z"}  # fmt: skip
     late = item | {"id": 2, "updated_at": "2026-11-17T10:00:00Z"}
     unit = Unit("news", "", "AAPL", BEFORE)
-    download([unit], Source({"news": [[item, late]]}), paths, report=str)
-    assert store.read_columns(unit.path(paths), "news_id") == [("1",)]
+    download([unit], Source({"news": [[item, late]]}), arm, report=str)
+    assert store.read_columns(unit.path(arm.paths), "news_id") == [("1",)]
 
 
 def test_a_malformed_record_leaves_no_file(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
+    arm = permit(tmp_path)
     unit = Unit("quotes", "iex", "AAPL", date(2026, 10, 15))
-    counts = download([unit], Source({"quotes": [[{"t": "bad"}]]}), paths, report=str)
-    assert counts["failed"] == 1 and not unit.path(paths).exists()
+    counts = download([unit], Source({"quotes": [[{"t": "bad"}]]}), arm, report=str)
+    assert counts["failed"] == 1 and not unit.path(arm.paths).exists()
 
 
 def test_parse_ns():
@@ -251,10 +214,10 @@ def test_parse_ns():
 # --- after the close ---------------------------------------------------------------------
 
 
-def quotes_for(session, skip=0, bid=10.0):
+def quotes_for(session, skip=0, bid="10.0"):
     """One fresh quote at each eligible tau except the first `skip`, and one at the flat."""
     times = [session.tau(i) for i in session.eligible_bars()][skip:] + [session.flat]
-    return [quote_row(t.isoformat(), bid, bid + 0.1) for t in times]
+    return [quote_row(t.isoformat(), bid, str(D(bid) + D("0.1"))) for t in times]
 
 
 def sessions(n):
@@ -265,20 +228,19 @@ def sessions(n):
 
 
 def test_after_close_reports_coverage_counts_only(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
-    write_m0(tmp_path)
-    log = ShadowLog(paths.log)
+    arm = permit(tmp_path)
+    paths = arm.paths
+    log = ShadowLog(arm)
     day = SESSION.day.isoformat()
     log.add("snapshots", *[
-        {"run_id": "r", "session": day, "symbol": s, "i": i, "decidable": True, "support": True}
-        for s in ("AAPL", "MSFT") for i in SESSION.eligible_bars()
+        {"run_id": "r", "session": day, "symbol": symbol, "i": i, "decidable": True,
+         "support": True, "written_at": SESSION.kappa(i)}
+        for symbol in ("AAPL", "MSFT") for i in SESSION.eligible_bars()
     ])  # fmt: skip
-    source = Source({"quotes": [quotes_for(SESSION, bid=123.456)]})
+    source = Source({"quotes": [quotes_for(SESSION, bid="123.456")]})
     symbols = ("AAPL", "MSFT")
     now = SESSION.close + timedelta(minutes=20)
-    (summary,) = after_close(
-        paths, SESSION, [SESSION], "sip", source, log, now, symbols=symbols, report=str
-    )
+    (summary,) = after_close(arm, SESSION, [SESSION], source, log, now, symbols=symbols, report=str)
     assert summary["sample_day"] and summary["download_complete"]
     assert summary["execution_coverage"]["AAPL"]["fresh_tau"] == 349
     assert summary["cases"] == {"records": 698, "decidable": 698, "support": 698}
@@ -287,17 +249,16 @@ def test_after_close_reports_coverage_counts_only(tmp_path):
     text = (paths.shadow / "coverage" / f"{day}.json").read_text()
     assert "123.4" not in text and "pnl" not in text.lower()
     with pytest.raises(GateError, match="15 minutes"):
-        after_close(paths, SESSION, [], "sip", source, log, SESSION.close, symbols=symbols)
+        after_close(arm, SESSION, [], source, log, SESSION.close, symbols=symbols)
 
 
 @pytest.mark.parametrize("skip,ok", [(17, True), (18, False)])  # 95% of 349 is 331.55
 def test_execution_coverage_threshold_and_support(tmp_path, skip, ok):
-    paths = open_paths(tmp_path, smoke=False)
-    write_m0(tmp_path)
-    log = ShadowLog(paths.log)
+    arm = permit(tmp_path)
+    log = ShadowLog(arm)
     source = Source({"quotes": [quotes_for(SESSION, skip=skip)]})
     (summary,) = after_close(
-        paths, SESSION, [], "sip", source, log, SESSION.close + timedelta(hours=1),
+        arm, SESSION, [], source, log, SESSION.close + timedelta(hours=1),
         symbols=("AAPL",), report=str,
     )  # fmt: skip
     assert summary["execution_ok"] is ok
@@ -305,9 +266,8 @@ def test_execution_coverage_threshold_and_support(tmp_path, skip, ok):
 
 
 def test_an_incomplete_session_is_retried_after_each_of_the_next_five(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
-    write_m0(tmp_path)
-    log = ShadowLog(paths.log)
+    arm = permit(tmp_path)
+    log = ShadowLog(arm)
     calendar = sessions(7)
     broken = Source(fail={("quotes", "sip", "AAPL")})
     first = calendar[0].day.isoformat()
@@ -315,7 +275,7 @@ def test_an_incomplete_session_is_retried_after_each_of_the_next_five(tmp_path):
     def run(session):
         now = session.close + timedelta(hours=1)
         results = after_close(
-            paths, session, calendar, "sip", broken, log, now, symbols=("AAPL",), report=str
+            arm, session, calendar, broken, log, now, symbols=("AAPL",), report=str
         )
         return {r["session"]: r for r in results}
 
@@ -328,11 +288,11 @@ def test_an_incomplete_session_is_retried_after_each_of_the_next_five(tmp_path):
     assert first not in run(calendar[6])
 
 
-def test_the_after_close_job_never_gets_window_data_without_m0(tmp_path):
-    paths = open_paths(tmp_path, smoke=False)
+def test_the_after_close_job_never_runs_without_m0(tmp_path):
+    arm = authorize(tmp_path, smoke=False)
     with pytest.raises(GateError):
         after_close(
-            paths, SESSION, [], "sip", never, ShadowLog(paths.log),
-            SESSION.close + timedelta(hours=1), symbols=("AAPL",),
+            arm, SESSION, [], never, ShadowLog(arm), SESSION.close + timedelta(hours=1),
+            symbols=("AAPL",),
         )  # fmt: skip
-    assert not list(paths.market.rglob("*.parquet"))
+    assert not list(arm.paths.market.rglob("*.parquet"))

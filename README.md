@@ -23,7 +23,7 @@ after spread and fees, on data newer than the model? The test plan is written be
 | Speed | one decision per 1-minute bar; order out within 1,500 ms or skip |
 | Models | `typesafe/jev-1.14`, `cloudflare/clef-flash`, `liquid/d1.2`, `perplexity/pplx-decider-v1.2`, pinned, no fallback |
 | Risk | 2% per position, 5 positions, 10% total exposure, 1% daily loss halts trading, long only, kill switch |
-| Spend | OpenRouter key capped at $15/month |
+| Spend | OpenRouter key capped at $20/month (D-0027) |
 | Stack | Python 3.13 + uv; dashboard in Vite + React + shadcn/ui on UI SDK |
 | Runs on | the founder's Mac; remote view through OpenTunnel with a password |
 
@@ -83,7 +83,8 @@ scripts/shadow-session smoke --smoke          # tiny live check on pre-window da
 ```
 
 - Every command runs through `scripts/with-keys`, and under `caffeinate` on macOS so the Mac does not idle-sleep. Keep it on power with the lid open. Nothing installs a schedule.
-- **The M0 gate.** `run` and `after-close` refuse to start without a valid `data/manifest/M0.json` (written by a later task; format in `src/tradebot/gate.py`). `download` refuses any date from 2026-11-17 without it.
+- **The M0 gate.** `run` and `after-close` refuse to start without a valid `data/manifest/M0.json` (written by a later task; format in `src/tradebot/gate.py`). It must be a plain file there, not a link. `download` refuses any date from 2026-11-17 without it. Every writer asks the same gate.
+- Prices, sizes and volumes are exact decimals: parsed from the API's JSON text and stored as text, never through float.
 - `run` also refuses a day that is not a regular session, a session that has closed, and an OpenRouter key without enough of its limit left for the session.
 - `smoke` replays a pre-window day (default 2026-10-15) with assumed receipt times, calls the real models and checks the stream code against Alpaca's test stream. `--smoke` never unlocks window dates.
 
@@ -101,7 +102,8 @@ Data lands under `data/` (gitignored, never commit it; `--data DIR` before the c
 
 | Module in `src/tradebot/` | What it holds |
 | --- | --- |
-| `gate.py` | the M0 gate and the smoke/evaluation separation |
+| `gate.py` | the M0 gate (`Permit`) and the smoke/evaluation separation |
+| `redact.py` | removes credentials from everything printed, logged or stored |
 | `shadow.py`, `runner.py` | the commands and the live session (plan §4.1 steps 1 and 6) |
 | `stream.py`, `alpaca_data.py`, `download.py`, `store.py` | Alpaca streams and REST, Parquet files |
 | `afterclose.py`, `shadowlog.py` | execution coverage and the decision log |
@@ -114,7 +116,7 @@ The bot will read its keys from `~/.config/trade-bot-5000/bot.env` (mode 600), o
 APCA_API_KEY_ID=...          # Alpaca *paper* account key
 APCA_API_SECRET_KEY=...
 APCA_API_BASE_URL=https://paper-api.alpaca.markets
-OPENROUTER_API_KEY=...       # key with a $15 monthly credit limit
+OPENROUTER_API_KEY=...       # key with a $20 monthly credit limit (D-0027)
 DASHBOARD_PASSWORD=...
 ```
 

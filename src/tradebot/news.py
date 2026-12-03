@@ -59,7 +59,7 @@ def news_features(
 # by `engine.py`.
 
 SYMBOLS = ("SPY", "QQQ", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AMD")  # D-0002
-PAIR_TTL = timedelta(minutes=10)
+PAIR_TTL = timedelta(minutes=10)  # sent only strictly before r + 10 min (C8.7)
 TONE_TIE_ORDER = ("neutral", "negative", "positive")
 
 

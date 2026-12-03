@@ -9,6 +9,7 @@ Only market-data hosts are contacted. There is no trading stream here.
 """
 
 import asyncio
+import json
 import logging
 import socket
 import struct
@@ -16,11 +17,12 @@ import threading
 from collections.abc import Callable, Sequence
 from datetime import datetime
 
-import msgpack
+import websockets
 from alpaca.data.live.news import NewsDataStream
 from alpaca.data.live.stock import StockDataStream
 
 from tradebot import store
+from tradebot.alpaca_data import decimal_field, parse_json
 from tradebot.clock import Clock
 
 TEST_STREAM_URL = "wss://stream.data.alpaca.markets/v2/test"  # fake symbol FAKEPACA
@@ -28,9 +30,13 @@ _PING = {"ping_interval": 10, "ping_timeout": 10, "max_queue": 4096}
 
 
 def quiet_libraries() -> None:
-    """websockets logs whole frames, auth message included, at DEBUG. Never allow that."""
-    for name in ("websockets", "urllib3", "alpaca"):
-        logging.getLogger(name).setLevel(logging.WARNING)
+    """These libraries log server text and whole frames (the auth message included, at
+    DEBUG). Nothing of theirs is logged at all; what matters is recorded as events."""
+    for name in ("websockets", "urllib3", "alpaca", "requests"):
+        logger = logging.getLogger(name)
+        logger.handlers = [logging.NullHandler()]
+        logger.propagate = False
+        logger.setLevel(logging.CRITICAL + 1)
 
 
 class Inbox:
@@ -38,12 +44,14 @@ class Inbox:
 
     The stamp is taken under the lock, so once `drain` has run at time T, nothing stamped
     at or before T can still appear: a snapshot cannot miss data that was received.
+    Call results are stamped and put under the same `lock` by the caller.
     """
 
     def __init__(self, clock: Clock):
         self._clock = clock
         self._items: list[tuple] = []
-        self._ready = threading.Condition()
+        self.lock = threading.RLock()
+        self._ready = threading.Condition(self.lock)
 
     def put(self, kind: str, source: str, payload=None, at: datetime | None = None) -> None:
         with self._ready:
@@ -58,11 +66,60 @@ class Inbox:
         return items
 
 
+class _NoRedirect(websockets.connect):
+    """The host that is connected to is the host that gets the keys: never follow."""
+
+    def process_redirect(self, exc: Exception) -> Exception | str:
+        return exc
+
+
 class _Recording:
-    """Mixed in before an alpaca-py stream class."""
+    """Mixed in before an alpaca-py stream class (pinned: these are its internals).
+
+    Frames are JSON text, not msgpack, so that prices keep every digit (C5). The server's
+    error text is never put in an exception: only its numeric code."""
 
     inbox: Inbox
     source: str
+
+    async def _expect(self, wanted: str, what: str) -> None:
+        reply = parse_json(await self._ws.recv())
+        first = reply[0] if isinstance(reply, list) and reply else {}
+        if first.get("T") == "success" and first.get("msg") == wanted:
+            return
+        try:
+            code = int(first.get("code", 0))
+        except (TypeError, ValueError, ArithmeticError):
+            code = 0
+        self.inbox.put("error", self.source, code)
+        raise ValueError(f"{what} failed (code {code})")
+
+    async def _connect(self) -> None:
+        params = dict(self._websocket_params or {})
+        self._ws = await _NoRedirect(self._endpoint, **params)
+        try:
+            await self._expect("connected", "connect")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("connect failed") from None
+
+    async def _auth(self) -> None:
+        try:
+            message = {"action": "auth", "key": self._api_key, "secret": self._secret_key}
+            await self._ws.send(json.dumps(message))
+            await self._expect("authenticated", "authentication")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("authentication failed") from None
+
+    async def _send_subscribe_msg(self) -> None:
+        message: dict = {"action": "subscribe"}
+        for channel, handlers in self._handlers.items():
+            if handlers and channel not in ("cancelErrors", "corrections"):
+                message[channel] = list(handlers)
+        await self._ws.send(json.dumps(message))
 
     async def _consume(self, run=None) -> bool:
         while True:
@@ -97,6 +154,7 @@ class Stream:
     """One recording stream on its own thread."""
 
     def __init__(self, source: str, client, subscribe: Callable, inbox: Inbox):
+        quiet_libraries()
         client.inbox, client.source = inbox, source
         self._client = client
         subscribe(client)
@@ -131,17 +189,9 @@ def news_stream(key: str, secret: str, inbox: Inbox) -> Stream:
     return Stream("news", client, lambda s: s.subscribe_news(_ignore, "*"), inbox)
 
 
-def _ns(value) -> int:
-    if isinstance(value, msgpack.Timestamp):
-        return value.seconds * 1_000_000_000 + value.nanoseconds
-    if isinstance(value, str):
-        return store.parse_ns(value)
-    raise ValueError("not a timestamp")
-
-
 def decode(payload) -> list:
-    """A msgpack frame, or an already decoded list of messages (smoke replay, tests)."""
-    return msgpack.unpackb(payload) if isinstance(payload, bytes) else payload
+    """A JSON text frame, or an already decoded list of messages (smoke replay, tests)."""
+    return parse_json(payload) if isinstance(payload, str | bytes) else payload
 
 
 def feed(runner, source: str, payload, received: datetime) -> None:
@@ -158,23 +208,24 @@ def feed(runner, source: str, payload, received: datetime) -> None:
             if kind == "q":
                 runner.on_quote(
                     message["S"],
-                    _ns(message["t"]),
-                    float(message["bp"]),
-                    float(message["ap"]),
-                    (float(message.get("bs", 0)), float(message.get("as", 0))),
+                    store.parse_ns(message["t"]),
+                    decimal_field(message["bp"]),
+                    decimal_field(message["ap"]),
+                    (decimal_field(message.get("bs", 0)), decimal_field(message.get("as", 0))),
                     received,
                 )
             elif kind == "b":
-                values = tuple(float(message[k]) for k in ("o", "h", "l", "c", "v", "vw"))
-                runner.on_bar(message["S"], _ns(message["t"]), values, received)
+                keys = ("o", "h", "l", "c", "v", "vw")
+                values = tuple(decimal_field(message[k]) for k in keys)
+                runner.on_bar(message["S"], store.parse_ns(message["t"]), values, received)
             elif kind == "n":
                 runner.on_news(
                     str(message["id"]),
                     list(message.get("symbols") or ()),
                     message.get("headline") or "",
                     message.get("summary") or "",
-                    _ns(message["created_at"]),
-                    _ns(message["updated_at"]),
+                    store.parse_ns(message["created_at"]),
+                    store.parse_ns(message["updated_at"]),
                     received,
                 )
             elif kind == "subscription":

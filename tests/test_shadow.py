@@ -3,50 +3,65 @@
 import ast
 import asyncio
 import json
-from datetime import UTC, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-import msgpack
 import pytest
-from plan_helpers import SESSION, World, earlier, identity, ms, news_reply, pins, price_reply
+from plan_helpers import (
+    SESSION,
+    D,
+    World,
+    earlier,
+    identity,
+    ms,
+    news_reply,
+    permit,
+    price_reply,
+)
 
 from tradebot import decision, shadow, store, stream
+from tradebot import runner as runner_module
 from tradebot.alpaca_data import Session
-from tradebot.clock import SimulatedClock, SystemClock
+from tradebot.clock import SimulatedClock, SteadyClock
 from tradebot.decision import PINNED_MODELS, CallOutcome
 from tradebot.download import Unit
-from tradebot.gate import GateError, open_paths
+from tradebot.gate import GateError
 from tradebot.market import ET
 from tradebot.runner import ModelStatus
 from tradebot.shadowlog import ShadowLog
 
 
-def stamp(ns: int) -> msgpack.Timestamp:
-    return msgpack.Timestamp(ns // 1_000_000_000, ns % 1_000_000_000)
+def rfc(at: datetime) -> str:
+    return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def frame(*messages: str) -> str:
+    return "[" + ",".join(messages) + "]"
 
 
 def test_frames_keep_nanoseconds_and_drive_coverage(tmp_path):
     world = World(tmp_path)
     at = SESSION.tau(30)
     t_ns = store.to_ns(at) + 1
-    quote = {"T": "q", "S": "AAPL", "t": stamp(t_ns), "bp": 1.0, "ap": 1.1, "bs": 1, "as": 1}
-    bar = {"T": "b", "S": "AAPL", "t": stamp(store.to_ns(SESSION.open)), "o": 1, "h": 1, "l": 1,
-           "c": 1, "v": 10, "vw": 1}  # fmt: skip
-    stream.feed(world.runner, "stocks", msgpack.packb([quote, bar]), at)
+    stamp = rfc(at).replace("000000Z", "000000001Z")
+    quote = f'{{"T":"q","S":"AAPL","t":"{stamp}","bp":1.0,"ap":1.1,"bs":1,"as":1}}'
+    bar = (f'{{"T":"b","S":"AAPL","t":"{rfc(SESSION.open)}","o":1,"h":1,"l":1,'
+           '"c":1,"v":10,"vw":1}')  # fmt: skip
+    stream.feed(world.runner, "stocks", frame(quote, bar), at)
     assert world.runner._quotes["AAPL"][0][0] == t_ns
     assert list(world.runner._bars["AAPL"]) == [0]
-    stream.feed(world.runner, "news", msgpack.packb([{"T": "success", "msg": "connected"}]), at)
+    stream.feed(world.runner, "news", '[{"T":"success","msg":"connected"}]', at)
     assert not world.runner.coverage.connected
-    stream.feed(world.runner, "news", msgpack.packb([{"T": "subscription", "news": ["*"]}]), at)
+    stream.feed(world.runner, "news", '[{"T":"subscription","news":["*"]}]', at)
     assert world.runner.coverage.connected
-    news = {"T": "n", "id": 5, "symbols": ["AAPL"], "headline": "h", "created_at": stamp(t_ns),
-            "updated_at": "2026-12-07T15:00:00Z"}  # fmt: skip
-    stream.feed(world.runner, "news", msgpack.packb([news]), at)
+    news = (f'{{"T":"n","id":5,"symbols":["AAPL"],"headline":"h","created_at":"{stamp}",'
+            '"updated_at":"2026-12-07T15:00:00Z"}')  # fmt: skip
+    stream.feed(world.runner, "news", frame(news), at)
     assert world.runner.counts["news_pairs"] == 1
-    stream.feed(world.runner, "news", msgpack.packb([{"T": "error", "code": 406}]), at + ms(1))
+    stream.feed(world.runner, "news", '[{"T":"error","code":406}]', at + ms(1))
     assert not world.runner.coverage.connected
-    stream.feed(world.runner, "stocks", b"\xc1garbage", at)
-    stream.feed(world.runner, "stocks", [{"T": "q", "S": "AAPL"}], at)
+    stream.feed(world.runner, "stocks", "garbage", at)
+    stream.feed(world.runner, "stocks", '[{"T":"q","S":"AAPL"}]', at)
     assert world.runner.counts["event:bad_frame"] == 1
     assert world.runner.counts["event:bad_message"] == 1
 
@@ -119,7 +134,8 @@ def test_nothing_in_the_shadow_code_can_place_an_order():
     """No order type, trading client or order path is imported or requested."""
     package = Path(shadow.__file__).parent
     modules = ["shadow", "runner", "stream", "alpaca_data", "download", "afterclose", "store",
-               "shadowlog", "gate", "features", "news", "question", "decision"]  # fmt: skip
+               "shadowlog",
+               "gate", "redact", "features", "news", "question", "decision"]  # fmt: skip
     for name in modules:
         tree = ast.parse((package / f"{name}.py").read_text())
         for node in ast.walk(tree):
@@ -143,26 +159,29 @@ class FakeCaller:
     def close(self):
         pass
 
-    def call(self, body, not_after=None):
+    def call(self, body, may_send=None, publish=None, lock=None):
         sent = self.clock.now()
-        if not_after is not None and sent > not_after:
-            return CallOutcome(None, None, None, None, None, "unsent_late")
+        refusal = may_send(sent) if may_send else None
+        if refusal:
+            publish(CallOutcome(None, None, None, None, None, refusal))
+            return
         request = json.loads(body)
         model = request["model"]
         news = "material" in request["questions"]
         reply = news_reply(model) if news else price_reply(model)
-        return CallOutcome(sent, sent + ms(5), 5.0, 200, reply, None)
+        with lock:
+            publish(CallOutcome(sent, self.clock.now(), 5.0, 200, reply, None))
 
 
 def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     monkeypatch.setattr(shadow, "FINALIZE_AFTER", timedelta(milliseconds=800))
+    monkeypatch.setattr(stream, "sntp_offset_ms", lambda: 0.0)
     # This checks the wiring on shared CI machines, which can stall for over 100 ms. The
-    # exact send window is tested on a simulated clock (test_price_eligibility and the
-    # caller tests), so it is widened here.
+    # exact send window is swept on a simulated clock (test_findings), so it is widened.
     window = ms(600)
-    monkeypatch.setattr(shadow, "SEND_WINDOW", window)
+    monkeypatch.setattr(runner_module, "SEND_WINDOW", window)
     monkeypatch.setattr(decision, "SEND_WINDOW", window)
-    clock = SystemClock()
+    clock = SteadyClock()
     # a session placed so that the snapshot of bar 30 is 4 seconds from now
     kappa = clock.now() + timedelta(seconds=4)
     opened = kappa - timedelta(minutes=31, milliseconds=500)
@@ -170,27 +189,24 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     session = Session(day, opened, opened + timedelta(minutes=390))
     tau = session.tau(30)
 
-    def rfc(at):
-        return at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
     messages = [(session.news_connect, "news", {"T": "subscription"})]
     for j in range(31):
         bar = {"T": "b", "S": "AAPL", "t": rfc(session.tau(j) - timedelta(minutes=1))}
-        bar |= {k: 100 + j * 0.01 for k in ("o", "h", "l", "c", "vw")} | {"v": 10}
+        bar |= {k: D(100 + j) / 100 + 99 for k in ("o", "h", "l", "c", "vw")} | {"v": 10}
         messages.append((min(session.tau(j), clock.now()), "stocks", bar))
-    quote = {"T": "q", "S": "AAPL", "t": rfc(tau - ms(100)), "bp": 100.0, "ap": 100.02}
+    quote = {"T": "q", "S": "AAPL", "t": rfc(tau - ms(100)), "bp": D("100.00"), "ap": D("100.02")}
     messages.append((tau, "stocks", quote))
     item = {"T": "n", "id": 1, "symbols": ["AAPL"], "headline": "Synthetic raises"}
     item |= {"created_at": rfc(tau), "updated_at": rfc(tau)}
     messages.append((clock.now() + ms(200), "news", item))
 
-    paths = open_paths(tmp_path, smoke=True)
+    arm = permit(tmp_path)
     runner = shadow.run_session(
-        paths, session, pins(), True, {"AAPL": earlier()}, "hash", "sip", "unused", clock,
-        [30], ["AAPL"], shadow.replay_streams(sorted(messages, key=lambda m: m[0])),
+        arm, session, [session], {"AAPL": earlier()}, "unused-key", clock, [30], ["AAPL"],
+        shadow.replay_streams(sorted(messages, key=lambda m: m[0])),
         make_caller=lambda: FakeCaller(clock), end=kappa + timedelta(seconds=1), workers=8,
     )  # fmt: skip
-    log = ShadowLog(paths.log)
+    log = ShadowLog(arm)
     calls = log.rows("SELECT * FROM calls ORDER BY seq")
     price = [c for c in calls if c["kind"] == "price"]
     assert [(c["reason"], c["outcome"]) for c in price] == [(None, "score")] * 8
@@ -205,23 +221,25 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     assert len(decisions) == 8 and all(d["score"] == 0.6 for d in decisions)
     (snapshot,) = log.rows("SELECT * FROM snapshots")
     assert snapshot["decidable"] and timedelta() <= snapshot["written_at"] - naive < window
+    (run,) = log.rows("SELECT * FROM runs")
+    assert run["m0_sha256"] == arm.m0.sha256 and run["exec_feed"] == "sip"
     log.close()
-    assert list((paths.shadow / "recorded").rglob("*.parquet"))
+    assert list((arm.paths.shadow / "recorded").rglob("*.parquet"))
     assert runner.cost_usd > 0
-    assert not (tmp_path / "shadow").exists()  # smoke never touches the evaluation log
-    shadow.smoke_report(paths)
+    shadow.smoke_report(arm)
 
 
 def test_replayed_receipt_times_cut_at_the_last_snapshot(tmp_path):
     session = SESSION
-    paths = open_paths(tmp_path, smoke=True)
-    day = session.day
+    arm = permit(tmp_path)
+    paths, day, one = arm.paths, session.day, D("1.0")
     minutes = (store.to_ns(session.open) + k * 60_000_000_000 for k in range(40))
-    rows = [("AAPL", ns, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, ns) for ns in minutes]
-    store.write_table(Unit("bars", "iex", "AAPL", day).path(paths), store.BARS, [rows])
+    rows = [("AAPL", ns, one, one, one, one, one, one, ns) for ns in minutes]
+    store.write_table(arm, Unit("bars", "iex", "AAPL", day).path(paths), store.BARS, [rows])
     ns = store.to_ns(session.tau(30))
-    quotes = [("AAPL", t, 1.0, 1.1, t, 0, 1.0, 1.0) for t in (ns, ns + 10**12)]
-    store.write_table(Unit("quotes", "iex", "AAPL", day).path(paths), store.QUOTES, [quotes])
+    quotes = [("AAPL", t, one, D("1.1"), t, 0, one, one, True) for t in (ns, ns + 10**12)]
+    unit = Unit("quotes", "iex", "AAPL", day)
+    store.write_table(arm, unit.path(paths), store.QUOTES, [quotes])
     messages = shadow.replay_messages(paths, session, "AAPL", [30], [])
     kinds = [m[2]["T"] for m in messages]
     assert kinds.count("b") == 31 and kinds.count("q") == 1
@@ -243,6 +261,7 @@ def test_one_failing_step_does_not_end_the_session(tmp_path, capsys):
 
 
 def test_a_status_from_another_m0_is_refused(tmp_path):
-    ModelStatus(tmp_path / "s.json", "one", pins())
+    arm = permit(tmp_path)
+    ModelStatus(arm, "one", arm.m0.models)
     with pytest.raises(GateError):
-        ModelStatus(tmp_path / "s.json", "two", pins())
+        ModelStatus(arm, "two", arm.m0.models)

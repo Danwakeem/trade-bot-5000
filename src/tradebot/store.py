@@ -16,19 +16,23 @@ import os
 import threading
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
 import numpy as np
 import pandas as pd
 
+from tradebot import redact
+from tradebot.gate import Permit
 from tradebot.market import DUCKDB_CONFIG
 
-# column -> "s" text, "f" float, "i" integer, "t" UTC timestamp given as integer nanoseconds
-BARS = {"symbol": "s", "ts": "t", "open": "f", "high": "f", "low": "f", "close": "f"}
-BARS |= {"volume": "f", "vwap": "f", "ts_ns": "i"}
-QUOTES = {"symbol": "s", "ts": "t", "bid": "f", "ask": "f", "ts_ns": "i", "seq": "i"}
-QUOTES |= {"bid_size": "f", "ask_size": "f"}
+# column -> "s" text, "d" Decimal kept as its exact text, "b" bool, "i" integer,
+# "t" UTC timestamp given as integer nanoseconds
+BARS = {"symbol": "s", "ts": "t", "open": "d", "high": "d", "low": "d", "close": "d"}
+BARS |= {"volume": "d", "vwap": "d", "ts_ns": "i"}
+QUOTES = {"symbol": "s", "ts": "t", "bid": "d", "ask": "d", "ts_ns": "i", "seq": "i"}
+QUOTES |= {"bid_size": "d", "ask_size": "d", "valid": "b"}
 NEWS_HISTORY = {"news_id": "s", "symbol": "s", "created_at": "t", "updated_at": "t"}
 NEWS_HISTORY |= {"headline": "s", "summary": "s"}
 LIVE_BARS = BARS | {"received_at": "t"}
@@ -60,38 +64,55 @@ def parse_ns(text: str) -> int:
     return to_ns(instant) + int(digits.ljust(9, "0") or 0)
 
 
-_SQL = {"s": "VARCHAR", "f": "DOUBLE", "i": "BIGINT", "t": "TIMESTAMP WITH TIME ZONE"}
+_SQL = {"s": "VARCHAR", "d": "VARCHAR", "b": "BOOLEAN", "i": "BIGINT"}
+_SQL["t"] = "TIMESTAMP WITH TIME ZONE"
+
+
+def _decimal_text(value) -> str:
+    if not isinstance(value, Decimal):
+        raise TypeError("prices, sizes and volumes are written from Decimal only (C5)")
+    return str(value)
 
 
 def _frame(columns: dict[str, str], rows: list[tuple]) -> pd.DataFrame:
+    known = redact.secrets()
     data = {}
     for n, (name, kind) in enumerate(columns.items()):
         values = [row[n] for row in rows]
         if kind == "t":
             micros = pd.array([(v + 999) // 1000 for v in values], dtype="int64")
             data[name] = pd.to_datetime(micros, unit="us", utc=True)
+        elif kind == "s":
+            clean = {v: redact.scrub(v, known) for v in set(values)}
+            data[name] = pd.Series([clean[v] for v in values], dtype="str")
+        elif kind == "d":
+            data[name] = pd.Series([_decimal_text(v) for v in values], dtype="str")
         else:
-            dtype = {"s": "str", "f": "float64", "i": "int64"}[kind]
+            dtype = {"i": "int64", "b": "bool"}[kind]
             data[name] = pd.Series(values, dtype=dtype)
     return pd.DataFrame(data)
 
 
 def write_table(
+    permit: Permit,
     path: Path,
     columns: dict[str, str],
     batches: Iterable[list[tuple]],
     spill: bool = False,
 ) -> int:
-    """Write batches of rows atomically (a file that exists is complete); return the count.
+    """The one writer of market data. Atomic (a file that exists is complete); returns the
+    row count. The permit is asked about the path and about every timestamp of every row.
 
     With `spill`, batches are staged in a scratch database on disk, so a day of quotes
     need not fit in memory. If `batches` raises, nothing is left behind."""
+    permit.require_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
     scratch = path.with_name(path.name + ".scratch") if spill else None
     spec = ", ".join(f'"{n}" {_SQL[k]}' for n, k in columns.items())
     select = ", ".join(f'CAST("{n}" AS {_SQL[k]})' for n, k in columns.items())
     target = str(partial).replace("'", "''")
+    timed = [n for n, k in enumerate(columns.values()) if k == "t"]
     count = 0
     try:
         if scratch:
@@ -100,6 +121,7 @@ def write_table(
             db.execute(f"CREATE TABLE t ({spec})")
             for rows in batches:
                 if rows:
+                    permit.require_ns(row[n] for row in rows for n in timed)
                     db.register("frame", _frame(columns, rows))
                     db.execute(f"INSERT INTO t SELECT {select} FROM frame")
                     db.unregister("frame")
@@ -128,10 +150,11 @@ def read_array(path: Path, column: str, where: str = "TRUE") -> np.ndarray:
         return np.asarray(db.execute(query, [str(path)]).fetchnumpy()["v"], dtype=np.int64)
 
 
-def write_json(path: Path, value) -> None:
+def write_json(permit: Permit, path: Path, value) -> None:
+    permit.require_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
-    partial.write_text(json.dumps(value, indent=1))
+    partial.write_text(json.dumps(redact.scrub_value(value), indent=1))
     os.replace(partial, path)
 
 
@@ -141,8 +164,9 @@ class Recorder:
 
     COLUMNS = {"bars": LIVE_BARS, "quotes": LIVE_QUOTES, "news": LIVE_NEWS}
 
-    def __init__(self, directory: Path, run_id: str):
-        self._directory, self._run_id = directory, run_id
+    def __init__(self, permit: Permit, directory: Path, run_id: str):
+        permit.require_path(directory)
+        self._permit, self._directory, self._run_id = permit, directory, run_id
         self._buffers: dict[str, list] = {name: [] for name in self.COLUMNS}
         self._part = 0
         self._lock = threading.Lock()
@@ -160,4 +184,4 @@ class Recorder:
                 rows, self._buffers[name] = self._buffers[name], []
             if rows:
                 part = f"{self._run_id}-{self._part:05d}.parquet"
-                write_table(self._directory / name / part, columns, [rows])
+                write_table(self._permit, self._directory / name / part, columns, [rows])

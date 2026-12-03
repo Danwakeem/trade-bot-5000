@@ -11,11 +11,13 @@ Times are UTC TIMESTAMPs; exact exchange times are `*_ns` integers.
 """
 
 import json
-from datetime import UTC, datetime
-from pathlib import Path
+from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import duckdb
 
+from tradebot import redact
+from tradebot.gate import Permit
 from tradebot.market import DUCKDB_CONFIG
 
 _T, _S, _I, _F, _B = "TIMESTAMP", "VARCHAR", "BIGINT", "DOUBLE", "BOOLEAN"
@@ -27,7 +29,7 @@ TABLES = {
     "snapshots": {
         "run_id": _S, "session": _S, "symbol": _S, "i": _I, "tau": _T, "kappa": _T,
         "written_at": _T, "decidable": _B, "reasons": _S, "news_covered": _B, "support": _B,
-        "features": _S, "quote_t_ns": _I, "quote_received_at": _T, "bid": _F, "ask": _F,
+        "features": _S, "quote_t_ns": _I, "quote_received_at": _T, "bid": _S, "ask": _S,
         "bar_received_at": _T,
     },
     "calls": {
@@ -49,15 +51,24 @@ TABLES = {
 }  # fmt: skip
 
 
-def _adapt(value):
+def _adapt(value, known: set[str]):
+    """Scrubbed; times as naive UTC; prices as their exact text (C5)."""
     if isinstance(value, datetime):
         return value.astimezone(UTC).replace(tzinfo=None)
+    if isinstance(value, Decimal):
+        return str(value)
+    value = redact.scrub_value(value, known)
     return json.dumps(value) if isinstance(value, dict | list) else value
 
 
 class ShadowLog:
-    def __init__(self, path: Path | str):
-        self._db = duckdb.connect(str(path), config=DUCKDB_CONFIG)
+    """Opened with a permit, and every row asks it: no window session without M0, no
+    evaluation snapshot without M0."""
+
+    def __init__(self, permit: Permit):
+        self._permit = permit
+        permit.require_path(permit.paths.log)
+        self._db = duckdb.connect(str(permit.paths.log), config=DUCKDB_CONFIG)
         for table, columns in TABLES.items():
             spec = ", ".join(f'"{n}" {t}' for n, t in columns.items())
             self._db.execute(f"CREATE TABLE IF NOT EXISTS {table} ({spec})")
@@ -71,11 +82,29 @@ class ShadowLog:
             unknown = set(row) - set(columns)
             if unknown:
                 raise ValueError(f"unknown column in {table}: {sorted(unknown)}")
+            day = date.fromisoformat(row["session"])
+            self._permit.require_days([day])
+            if table == "snapshots":
+                self._permit.require_snapshot(day)
+            self._permit.require_times(row.values())
+        known = redact.secrets()
         names = ", ".join(f'"{n}"' for n in columns)
         marks = "(" + ", ".join("?" for _ in columns) + ")"
-        values = [_adapt(row.get(n)) for row in rows for n in columns]
+        values = [_adapt(row.get(n), known) for row in rows for n in columns]
         self._db.execute(
             f"INSERT INTO {table} ({names}) VALUES {', '.join([marks] * len(rows))}", values
+        )
+
+    def complete_snapshot(self, run_id: str, session: str, i: int, written_at: datetime) -> None:
+        self._db.execute(
+            "UPDATE snapshots SET written_at = ? WHERE run_id = ? AND session = ? AND i = ?",
+            [_adapt(written_at, set()), run_id, session, i],
+        )
+
+    def discard_snapshot(self, run_id: str, session: str, i: int) -> None:
+        self._db.execute(
+            "DELETE FROM snapshots WHERE run_id = ? AND session = ? AND i = ?",
+            [run_id, session, i],
         )
 
     def rows(self, sql: str, parameters: list | None = None) -> list[dict]:

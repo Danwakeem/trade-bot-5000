@@ -17,13 +17,13 @@ from tradebot import store
 from tradebot.alpaca_data import Session
 from tradebot.download import Unit, download, units
 from tradebot.features import FRESH_NS
-from tradebot.gate import GateError, Paths
+from tradebot.gate import GateError, Paths, Permit
 from tradebot.news import SYMBOLS
 from tradebot.shadowlog import ShadowLog
 
 SIP_DELAY = timedelta(minutes=16)  # the free plan withholds the latest 15 minutes of SIP
 MAX_RETRIES = 5
-_VALID = "isfinite(bid) AND isfinite(ask) AND bid > 0 AND ask >= bid"
+_VALID = "valid"  # decided exactly, in Decimal, when the quote was written
 
 
 def _fresh(times: np.ndarray, instant_ns: int) -> bool:
@@ -70,7 +70,7 @@ def log_counts(log: ShadowLog, session: Session) -> dict:
         "SELECT count(*) AS records, coalesce(sum(decidable::INT), 0) AS decidable, "
         "coalesce(sum(support::INT), 0) AS support FROM "
         "(SELECT symbol, i, bool_or(decidable) AS decidable, bool_or(support) AS support "
-        "FROM snapshots WHERE session = ? GROUP BY symbol, i)",
+        "FROM snapshots WHERE session = ? AND written_at IS NOT NULL GROUP BY symbol, i)",
         day,
     )[0]
     return {
@@ -119,10 +119,9 @@ def summary_path(paths: Paths, day: date):
 
 
 def after_close(
-    paths: Paths,
+    permit: Permit,
     session: Session,
     sessions: list[Session],
-    exec_feed: str,
     source,
     log: ShadowLog,
     now: datetime,
@@ -130,6 +129,8 @@ def after_close(
     report=print,
 ) -> list[dict]:
     """Process `session`, then retry earlier incomplete ones. `sessions` is the calendar."""
+    exec_feed = permit.require_m0().exec_feed  # the after-close job is evaluation work
+    paths = permit.paths
     if now < session.close + SIP_DELAY:
         raise GateError("too early: SIP history lags by 15 minutes after the close")
     todo = [(session, False)]
@@ -152,11 +153,11 @@ def after_close(
         if is_retry:
             retried.append(session.day.isoformat())
         tally: Counter = Counter()
-        tally.update(download(session_units(target, symbols), source, paths, report=report))
+        tally.update(download(session_units(target, symbols), source, permit, report=report))
         summary = summarize(paths, target, exec_feed, log, symbols)
         summary["retried_after"] = retried
         summary["resolved"] = summary["download_complete"] or len(retried) >= MAX_RETRIES
         summary["download_units"] = dict(tally)
-        store.write_json(path, summary)
+        store.write_json(permit, path, summary)
         results.append(summary)
     return results

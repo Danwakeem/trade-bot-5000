@@ -30,6 +30,7 @@ import select
 import socket
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -410,8 +411,17 @@ def _probability(value) -> bool:
     return _number(value) and 0 <= value <= 1
 
 
+# The documented fields of each answer type. An answer with any other is not understood.
+def _answer_of(answer, kind: str) -> bool:
+    if not isinstance(answer, dict) or answer.get("type") != kind:
+        return False
+    if not set(answer) <= _ANSWER_FIELDS[kind]:
+        return False
+    return "confidence" not in answer or _probability(answer["confidence"])
+
+
 def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
-    if not isinstance(answer, dict) or answer.get("type") != "choice":
+    if not _answer_of(answer, "choice"):
         return None
     raw, choice = answer.get("probabilities"), answer.get("choice")
     if not isinstance(raw, dict) or set(raw) != set(options):
@@ -426,16 +436,20 @@ def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
 
 
 def _price_answer(answers: dict) -> dict | None:
-    probabilities = _choice(answers.get("direction_5m"), DIRECTIONS)
+    if set(answers) != {"direction_5m"}:
+        return None
+    probabilities = _choice(answers["direction_5m"], DIRECTIONS)
     if probabilities is None:
         return None
     return {"probabilities": probabilities, "score": probabilities["up"]}
 
 
 def _news_answer(answers: dict) -> dict | None:
-    material = answers.get("material")
-    tone = _choice(answers.get("tone"), TONES)
-    if not isinstance(material, dict) or material.get("type") != "noul" or tone is None:
+    if set(answers) != {"material", "tone"}:
+        return None
+    material = answers["material"]
+    tone = _choice(answers["tone"], TONES)
+    if not _answer_of(material, "noul") or tone is None:
         return None
     if not _probability(material.get("noul")):
         return None
@@ -450,6 +464,10 @@ def _usage(data: dict) -> dict:
     return {k: usage[k] for k in keys if _number(usage.get(k))}
 
 
+# A body that says something went wrong is not a success, whatever else it holds.
+_ERROR_FIELDS = ("error", "errors", "refusal")
+
+
 def classify(
     kind: str,
     status: int | None,
@@ -458,7 +476,8 @@ def classify(
     key: str = "",
 ) -> Classified:
     """Plan §3.3 for a `price` or `news` response. `identity` is I_m; None means no I_m is
-    established yet (smoke and calibration), so any complete pair matches."""
+    established yet (smoke and calibration), so any complete pair matches. `answer` is set
+    only for an identity match whose whole body is a clean, fully valid answer."""
     if status is None or body is None:
         return Classified("failure", "no_body")
     if status != 200:
@@ -483,6 +502,8 @@ def classify(
     }
     if identity is not None and (model, provider) != identity:
         return Classified("mismatch", "identity_mismatch", **common)
+    if any(name in data for name in _ERROR_FIELDS):
+        return Classified("match", "error_in_body", **common)
     answers = data.get("answers")
     parse = _price_answer if kind == "price" else _news_answer
     answer = parse(answers) if isinstance(answers, dict) else None
@@ -495,20 +516,40 @@ def eligible(
     sigma: datetime | None,
     sent_at: datetime | None,
     received_at: datetime | None,
-    latency_ms: float | None,
+    written: bool = True,
+    dispatched: bool = True,
 ) -> tuple[bool, str | None]:
-    """Plan §4.1 step 1. News calls pass `kappa=None, sigma=None`."""
+    """Plan v1.1 §4.1 step 1.1. A price response needs its case's snapshot record, a
+    dispatched call, `kappa <= e <= kappa + 100 ms`, `kappa < r <= sigma`, and
+    `e <= r <= e + 1,000 ms`. News calls pass `kappa=None, sigma=None`."""
+    price = kappa is not None
+    if price and not written:
+        return False, "no_snapshot_record"
+    if price and not dispatched:
+        return False, "not_dispatched"
     if sent_at is None:
         return False, "unsent"
-    if kappa is not None and sent_at > kappa + SEND_WINDOW:
+    if price and sent_at < kappa:
+        return False, "sent_before_kappa"
+    if price and sent_at > kappa + SEND_WINDOW:
         return False, "sent_late"
-    if received_at is None or latency_ms is None:
+    if received_at is None:
         return False, "no_response"
-    if sigma is not None and received_at > sigma:
+    if price and received_at <= kappa:
+        return False, "received_by_kappa"
+    if price and received_at > sigma:
         return False, "after_sigma"
-    if latency_ms > TIMEOUT_MS:
+    if received_at < sent_at:
+        return False, "received_before_sent"
+    if received_at - sent_at > timedelta(milliseconds=TIMEOUT_MS):
         return False, "latency_over_1000ms"
     return True, None
+
+
+def choose_pin(pairs: list[tuple[str, str]], model: str) -> tuple[str, str]:
+    """Plan §3.4: the first entry tagged with the model's author, else the first entry."""
+    author = model.split("/")[0]
+    return next((p for p in pairs if p[0] == author), pairs[0])
 
 
 def endpoints_path(model: str) -> str:
@@ -528,8 +569,7 @@ def pin_endpoint(status: int, body: bytes, model: str) -> tuple[str, str] | None
             return None
     except (ValueError, KeyError, TypeError, RecursionError):
         return None
-    author = model.split("/")[0]
-    return next((p for p in pairs if p[0] == author), pairs[0])
+    return choose_pin(pairs, model)
 
 
 def key_allows(status: int, body: bytes, needed_usd: float) -> bool:
@@ -610,37 +650,68 @@ class PersistentCaller:
         except Exception:
             self.close()
 
-    def call(self, body: bytes, not_after: datetime | None = None) -> CallOutcome:
-        """POST once. With `not_after`, nothing is sent later than that."""
+    def call(
+        self,
+        body: bytes,
+        may_send: Callable[[datetime], str | None] | None = None,
+        publish: Callable[["CallOutcome"], None] | None = None,
+        lock: AbstractContextManager | None = None,
+    ) -> CallOutcome:
+        """POST once.
+
+        `may_send(e)` is asked at the send instant and returns why not to send, if not.
+        The receipt time is read and the outcome published while holding `lock`, so that
+        publication order is receipt order. A body not complete within 1,000 ms of `e` is
+        a timeout and is discarded unread (plan v1.1 C8.9).
+        """
+        lock = lock or nullcontext()
+
+        def finish(outcome: CallOutcome) -> CallOutcome:
+            if publish:
+                publish(outcome)
+            return outcome
+
+        def unsent(reason: str) -> CallOutcome:
+            with lock:
+                return finish(CallOutcome(None, None, None, None, None, reason))
+
         sent_at = None
         watchdog = None
         try:
             self.warm()
             if self._connection is None:
-                return CallOutcome(None, None, None, None, None, "unsent_no_connection")
-            if not_after is not None and self._clock.now() > not_after:
-                return CallOutcome(None, None, None, None, None, "unsent_late")
+                return unsent("unsent_no_connection")
             sock = self._connection.sock
-            started = self._clock.monotonic_ns()
-            watchdog = threading.Timer(TIMEOUT_MS / 1000, _shutdown, [sock])
-            watchdog.daemon = True
-            watchdog.start()
             headers = {
                 "Authorization": f"Bearer {self._key}",
                 "Content-Type": "application/json",
             }
+            now = self._clock.now()
+            refusal = may_send(now) if may_send else None
+            if refusal:
+                return unsent(refusal)
+            sent_at = now
+            watchdog = threading.Timer((TIMEOUT_MS + 1) / 1000, _shutdown, [sock])
+            watchdog.daemon = True
+            watchdog.start()
             self._connection.request("POST", PATH, body=body, headers=headers)
-            sent_at = self._clock.now()
             response = self._connection.getresponse()
             data = response.read(MAX_BODY + 1)
-            received_at = self._clock.now()
-            latency = elapsed_ms(started, self._clock.monotonic_ns())
             if len(data) > MAX_BODY or not response.isclosed():
                 self.close()
-            return CallOutcome(sent_at, received_at, latency, response.status, data, None)
+            with lock:
+                received_at = self._clock.now()
+                if received_at - sent_at > timedelta(milliseconds=TIMEOUT_MS):
+                    self.close()
+                    return finish(CallOutcome(sent_at, None, None, None, None, "timeout"))
+                latency = (received_at - sent_at) / timedelta(milliseconds=1)
+                return finish(
+                    CallOutcome(sent_at, received_at, latency, response.status, data, None)
+                )
         except Exception as error:  # fail closed; messages are dropped
             timed_out = isinstance(error, TimeoutError) or (
-                sent_at is not None and self._clock.now() - sent_at >= timedelta(milliseconds=990)
+                sent_at is not None
+                and self._clock.now() - sent_at >= timedelta(milliseconds=TIMEOUT_MS)
             )
             self.close()
             if timed_out:
@@ -649,7 +720,8 @@ class PersistentCaller:
                 reason = "connection_error"
             else:
                 reason = f"client_error:{error_class(error)}"
-            return CallOutcome(sent_at, None, None, None, None, reason)
+            with lock:
+                return finish(CallOutcome(sent_at, None, None, None, None, reason))
         finally:
             if watchdog is not None:
                 watchdog.cancel()

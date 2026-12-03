@@ -6,11 +6,13 @@ client whose base URL is fixed to the paper endpoint (D-0006).
 Keys come from the environment (`scripts/with-keys`) and are never logged.
 """
 
+import json
 import os
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from alpaca.common.enums import BaseURL
 from alpaca.common.rest import RESTClient
@@ -87,6 +89,36 @@ def parse_calendar(rows: list) -> list[Session]:
     return sorted(sessions, key=lambda s: s.day)
 
 
+def next_scheduled_kappa(calendar: list[Session], after: datetime) -> datetime | None:
+    """The first scheduled eligible snapshot time strictly after `after` (plan v1.1 C3):
+    a matter of the calendar alone, whether or not any record gets written then."""
+    for session in sorted(calendar, key=lambda s: s.day):
+        for i in session.eligible_bars():
+            if session.kappa(i) > after:
+                return session.kappa(i)
+    return None
+
+
+def parse_json(text: str | bytes):
+    """Every number becomes an exact Decimal, straight from the text (plan v1.1 C5). The
+    one parser for historical pages and live frames."""
+    return json.loads(text, parse_float=Decimal, parse_int=Decimal)
+
+
+def decimal_field(value) -> Decimal:
+    """A price, size or volume from `parse_json`. A float means exactness is already lost."""
+    if isinstance(value, Decimal) and value.is_finite():
+        return value
+    if type(value) is int:
+        return Decimal(value)
+    raise ValueError("not an exact finite decimal")
+
+
+def _exact_json(response, **_) -> None:
+    """A requests response hook: alpaca-py calls `response.json()`; make it exact."""
+    response.json = lambda **__: parse_json(response.content)
+
+
 class AlpacaData:
     """Raw pages from the historical market-data and news APIs, and the paper calendar."""
 
@@ -97,6 +129,8 @@ class AlpacaData:
         self._paper = RESTClient(
             BaseURL.TRADING_PAPER, key, secret, api_version="v2", raw_data=True
         )
+        for client in (self._data, self._news):  # alpaca-py is pinned for this
+            client._session.hooks["response"].append(_exact_json)
         self._sleep, self._monotonic, self._last = sleep, monotonic, 0.0
 
     def __repr__(self) -> str:

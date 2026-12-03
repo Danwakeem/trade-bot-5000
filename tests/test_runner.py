@@ -61,7 +61,7 @@ def test_late_data_cannot_change_a_snapshot(tmp_path):
     world.bar(10, close=999, received=kappa)  # a second copy of a bar is ignored
     world.snapshot(BAR)
     row = snapshot_row(world)
-    assert (row["bid"], row["ask"]) == (100.0, 100.02)
+    assert (row["bid"], row["ask"]) == ("100.0", "100.02")
     (tmp_path / "clean").mkdir()
     clean = World(tmp_path / "clean")
     clean.market(BAR)
@@ -76,7 +76,7 @@ def test_the_latest_stamp_wins_even_if_received_earlier(tmp_path):
     world.quote(tau - ms(100), bid=100.01, ask=100.03, received=tau - ms(50))
     world.quote(tau - ms(200), bid=90, ask=91, received=tau)
     world.snapshot(BAR)
-    assert snapshot_row(world)["bid"] == 100.01
+    assert snapshot_row(world)["bid"] == "100.01"
 
 
 def test_dispatch_order_variants_and_request_contents(tmp_path):
@@ -135,12 +135,12 @@ def test_late_and_unsent_answers_never_decide(tmp_path):
     a, b, c, d = world.snapshot(BAR)
     after_sigma = outcome(a, price_reply(a.model), sent=ms(90), latency=960)  # sigma + 50 ms
     sent_late = outcome(b, price_reply(b.model), sent=ms(101), latency=100)
-    slow = outcome(c, price_reply(c.model), sent=ms(-100), latency=1001)
-    for job, result in ((a, after_sigma), (b, sent_late), (c, slow)):
+    early = outcome(c, price_reply(c.model), sent=ms(-100), latency=500)
+    for job, result in ((a, after_sigma), (b, sent_late), (c, early)):
         world.runner.on_result(job, result)
     world.runner.finalize(BAR)  # d never answered
     reasons = [decision(world, m)["reason"] for m in PINNED_MODELS]
-    assert reasons == ["after_sigma", "sent_late", "latency_over_1000ms", "no_answer"]
+    assert reasons == ["after_sigma", "sent_late", "sent_before_kappa", "no_answer"]
     assert all(r["score"] is None for r in world.rows("decisions"))
     classes = {r["class"] for r in world.rows("calls")}
     assert classes == {"match"}  # still classified, for identity telemetry
@@ -162,7 +162,7 @@ def test_an_eligible_identity_mismatch_freezes_at_receipt(tmp_path):
     assert decision(world, i=BAR + 1)["reason"] == "model_frozen"
     assert world.rows("events", "event = 'model_frozen'")
     # the freeze is for the whole run: a restart keeps it
-    again = ModelStatus(tmp_path / "status.json", "hash", pins())
+    again = ModelStatus(world.permit, world.permit.m0.sha256, world.permit.m0.models)
     assert again.of(JEV) == "frozen"
 
 
@@ -177,16 +177,17 @@ def test_an_ineligible_mismatch_defers_the_freeze_to_the_next_snapshot(tmp_path)
     assert JEV not in {j.model for j in world.snapshot(BAR + 1)}
     assert world.status.state["models"][JEV]["phi"] == SESSION.kappa(BAR + 1).isoformat()
     # a later eligible event cannot move Phi
-    assert world.status.mismatch(JEV, SESSION.kappa(BAR + 2), True) is None
+    assert world.status.mismatch(JEV, SESSION.kappa(BAR + 2), True, None) is None
 
 
 def test_an_earlier_eligible_freeze_discards_the_deferred_one(tmp_path):
     world = World(tmp_path)
     world.status.first_snapshot(SESSION.kappa(30))
-    now = SESSION.kappa(BAR)
-    assert world.status.mismatch(JEV, now, False) == "freeze_deferred"
-    assert world.status.mismatch(JEV, now + ms(10), True) == "frozen"
-    assert world.status.apply_deferred(SESSION.kappa(BAR + 1)) == []
+    now = SESSION.kappa(BAR) + ms(1100)
+    later = SESSION.kappa(BAR + 1)
+    assert world.status.mismatch(JEV, now, False, later) == "freeze_deferred"
+    assert world.status.mismatch(JEV, now + ms(10), True, later) == "frozen"
+    assert world.status.settle(SESSION.kappa(BAR + 2)) == []
     assert world.status.state["models"][JEV]["phi"] == (now + ms(10)).isoformat()
 
 
@@ -211,7 +212,7 @@ def test_a_failed_news_judgment_is_never_neutral(tmp_path):
         {"body": refusal},
         {"body": news_reply(), "status": 500},
         {"failure": "timeout"},
-        {"body": news_reply(), "latency": 1001},
+        {"body": news_reply(), "latency": 1001},  # never usable
         {"body": b"garbage"},
     ]
     for n, failure in enumerate(failures):

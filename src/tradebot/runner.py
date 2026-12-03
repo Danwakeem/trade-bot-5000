@@ -15,16 +15,24 @@ from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
+from decimal import Decimal
 
-from tradebot import store
-from tradebot.alpaca_data import Session
+from tradebot import redact, store
+from tradebot.alpaca_data import Session, next_scheduled_kappa
 from tradebot.clock import Clock
-from tradebot.decision import PINNED_MODELS, CallOutcome, Classified, classify, eligible
+from tradebot.decision import (
+    PINNED_MODELS,
+    SEND_WINDOW,
+    CallOutcome,
+    Classified,
+    classify,
+    eligible,
+)
 from tradebot.features import SnapshotQuote, snapshot_case, valid_quote
-from tradebot.gate import GateError, ModelPin
+from tradebot.gate import GateError, ModelPin, Permit
 from tradebot.market import Bar
 from tradebot.news import (
+    PAIR_TTL,
     SYMBOLS,
     Coverage,
     PairQueue,
@@ -64,14 +72,18 @@ class Job:
 
 
 class ModelStatus:
-    """`active`, `frozen` (from Phi) or `not_tested`, kept across sessions (plan §4.1)."""
+    """`active`, `frozen` (from Phi) or `not_tested`, kept across sessions (plan §4.1).
 
-    def __init__(self, path: Path, m0_sha256: str, models: Mapping[str, ModelPin]):
-        self._path = path
-        if path.exists():
-            self.state = json.loads(path.read_text())
+    A deferred freeze is stored as the time it takes effect, fixed from the calendar when
+    the response is received (C3); it does not depend on the bot running then."""
+
+    def __init__(self, permit: Permit, m0_sha256: str, models: Mapping[str, ModelPin]):
+        self._permit = permit
+        self._path = permit.paths.shadow / "model_status.json"
+        if self._path.exists():
+            self.state = json.loads(self._path.read_text())
             if self.state["m0"] != m0_sha256:
-                raise GateError(f"{path} was written under a different M0")
+                raise GateError(f"{self._path} was written under a different M0")
         else:
             self.state = {"m0": m0_sha256, "first_snapshot": None, "models": {}}
             for model, pin in models.items():
@@ -79,85 +91,102 @@ class ModelStatus:
                     "status": "not_tested" if pin.not_tested else "active",
                     "reason": pin.not_tested,
                     "phi": None,
-                    "deferred_after": None,
+                    "deferred_to": None,
                 }
             self._save()
 
     def _save(self) -> None:
-        store.write_json(self._path, self.state)
+        store.write_json(self._permit, self._path, self.state)
 
-    def of(self, model: str) -> str:
-        return self.state["models"][model]["status"]
+    def of(self, model: str, at: datetime | None = None) -> str:
+        """The status, counting a deferred freeze due by `at`. Reads only."""
+        entry = self.state["models"][model]
+        due = entry["deferred_to"]
+        if entry["status"] == "active" and due and at and datetime.fromisoformat(due) <= at:
+            return "frozen"
+        return entry["status"]
 
     def first_snapshot(self, at: datetime) -> None:
         if self.state["first_snapshot"] is None:
             self.state["first_snapshot"] = at.isoformat()
             self._save()
 
-    def mismatch(self, model: str, received: datetime, is_eligible: bool) -> str | None:
-        """The identity side effect of one mismatch. Returns what happened, if anything."""
-        entry = self.state["models"][model]
-        if entry["status"] != "active":
-            return None
-        if self.state["first_snapshot"] is None:
-            entry.update(status="not_tested", reason="identity changed before the window")
-            entry["deferred_after"] = None
-            what = "not_tested"
-        elif is_eligible:
-            entry.update(status="frozen", phi=received.isoformat(), reason="identity_mismatch")
-            entry["deferred_after"] = None
-            what = "frozen"
-        else:
-            waiting = entry["deferred_after"]
-            if waiting and datetime.fromisoformat(waiting) <= received:
-                return None
-            entry["deferred_after"] = received.isoformat()
-            what = "freeze_deferred"
-        self._save()
-        return what
-
-    def apply_deferred(self, kappa: datetime) -> list[str]:
-        """Step 1 of a snapshot time: deferred freezes scheduled strictly before it."""
+    def settle(self, at: datetime) -> list[str]:
+        """Apply every deferred freeze due by `at` (step 1, before anything else at `at`)."""
         frozen = []
         for model, entry in self.state["models"].items():
-            after = entry["deferred_after"]
-            if after and datetime.fromisoformat(after) < kappa and entry["status"] == "active":
-                entry.update(status="frozen", phi=kappa.isoformat(), reason="identity_mismatch")
-                entry["deferred_after"] = None
+            if entry["status"] == "active" and self.of(model, at) == "frozen":
+                entry.update(status="frozen", phi=entry["deferred_to"])
+                entry.update(reason="identity_mismatch", deferred_to=None)
                 frozen.append(model)
         if frozen:
             self._save()
         return frozen
 
+    def mismatch(
+        self, model: str, received: datetime, is_eligible: bool, next_kappa: datetime | None
+    ) -> str | None:
+        """The identity side effect of one mismatch, after `settle(received)`."""
+        entry = self.state["models"][model]
+        if entry["status"] != "active":
+            return None
+        first = self.state["first_snapshot"]
+        if first is None or received < datetime.fromisoformat(first):
+            entry.update(status="not_tested", reason="identity changed before the window")
+            entry["deferred_to"] = None
+            what = "not_tested"
+        elif is_eligible or next_kappa is None:  # no later kappa known: freeze at once
+            entry.update(status="frozen", phi=received.isoformat(), reason="identity_mismatch")
+            entry["deferred_to"] = None
+            what = "frozen"
+        else:
+            waiting = entry["deferred_to"]
+            if waiting and datetime.fromisoformat(waiting) <= next_kappa:
+                return None
+            entry["deferred_to"] = next_kappa.isoformat()
+            what = "freeze_deferred"
+        self._save()
+        return what
+
 
 class SessionRunner:
     def __init__(
         self,
+        permit: Permit,
         session: Session,
-        pins: Mapping[str, ModelPin],
-        news_entitlement: bool,
         status: ModelStatus,
         log: ShadowLog,
         recorder: store.Recorder,
         earlier: Mapping[str, Sequence[Mapping[int, float]]],
         clock: Clock,
         run_id: str,
+        calendar: Sequence[Session],
         symbols: Sequence[str] = SYMBOLS,
         seen_pairs: Mapping[str, Sequence[tuple]] | None = None,
-        identities: Mapping[str, tuple[str, str]] | None = None,
+        smoke_pins: Mapping[str, ModelPin] | None = None,
         key: str = "",
     ):
-        """`identities` is only for smoke runs without M0, where I_m is the first
-        response. `key` is used solely to refuse storing a served name that echoes it."""
+        """Pins, identities and news entitlement come from the permit's M0. Only a smoke
+        run, which is pre-window by the same permit, may pass pins of its own (and then
+        I_m is the first response). `key` only keeps an echoed key out of served names."""
+        permit.require_snapshot(session.day)
+        if permit.smoke:
+            pins, entitled = dict(smoke_pins or {}), True
+        else:
+            m0 = permit.require_m0()
+            if smoke_pins is not None:
+                raise GateError("an evaluation run takes its pins from M0 only")
+            pins, entitled = m0.models, m0.news_entitlement
         self.session = session
         self.symbols = tuple(sorted(symbols))
-        self.news_enabled = news_entitlement
+        self.news_enabled = entitled
         self.status = status
         self.coverage = Coverage()
         self.counts: Counter = Counter()
         self.cost_usd = 0.0
-        self.identities = {m: p.identity for m, p in pins.items()} | dict(identities or {})
+        self.identities = {m: p.identity for m, p in pins.items()}
         self._pins = pins
+        self._calendar = list(calendar)
         self._log = log
         self._recorder = recorder
         self._earlier = earlier
@@ -166,43 +195,45 @@ class SessionRunner:
         self._key = key
         self._seq = itertools.count()
         self._open_ns = store.to_ns(session.open)
-        self._bars: dict[str, dict[int, tuple[Bar, datetime]]] = {s: {} for s in self.symbols}
+        self._bars: dict[str, dict[int, tuple]] = {s: {} for s in self.symbols}
         self._quotes: dict[str, deque] = {s: deque() for s in self.symbols}
         self._queues = {m: PairQueue((seen_pairs or {}).get(m, ())) for m in PINNED_MODELS}
         self._judgments: dict[str, list[UsableJudgment]] = {m: [] for m in PINNED_MODELS}
-        self._cases: dict[int, dict] = {}
+        self._cases: dict[int, dict] = {}  # only cases whose snapshot record was written
+        self._dispatched: set[int] = set()  # seq of price calls dispatched by step 6
         self._answers: dict[tuple, tuple] = {}
         self._closed = False
+        self._retired: set[str] = set()
 
     # --- data and connections ---------------------------------------------------------
 
     def on_bar(self, symbol: str, t_ns: int, values: tuple, received: datetime) -> None:
-        """`values` is (open, high, low, close, volume, vwap)."""
+        """`values` is (open, high, low, close, volume, vwap), exact Decimals."""
         if symbol not in self._bars:
             return
         row = (symbol, t_ns, *values, t_ns, store.to_ns(received))
         self._recorder.add("bars", row)
         i, rest = divmod(t_ns - self._open_ns, MINUTE_NS)
         if rest == 0 and 0 <= i < self.session.bars:
-            bar = Bar(symbol, self.session.tau(i) - timedelta(minutes=1), *values)
-            self._bars[symbol].setdefault(i, (bar, received))
+            self._bars[symbol].setdefault(i, (values, received))  # first version (C8.4)
 
     def on_quote(
         self,
         symbol: str,
         t_ns: int,
-        bid: float,
-        ask: float,
-        sizes: tuple[float, float],
+        bid: Decimal,
+        ask: Decimal,
+        sizes: tuple[Decimal, Decimal],
         received: datetime,
     ) -> None:
         if symbol not in self._quotes:
             return
         n = self.counts["quotes"] = self.counts["quotes"] + 1
         received_ns = store.to_ns(received)
-        row = (symbol, t_ns, bid, ask, t_ns, n, *sizes, received_ns)
+        valid = valid_quote(bid, ask)
+        row = (symbol, t_ns, bid, ask, t_ns, n, *sizes, valid, received_ns)
         self._recorder.add("quotes", row)
-        if valid_quote(bid, ask):
+        if valid:
             quotes = self._quotes[symbol]
             quotes.append((t_ns, received_ns, bid, ask))
             while quotes[0][1] < received_ns - QUOTE_KEEP_NS:
@@ -218,29 +249,22 @@ class SessionRunner:
         updated_ns: int,
         received: datetime,
     ) -> None:
-        for symbol in sorted(set(symbols) & set(self.symbols)):
-            self._recorder.add(
-                "news",
-                (
-                    article_id,
-                    symbol,
-                    created_ns,
-                    updated_ns,
-                    headline,
-                    summary,
-                    store.to_ns(received),
-                ),
-            )
+        # Feed text is untrusted and could echo a credential: removed before it goes anywhere.
+        article_id, headline, summary = map(redact.scrub, (article_id, headline, summary))
+        wanted = set(symbols) & set(self.symbols)
+        for symbol in sorted(wanted):
+            row = (article_id, symbol, created_ns, updated_ns, headline, summary)
+            self._recorder.add("news", (*row, store.to_ns(received)))
         if not (self.news_enabled and self.coverage.connected) or self._closed:
             return
         if received >= self.session.close:
             return
-        wanted = set(symbols) & set(self.symbols)
         added = [
-            len(queue.add(article_id, wanted, headline, received))
-            for queue in self._queues.values()
+            len(self._queues[model].add(article_id, wanted, headline, received))
+            for model in PINNED_MODELS
+            if self.status.of(model, received) == "active"  # C8.6
         ]
-        self.counts["news_pairs"] += max(added)
+        self.counts["news_pairs"] += max(added, default=0)
 
     def on_news_connection(self, connected: bool, at: datetime) -> None:
         """Connected from the subscription acknowledgement until close or error."""
@@ -262,6 +286,19 @@ class SessionRunner:
             },
         )
 
+    # --- freezes ------------------------------------------------------------------------
+
+    def settle(self, at: datetime) -> None:
+        """Deferred freezes due by `at`, and drop what a stopped model still has queued."""
+        for model in self.status.settle(at):
+            self.event("model_frozen", model, at)
+        for model in PINNED_MODELS:
+            if model not in self._retired and self.status.of(model) != "active":
+                self._retired.add(model)
+                cleared = self._queues[model].clear()  # C8.6
+                if cleared:
+                    self.event("news_pairs_dropped_for_model", f"{model} {cleared}", at)
+
     # --- snapshot (step 6) ------------------------------------------------------------
 
     def _snapshot_quote(self, symbol: str, tau_ns: int, kappa_ns: int) -> SnapshotQuote | None:
@@ -274,25 +311,32 @@ class SessionRunner:
                 best = SnapshotQuote(t_ns, received_ns, bid, ask)
         return best
 
+    def _feature_bars(self, symbol: str, i: int, kappa: datetime) -> dict[int, Bar]:
+        """Bars received by kappa, as float64 for the feature arithmetic only (C5)."""
+        out = {}
+        for j, (values, received) in self._bars[symbol].items():
+            if j <= i and received <= kappa:
+                start = self.session.tau(j) - timedelta(minutes=1)
+                out[j] = Bar(symbol, start, *map(float, values))
+        return out
+
     def snapshot(self, i: int) -> list[Job]:
-        """Write the snapshot records of bar `i` and return the price calls to dispatch."""
+        """Write the snapshot records of bar `i` and return the price calls to dispatch.
+
+        The record counts only if its write completes strictly before sigma (C8.5)."""
         session = self.session
+        day = session.day.isoformat()
         tau, kappa, sigma = session.tau(i), session.kappa(i), session.sigma(i)
-        for model in self.status.apply_deferred(kappa):
-            self.event("model_frozen", model, kappa)
-        written = self._clock.now()
-        if written >= sigma:  # too late to be a record "at kappa": an outage
-            self.event("snapshot_missed", str(i), written)
+        self.settle(kappa)
+        now = self._clock.now()
+        if now < kappa or now >= sigma:
+            self.event("snapshot_missed", str(i), now)
             return []
         tau_ns, kappa_ns = store.to_ns(tau), store.to_ns(kappa)
         covered = self.coverage.covers(tau, session.news_connect) if self.news_enabled else None
         records, cases = [], {}
         for symbol in self.symbols:
-            bars = {
-                j: bar
-                for j, (bar, received) in self._bars[symbol].items()
-                if j <= i and received <= kappa
-            }
+            bars = self._feature_bars(symbol, i, kappa)
             quote = self._snapshot_quote(symbol, tau_ns, kappa_ns)
             features, reasons = snapshot_case(bars, quote, i, tau_ns, self._earlier.get(symbol, ()))
             decidable = features is not None
@@ -302,24 +346,22 @@ class SessionRunner:
                 "news": news,
                 "dispatched": {m: self.status.of(m) == "active" for m in PINNED_MODELS},
             }
-            support = decidable and (covered is not False)
-            self.counts["cases"] += 1
-            self.counts["decidable"] += decidable
-            self.counts["support"] += support
             received_bar = self._bars[symbol].get(i)
+            if received_bar and received_bar[1] > kappa:
+                received_bar = None
             records.append(
                 {
                     "run_id": self._run_id,
-                    "session": session.day.isoformat(),
+                    "session": day,
                     "symbol": symbol,
                     "i": i,
                     "tau": tau,
                     "kappa": kappa,
-                    "written_at": written,
+                    "written_at": None,  # set once the record is complete
                     "decidable": decidable,
                     "reasons": ",".join(reasons),
                     "news_covered": covered,
-                    "support": support,
+                    "support": decidable and covered is not False,
                     "features": features,
                     "quote_t_ns": quote.t_ns if quote else None,
                     "quote_received_at": _from_ns(quote.received_ns, tau) if quote else None,
@@ -329,9 +371,21 @@ class SessionRunner:
                 }
             )
         self._log.add("snapshots", *records)
+        completed = self._clock.now()
+        if completed >= sigma:
+            self._log.discard_snapshot(self._run_id, day, i)
+            self.event("snapshot_missed", str(i), completed)
+            return []
+        self._log.complete_snapshot(self._run_id, day, i, completed)
         self.status.first_snapshot(kappa)
+        for record in records:
+            self.counts["cases"] += 1
+            self.counts["decidable"] += record["decidable"]
+            self.counts["support"] += record["support"]
         self._cases[i] = cases
-        return self._price_jobs(i, cases, kappa, sigma)
+        jobs = self._price_jobs(i, cases, kappa, sigma)
+        self._dispatched.update(job.seq for job in jobs)
+        return jobs
 
     def _price_jobs(self, i: int, cases: dict, kappa: datetime, sigma: datetime) -> list[Job]:
         """Panel order, then symbol, then no-news before with-news (step 6)."""
@@ -367,11 +421,28 @@ class SessionRunner:
                     )
         return jobs
 
+    # --- send rules -------------------------------------------------------------------
+
+    def may_send(self, job: Job, at: datetime) -> str | None:
+        """Asked at the send instant, from a worker thread: why not to send, or None."""
+        if job.kind == "price":
+            if at < job.kappa:
+                return "unsent_early"
+            return "unsent_late" if at > job.kappa + SEND_WINDOW else None
+        if self.status.of(job.model, at) != "active":
+            return "unsent_model_stopped"  # C8.6
+        if self._closed or at >= self.session.close:
+            return "unsent_session_closed"
+        if at >= job.pair.received_at + PAIR_TTL:
+            return "unsent_expired"  # C8.7: strictly before r + 10 min
+        return None
+
     # --- news worker ------------------------------------------------------------------
 
     def news_job(self, model: str, now: datetime) -> tuple[Job | None, list]:
         """The next headline call for `model`, and any pairs dropped as too old."""
-        if self._closed or now >= self.session.close or self.status.of(model) != "active":
+        stopped = self.status.of(model, now) != "active"
+        if self._closed or now >= self.session.close or stopped:
             return None, []
         pair, dropped = self._queues[model].pop(now)
         if pair is None:
@@ -384,9 +455,17 @@ class SessionRunner:
     # --- results (step 1) -------------------------------------------------------------
 
     def on_result(self, job: Job, outcome: CallOutcome) -> None:
+        """Responses must arrive here in receipt order, then dispatch order."""
         model = job.model
+        at = outcome.received_at or self._clock.now()
+        self.settle(at)  # step 1: deferred freezes first
         is_eligible, why_not = eligible(
-            job.kappa, job.sigma, outcome.sent_at, outcome.received_at, outcome.latency_ms
+            job.kappa,
+            job.sigma,
+            outcome.sent_at,
+            outcome.received_at,
+            written=job.i in self._cases,
+            dispatched=job.seq in self._dispatched,
         )
         if outcome.body is None:
             result = Classified("failure", outcome.failure)
@@ -399,10 +478,12 @@ class SessionRunner:
                 self.identities[model] = result.identity  # smoke only: first response
         cost = result.usage.get("cost")
         self.cost_usd += cost or 0
-        if result.kind == "mismatch":
-            what = self.status.mismatch(model, outcome.received_at, is_eligible)
+        if result.kind == "mismatch":  # identity effects follow eligibility
+            later = next_scheduled_kappa(self._calendar, at)
+            what = self.status.mismatch(model, at, is_eligible, later)
             if what:
-                self.event(f"model_{what}", model, outcome.received_at)
+                self.event(f"model_{what}", model, at)
+                self.settle(at)
 
         if outcome.body is None:
             reason = outcome.failure
@@ -415,7 +496,7 @@ class SessionRunner:
         else:
             reason = None
         decided = reason is None
-        answer = result.answer or {}
+        answer = (result.answer or {}) if result.kind == "match" else {}
         score = answer.get("score") if decided and job.kind == "price" else None
 
         if job.kind == "price":
@@ -482,7 +563,7 @@ class SessionRunner:
 
     def finalize(self, i: int) -> None:
         """One decision row per case, model and variant, including every failure."""
-        cases = self._cases.pop(i, None)
+        cases = self._cases.get(i)
         if cases is None:
             return
         rows = []
@@ -520,6 +601,7 @@ class SessionRunner:
                         }
                     )
         self._log.add("decisions", *rows)
+        del self._cases[i]
         self._answers = {k: v for k, v in self._answers.items() if k[0] != i}
 
     def close(self) -> None:

@@ -4,6 +4,7 @@ import json
 import math
 import statistics
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -52,7 +53,7 @@ def history(n=20):
     return [{i: 10.0 * (k + 1) for i in range(390)} for k in range(n)]
 
 
-QUOTE = SnapshotQuote(0, 0, 99.99, 100.01)
+QUOTE = SnapshotQuote(0, 0, Decimal("99.99"), Decimal("100.01"))
 
 
 def test_feature_values_follow_the_table():
@@ -105,10 +106,11 @@ def test_what_makes_a_case_undecidable():
 def test_the_snapshot_quote_must_be_fresh_and_not_locked():
     tau = 10_000_000_000_000
     case = lambda quote: snapshot_case(bars(), quote, 60, tau, history())  # noqa: E731
-    assert case(SnapshotQuote(tau - 5_000_000_000, 0, 99.99, 100.01))[0] is not None
-    assert case(SnapshotQuote(tau - 5_000_000_001, 0, 99.99, 100.01))[1] == ["stale_quote"]
-    assert case(SnapshotQuote(tau + 1, 0, 99.99, 100.01))[1] == ["quote_after_tau"]
-    assert case(SnapshotQuote(tau, 0, 100.0, 100.0))[1] == ["locked_or_crossed_quote"]
+    bid, ask = Decimal("99.99"), Decimal("100.01")
+    assert case(SnapshotQuote(tau - 5_000_000_000, 0, bid, ask))[0] is not None
+    assert case(SnapshotQuote(tau - 5_000_000_001, 0, bid, ask))[1] == ["stale_quote"]
+    assert case(SnapshotQuote(tau + 1, 0, bid, ask))[1] == ["quote_after_tau"]
+    assert case(SnapshotQuote(tau, 0, ask, ask))[1] == ["locked_or_crossed_quote"]
     assert case(None)[1] == ["no_quote"]
 
 
@@ -318,25 +320,24 @@ def test_a_served_name_echoing_the_key_is_not_kept():
 
 
 @pytest.mark.parametrize(
-    "sent,received,latency,why",
+    "sent,received,why",
     [
-        (100, 900, 800, None),
-        (101, 900, 799, "sent_late"),
-        (0, 1000, 1000, None),  # received exactly at sigma
-        (0, 1001, 1000, "after_sigma"),
-        (None, None, None, "unsent"),
-        (0, 900, 1001, "latency_over_1000ms"),
+        (100, 900, None),
+        (101, 900, "sent_late"),
+        (0, 1000, None),  # received exactly at sigma
+        (0, 1001, "after_sigma"),
+        (None, None, "unsent"),
     ],
 )
-def test_price_eligibility(sent, received, latency, why):
+def test_price_eligibility(sent, received, why):
     kappa, sigma = SESSION.kappa(30), SESSION.sigma(30)
     at = lambda n: None if n is None else kappa + ms(n)  # noqa: E731
-    assert eligible(kappa, sigma, at(sent), at(received), latency) == (why is None, why)
+    assert eligible(kappa, sigma, at(sent), at(received)) == (why is None, why)
 
 
 def test_news_calls_have_no_sigma():
     late = SESSION.sigma(30) + timedelta(minutes=5)
-    assert eligible(None, None, late, late + ms(900), 900) == (True, None)
+    assert eligible(None, None, late, late + ms(900)) == (True, None)
 
 
 def listing(*pairs):
@@ -411,18 +412,32 @@ def caller(monkeypatch, **kwargs):
 
 def test_caller_sends_once_and_measures_latency(monkeypatch):
     subject, connection, clock = caller(monkeypatch, latency=300, data=b"hello")
-    result = subject.call(b"{}", not_after=clock.now())
+    published = []
+    result = subject.call(b"{}", publish=published.append)
     assert (result.status, result.body, result.latency_ms) == (200, b"hello", 300)
-    assert result.received_at - result.sent_at == ms(300)
+    assert result.received_at - result.sent_at == ms(300) and published == [result]
     assert connection.requests[0][1] == "/api/alpha/decisions"
     assert SECRET not in repr(subject) + repr(result)
 
 
-def test_caller_does_not_send_after_its_deadline(monkeypatch):
+def test_caller_asks_at_the_send_instant(monkeypatch):
     subject, connection, clock = caller(monkeypatch)
-    result = subject.call(b"{}", not_after=clock.now() - ms(1))
+    asked = []
+    result = subject.call(b"{}", may_send=lambda at: asked.append(at) or "unsent_late")
     assert result.failure == "unsent_late" and result.sent_at is None
-    assert connection.requests == []
+    assert asked == [clock.now()] and connection.requests == []
+
+
+@pytest.mark.parametrize("latency", [999, 1000, 1001, 5000])
+def test_caller_enforces_the_total_timeout_itself(monkeypatch, latency):
+    """C8.9: the watchdog thread may be late; a slower body is never handed on."""
+    subject, _, _ = caller(monkeypatch, latency=latency, data=price_reply(provider="Other"))
+    result = subject.call(b"{}")
+    if latency <= 1000:
+        assert result.body is not None and result.latency_ms == latency
+    else:
+        assert (result.failure, result.body, result.status) == ("timeout", None, None)
+        assert classify("price", result.status, result.body, I_M).kind == "failure"
 
 
 @pytest.mark.parametrize(
