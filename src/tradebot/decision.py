@@ -33,8 +33,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from decimal import Decimal
-from fractions import Fraction
+from decimal import MAX_EMAX, MIN_EMIN, ROUND_CEILING, ROUND_FLOOR, Decimal, localcontext
 from typing import Protocol
 
 from tradebot.clock import Clock, elapsed_ms
@@ -404,6 +403,32 @@ class Classified:
     usage: dict = field(default_factory=dict)
 
 
+# A fail-closed guard on untrusted model output (D-0006, D-0018: an unknown answer means
+# no trade): a number written with more characters than this is never converted, and an
+# answer holding one is malformed. Real replies use a handful of digits.
+MAX_ANSWER_NUMBER = 64
+
+
+class _TooLong:
+    """Stands for a number that was not converted. It is not a number to any check."""
+
+
+def _short_decimal(text: str):
+    return _TooLong() if len(text) > MAX_ANSWER_NUMBER else Decimal(text)
+
+
+def _short_int(text: str):
+    return _TooLong() if len(text) > MAX_ANSWER_NUMBER else int(text)
+
+
+def _holds_long_number(value) -> bool:
+    if isinstance(value, dict):
+        return any(map(_holds_long_number, value.values()))
+    if isinstance(value, list):
+        return any(map(_holds_long_number, value))
+    return isinstance(value, _TooLong)
+
+
 def _number(value) -> bool:
     if isinstance(value, Decimal):
         return value.is_finite()
@@ -432,12 +457,25 @@ def _answer_of(answer, kind: str) -> bool:
 
 
 # Plan §3.3: the sum is 1 +- 0.01, compared exactly.
-_SUM_LOW, _SUM_HIGH = Fraction(99, 100), Fraction(101, 100)
+_SUM_LOW, _SUM_HIGH = Decimal("0.99"), Decimal("1.01")
+_SUM_PRECISION = 1000  # far more digits than a number of MAX_ANSWER_NUMBER characters has
 
 
 def _sums_to_one(values: list) -> bool:
-    """Exact rational arithmetic on the values as written: nothing is ever rounded."""
-    return _SUM_LOW <= sum(Fraction(Decimal(v)) for v in values) <= _SUM_HIGH
+    """Exact, at a small constant cost whatever the exponents.
+
+    The bounds are representable, so `sum >= low` is true exactly when the sum rounded
+    DOWN is, and `sum <= high` exactly when the sum rounded UP is. The largest value is
+    added last, so that `bound - largest` is representable too and the first, rounded,
+    partial sum cannot move the result across a bound."""
+    ordered = sorted(Decimal(v) for v in values)
+    totals = []
+    for rounding in (ROUND_FLOOR, ROUND_CEILING):
+        with localcontext() as context:
+            context.prec, context.rounding = _SUM_PRECISION, rounding
+            context.Emin, context.Emax = MIN_EMIN, MAX_EMAX
+            totals.append(sum(ordered[1:], ordered[0]))
+    return totals[0] >= _SUM_LOW and totals[1] <= _SUM_HIGH
 
 
 def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
@@ -510,7 +548,12 @@ def classify(
     if len(body) > MAX_BODY:
         return Classified("failure", "unparsable_body")
     try:
-        data = json.loads(body, object_pairs_hook=_unique_keys, parse_float=Decimal)
+        data = json.loads(
+            body,
+            object_pairs_hook=_unique_keys,
+            parse_float=_short_decimal,  # the length is checked before any conversion
+            parse_int=_short_int,
+        )
     except (ValueError, ArithmeticError, RecursionError, _Unusable):
         return Classified("failure", "unparsable_body")
     if not isinstance(data, dict):
@@ -531,7 +574,8 @@ def classify(
         return Classified("match", "error_in_body", **common)
     answers = data.get("answers")
     parse = _price_answer if kind == "price" else _news_answer
-    answer = parse(answers) if isinstance(answers, dict) else None
+    usable = isinstance(answers, dict) and not _holds_long_number(answers)
+    answer = parse(answers) if usable else None
     reason = None if answer is not None else "invalid_answer"
     return Classified("match", reason, answer=answer, **common)
 
@@ -548,6 +592,17 @@ def against(result: Classified, identity: tuple[str, str] | None, key: str) -> C
     if identity is None or result.identity is None or result.identity == identity:
         return result
     return replace(result, kind="mismatch", reason="identity_mismatch", answer=None)
+
+
+# What a classification worker keeps of the environment: nothing that could be a key.
+_WORKER_ENVIRONMENT = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+
+
+def isolate_worker() -> None:
+    """Run in each worker process before any work: drop the inherited environment."""
+    for name in list(os.environ):
+        if name not in _WORKER_ENVIRONMENT:
+            del os.environ[name]
 
 
 def choose_pin(pairs: list[tuple[str, str]], model: str) -> tuple[str, str]:

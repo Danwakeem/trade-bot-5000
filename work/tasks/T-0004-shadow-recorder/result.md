@@ -10,7 +10,7 @@ Shadow mode is built: a historical downloader, a live shadow runner, an after-se
 evaluation window was downloaded and no shadow snapshot was taken. The live IEX and news streams
 have therefore **not** been exercised on real symbols by this code (see Limitations).
 
-Five review rounds failed it. "Round 6" below is current, then "Round 5" back to "Round 3";
+Six review rounds failed it. "Round 7" below is current, then "Round 6" back to "Round 3";
 where older sections differ, the newer governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
 
 Files, all under `src/tradebot/` unless noted:
@@ -29,6 +29,31 @@ shared modules are kept above the new code because `engine.py` (T-0003's) still 
 T-0003 also changes the panel line, `pyproject.toml`, `uv.lock` and `README.md`, so whichever PR
 merges second has small conflicts.
 
+## Round 7: fixes for the sixth verdict
+
+**1. Classification cost is bounded, so a reply that must be handled before κ is quick.**
+
+- **Fail-closed guard on untrusted model output** (D-0006 / D-0018: an unknown answer means no
+  trade): any number in the answer object (probability, `confidence`, `noul`) written with more
+  than 64 characters makes the answer malformed: no score, and for a headline no news feature. The
+  length is checked before any conversion. Real replies use a handful of digits. Market-data sizes
+  are unchanged.
+- The length cap alone did not bound the cost: short tokens with huge exponents (`3e-262144`) were
+  what made the rational sum slow. The `Fraction` sum is replaced by two directed-rounding Decimal
+  sums (rounded down against 0.99, up against 1.01, largest term added last), which give the same
+  exact verdict at constant cost; a test compares them with `Fraction` arithmetic. The earlier
+  300,000-place bound remains.
+- Measured: 0.05 ms for the worst number case, 1.5 ms for a 64 KB body (was about 260 ms).
+- The process pool stays.
+
+**2. Workers hold no keys.** Each worker's initializer drops its whole inherited environment except
+`PATH`, `HOME`, `TMPDIR` and locale/time-zone names, before any work.
+
+Tests: the reviewer's case on the real clock, five runs (all four models sent by κ+100 ms); numbers
+of 64 and 65 characters in each position; a worker's `os.environ` with dummy keys set in the parent.
+Both new behaviour tests fail with the old code. Smoke: 32 of 32 scored, sent 6-16 ms after κ,
+$0.00038; total reported spend $0.0033.
+
 ## Round 6: fix for the fifth verdict (head-of-line)
 
 Classifying one expensive reply delayed another past σ. The cause was the interpreter lock: one
@@ -42,7 +67,7 @@ stamping. A thread pool would not have helped.
   arrives after σ.
 - **Order.** The loop keeps receipt order: while a reply is still being classified, later items wait
   but nothing blocks; only a scheduled action that is already due waits for it (§4.1 step order).
-  So a very expensive reply received just before a κ can still delay that snapshot's dispatch.
+  Round 7 removes the expensive case, so this wait is now milliseconds at most.
 - If a worker dies, the reply is classified on the main thread and `classifier_failed` is logged.
 - Tests: 25 runs of an expensive reply plus an ordinary one ready 35 ms before σ, real caller,
   threads and processes (always eligible; the same test fails with classification on the main
@@ -179,7 +204,7 @@ they differ (C8.5, C8.6 completion, C5 sizes):
 
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 1,359 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 1,404 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

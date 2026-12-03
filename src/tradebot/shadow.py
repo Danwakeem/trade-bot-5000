@@ -41,6 +41,7 @@ from tradebot.decision import (
     classify,
     endpoints_path,
     error_class,
+    isolate_worker,
     key_allows,
     pin_endpoint,
 )
@@ -67,7 +68,11 @@ class Classifier:
     lock, and every thread that reads and stamps other replies would wait for it."""
 
     def __init__(self, processes: int = CLASSIFIER_PROCESSES):
-        self._pool = ProcessPoolExecutor(processes, mp_context=multiprocessing.get_context("spawn"))
+        self._pool = ProcessPoolExecutor(
+            processes,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=isolate_worker,  # no key stays in a worker's environment
+        )
         # Start every process now, so that no reply ever waits for one to start.
         wait_for([self._pool.submit(time.sleep, 0.2) for _ in range(processes)])
 

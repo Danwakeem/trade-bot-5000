@@ -4,12 +4,14 @@ import ast
 import copy
 import itertools
 import json
+import os
 import threading
 import time
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import UTC, date, timedelta
 from decimal import Decimal, localcontext
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -37,10 +39,11 @@ from tradebot.afterclose import (
     sealed_written_at,
     summary_path,
 )
-from tradebot.alpaca_data import parse_calendar, parse_json, size_field
+from tradebot.alpaca_data import Session, parse_calendar, parse_json, size_field
 from tradebot.clock import SimulatedClock, SteadyClock
-from tradebot.decision import PINNED_MODELS, PersistentCaller, classify
+from tradebot.decision import PINNED_MODELS, CallOutcome, PersistentCaller, classify
 from tradebot.gate import GateError, authorize, load_m0
+from tradebot.market import ET
 from tradebot.sessions import Session as SimSession
 from tradebot.shadowlog import ShadowLog
 from tradebot.simulator import Case, Simulator, commit_outage
@@ -459,7 +462,7 @@ def around(value: str, places: int, step: int) -> str:
         return f"{Decimal(value) + step * Decimal(1).scaleb(-places):f}"
 
 
-@pytest.mark.parametrize("places", [2, 17, 28, 99, 101, 121, 1000, 20000])
+@pytest.mark.parametrize("places", [2, 17, 28, 40, 62])  # 64 characters at most
 @pytest.mark.parametrize("bound,outward", [("0.61", 1), ("0.59", -1)])  # totals 1.01, 0.99
 def test_the_sum_bound_is_exact_to_the_last_place(places, bound, outward):
     def scores(up):
@@ -865,7 +868,7 @@ def test_written_at_comes_from_the_sealed_log_only(tmp_path):
 
 # --- 6. an expensive reply must not delay another's receipt stamp -----------------------------
 
-# Valid JSON, valid fields, and one long big-integer operation to sum exactly.
+# Short tokens with huge exponents: expensive as fractions, cheap now.
 EXPENSIVE = with_up("3e-262144", "7e-262143", "9e-131072")
 
 
@@ -907,10 +910,173 @@ def classifier():
     pool.close()
 
 
-def test_the_expensive_reply_really_is_expensive():
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("3e-262144", "7e-262143", "9e-131072"),
+        ("0.6", "0.4", "1e-262144"),
+        ("0.61", "0.2", "0.2"),
+        ("9e-299999", "8e-299998", "7e-299997"),
+        ("0." + "3" * 62, "0." + "3" * 62, "0." + "3" * 62),
+    ],
+)
+def test_classifying_any_reply_is_cheap(values):
+    body = with_up(*values)
     started = time.perf_counter()
-    assert classify("price", 200, EXPENSIVE, identity(JEV)).reason == "invalid_answer"
-    assert time.perf_counter() - started > 0.05
+    for _ in range(20):
+        classify("price", 200, body, identity(JEV))
+    assert (time.perf_counter() - started) / 20 < 0.01
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("0.6", "0.4", "1e-262144"),
+        ("0.6", "0.41", "1e-262144"),
+        ("0.59", "0.4", "0"),
+        ("0.58", "0.41", "1e-262144"),
+        ("0.58", "0.40999999999999999999999999999999", "9e-3000"),
+        ("0.5", "0.49", "1e-99999"),
+        ("0.5", "0.51", "1e-99999"),
+        ("1e-1001", "0.99", "0"),
+        ("1e-1001", "1.0", "0.01"),
+        ("0.33", "0.33", "0.33"),
+    ],
+)
+def test_the_rounded_sums_agree_with_exact_rational_arithmetic(values):
+    parts = [Decimal(v) for v in values]
+    exact = sum(Fraction(p) for p in parts)
+    expected = Fraction(99, 100) <= exact <= Fraction(101, 100)
+    for order in itertools.permutations(parts):
+        assert decision._sums_to_one(list(order)) == expected
+
+
+def padded(value: str, length: int) -> str:
+    """The same number written with `length` characters."""
+    return value + "0" * (length - len(value))
+
+
+@pytest.mark.parametrize("length,ok", [(3, True), (63, True), (64, True), (65, False),
+                                       (1000, False), (20_000, False)])  # fmt: skip
+@pytest.mark.parametrize("where", ["up", "down", "confidence", "noul", "tone"])
+def test_a_number_longer_than_64_characters_makes_the_answer_malformed(where, length, ok):
+    literal = padded("0.2" if where == "down" else "0.6", length)
+    assert len(literal) == length
+    if where in ("up", "down"):
+        up, down = (literal, "0.2") if where == "up" else ("0.6", literal)
+        result = classify("price", 200, with_up(up, down), identity(JEV))
+    elif where == "confidence":
+        data = json.loads(price_reply())
+        data["answers"]["direction_5m"]["confidence"] = "HERE"
+        raw = json.dumps(data).replace('"HERE"', literal).encode()
+        result = classify("price", 200, raw, identity(JEV))
+    else:
+        data = json.loads(news_reply())
+        if where == "noul":
+            data["answers"]["material"]["noul"] = "HERE"
+        else:
+            probabilities = data["answers"]["tone"]["probabilities"]
+            probabilities.update(positive="HERE", negative=0.2, neutral=0.2)
+        raw = json.dumps(data).replace('"HERE"', literal).encode()
+        result = classify("news", 200, raw, identity(JEV))
+    assert result.kind == "match"
+    assert (result.answer is not None) == ok
+    if not ok:
+        assert result.reason == "invalid_answer"
+
+
+def test_a_long_integer_is_capped_too_and_metadata_is_not_the_answer():
+    long_one = "1" + "0" * 70
+    assert classify("price", 200, with_up(long_one), identity(JEV)).answer is None
+    data = json.loads(price_reply())
+    data["processing"] = "HERE"
+    raw = json.dumps(data).replace('"HERE"', "9" * 100).encode()
+    assert classify("price", 200, raw, identity(JEV)).answer is not None
+
+
+def test_a_worker_holds_no_key_in_its_environment(monkeypatch):
+    names = ["OPENROUTER_API_KEY", "APCA_API_KEY_ID", "APCA_API_SECRET_KEY",
+             "DASHBOARD_PASSWORD", "SOME_OTHER_TOKEN"]  # fmt: skip
+    for name in names:
+        monkeypatch.setenv(name, DUMMY)
+    pool = shadow.Classifier(processes=2)
+    try:
+        for _ in range(4):
+            seen = pool._pool.submit(eval, "dict(__import__('os').environ)").result()
+            assert not set(seen) & set(names)
+            assert DUMMY not in "".join(seen.values())
+            assert not [n for n in seen if any(w in n for w in ("KEY", "SECRET", "TOKEN", "PASS"))]
+        assert os.environ["OPENROUTER_API_KEY"] == DUMMY  # the parent is untouched
+    finally:
+        pool.close()
+
+
+def session_with_kappa_at(kappa):
+    opened = kappa - timedelta(minutes=31, milliseconds=500)
+    return Session(opened.astimezone(ET).date(), opened, opened + timedelta(minutes=390))
+
+
+@pytest.mark.parametrize("run", range(5))
+def test_an_expensive_headline_reply_before_kappa_delays_no_dispatch(tmp_path, classifier, run):
+    """The reviewer's case, on the real clock: the reply arrives just before kappa and feeds
+    the snapshot, so it is classified first; every model must still be sent by kappa+100."""
+    clock = SteadyClock()
+    kappa = clock.now() + timedelta(seconds=2)  # more than the setup below takes
+    session = session_with_kappa_at(kappa)
+    world = World(tmp_path, symbols=("AAPL", "MSFT"), session=session)
+    runner = world.runner
+    runner._clock = clock
+    runner.on_news_connection(True, session.news_connect)
+    headline_at = kappa - timedelta(seconds=3)
+    world.headline(headline_at)
+    news_job, _ = runner.news_job(JEV, headline_at)
+    for j in range(31):
+        world.bar(j)
+        world.bar(j, "MSFT")
+    for symbol in ("AAPL", "MSFT"):
+        world.quote(session.tau(30) - ms(100), symbol=symbol)
+
+    data = json.loads(news_reply())
+    data["answers"]["tone"]["probabilities"] = {"positive": "A", "negative": "B", "neutral": "C"}
+    text = json.dumps(data)
+    for mark, literal in zip("ABC", ("3e-262144", "7e-262143", "9e-131072"), strict=True):
+        text = text.replace(f'"{mark}"', literal)
+    inbox = stream.Inbox(clock)
+    sent = []
+
+    class Caller:
+        def warm(self):
+            pass
+
+        def close(self):
+            pass
+
+        def call(self, body, may_send=None, publish=None, lock=None, sending=None):
+            at = clock.now()
+            sent.append((at - kappa, may_send(at)))
+
+    dispatcher = shadow.Dispatcher(Caller, inbox, clock, workers=8, classifier=classifier)
+
+    def arrive():  # stamped and published under the lock, as the real caller does
+        time.sleep(max(0, (kappa - ms(20) - clock.now()).total_seconds()))
+        with inbox.lock:
+            now = clock.now()
+            assert now < kappa
+            reply = CallOutcome(now - ms(300), now, 300.0, 200, text.encode(), None)
+            dispatcher._publish(runner, news_job, reply)
+
+    arrival = threading.Thread(target=arrive)
+    arrival.start()
+    events = [(kappa, lambda: dispatcher.dispatch(runner, runner.snapshot(30)))]
+    shadow.drive(events, runner, inbox, clock)
+    arrival.join()
+    dispatcher.stop()
+    runner.join_commits()
+    (call,) = world.rows("calls", "kind = 'news'")
+    assert call["reason"] == "invalid_answer"  # processed before the snapshot, as it must be
+    assert len(sent) == 8  # four models, two symbols
+    assert all(why is None for _, why in sent)
+    assert max(delay for delay, _ in sent) < ms(100)
 
 
 def test_an_ordinary_reply_ready_35ms_before_sigma_is_always_eligible(tmp_path, classifier):
