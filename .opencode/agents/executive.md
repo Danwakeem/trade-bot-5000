@@ -40,9 +40,9 @@ You are the executive agent for trade-bot-5000, a day-trading research bot on Al
 6. **Close out**: after the merge, pull `main` in the main checkout, remove the worktree, and confirm `scripts/work-check lint` passes on `main`. Remove the task's scratch root (`$TMPDIR/trade-bot-5000/<task-id>`, after `chmod -R u+rwx`). Archive the task's subagent sessions (`opencode api patch /api/session/<id> --data '{"archived":true}'`); `opencode run --archived` does not archive, so archive headless runs explicitly.
 7. **Capture**: update `work/LOG.md` (initiatives, proposals awaiting the founder, lessons). Record updates go on a `records/YYYY-MM-DD` branch and PR, which you merge once CI is green; they need no task contract.
 
-## Founder actions
+## Keys and founder decisions
 
-Agents never read keys or run anything that needs them. When work needs a key (recording market data, calling a paid model, shadow or paper trading), the assignee writes the exact commands in `result.md` and you hand them to the founder. Estimated OpenRouter spend goes in the contract; the total must stay under the D-0008 cap.
+The founder directs and is mostly away from the computer: never hand the founder commands to run (D-0026). Agents run work that needs keys through `scripts/with-keys`, and set up `bot.env` themselves from sources the founder points to, never printing a value. Ask the founder only for decisions, batched, with recommendations. Estimated OpenRouter spend goes in the contract; the total must stay under the D-0008 cap.
 
 ## GitHub identity
 

@@ -73,7 +73,7 @@ Recorded data goes in `data/` as `bars.parquet`, `quotes.parquet` and `news.parq
 
 ## Keys (never committed)
 
-The bot will read its keys from `~/.config/trade-bot-5000/bot.env` (mode 600), outside the repository. `AGENTS.md` tells agents never to read that folder; nothing in the harness enforces it (D-0020).
+The bot will read its keys from `~/.config/trade-bot-5000/bot.env` (mode 600), outside the repository. Agents create it from sources the founder points to and load it only through `scripts/with-keys`, which refuses anything but the paper endpoint (D-0026). Keys are never printed or committed.
 
 ```bash
 APCA_API_KEY_ID=...          # Alpaca *paper* account key

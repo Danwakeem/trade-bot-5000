@@ -55,9 +55,9 @@ Both fail rather than fall back to another identity. The founder's own `git` and
 
 Record-only changes by the executive (`work/LOG.md`, `work/HANDOFF.md`) go on a `records/YYYY-MM-DD` branch; the executive merges that PR once CI is green. Decision files record what the founder decided; the executive merges them once CI is green (D-0024).
 
-### Founder actions
+### Keys and founder decisions
 
-Agents never read keys or run anything that needs them. Recording market data, calling paid models, and shadow or paper trading are founder actions (agents may start OpenTunnel tunnels, per D-0019): the assignee writes the exact commands in `result.md`, and the executive hands them to the founder.
+Agents do the work, including recording market data, calling the panel models and shadow mode (D-0026), through `scripts/with-keys`. The founder is asked only for decisions. Paid model calls stay within the contract's estimate and the D-0008 cap.
 
 ### Outage procedure
 
