@@ -4,7 +4,6 @@ Questions the founder has not decided yet. Before planning work, the executive c
 
 | Question | Blocks | Notes |
 | --- | --- | --- |
-| Alerts while the bot runs unattended (push, email or chat) | Unattended operation | Would send trading activity to a third party. |
 | Always-on hosting beyond the founder's Mac | Unattended operation | Costs money; premature before an edge is shown (D-0009). |
 | Paid market data (Algo Trader Plus, $99/month) | Live decisions on all-exchange quotes | Free plan chosen for now (D-0010). |
 | Short selling, extended hours, crypto, more symbols | Those features | Deferred (D-0002, D-0006). |
