@@ -1,0 +1,649 @@
+"""Calibration, B4-no-news and M0 on synthetic data (plan §3.4, §5.5, §6). No network."""
+
+import json
+import math
+import random
+import threading
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import numpy as np
+import pytest
+
+from tradebot import b4, calibrate, store
+from tradebot import calibdata as data
+from tradebot.alpaca_data import DownloadError, Session, parse_calendar
+from tradebot.decision import PINNED_MODELS, CallOutcome
+from tradebot.features import SnapshotQuote
+from tradebot.gate import GateError, authorize, load_m0
+from tradebot.market import ET, Bar
+
+EDGES = "upper_inclusive"  # tests exercise both readings; the real one is not chosen here
+KEY = "sk-or-test-0123456789abcdef"
+COMMIT = "017d96c" + "ab" * 16 + "c"
+LINES = [
+    "feed=iex result=pass pages=1",
+    "feed=sip result=pass pages=1",
+    "outcome: EXEC_FEED = sip (criterion met)",
+]
+
+
+def weekdays(start: date, end: date, holidays=()):
+    out, day = [], start
+    while day <= end:
+        if day.weekday() < 5 and day not in holidays:
+            out.append(day)
+        day += timedelta(days=1)
+    return out
+
+
+def calendar_rows(start=data.CALENDAR_START, end=data.LAST_DAY):
+    # 2026-10-16 .. 11-13 has 21 weekdays; the real calendar has no closure there.
+    return [
+        {"date": d.isoformat(), "open": "09:30", "close": "16:00"} for d in weekdays(start, end)
+    ]
+
+
+def session(day=date(2026, 10, 16)):
+    return parse_calendar([{"date": day.isoformat(), "open": "09:30", "close": "16:00"}])[0]
+
+
+def permit_at(tmp_path):
+    return authorize(tmp_path, smoke=False)
+
+
+# --- thresholds (§6.1) ---------------------------------------------------------------
+
+
+def test_the_comparator_is_chosen_exactly_when_float_logs_could_not_tell():
+    # Plan fixture 30: the two distances differ by about 4e-9.
+    scores = [0.1] * 7448 + [0.5] * 8798 + [0.9] * 3
+    assert calibrate.threshold_record(scores) == {"theta": 0.5, "comparator": ">="}
+    # Its exact-tie version: x = 10 and y = 0.1, so ">".
+    tie = [0.2] * 9000 + [0.5] * 990 + [0.8] * 10
+    assert calibrate.threshold_record(tie) == {"theta": 0.5, "comparator": ">"}
+
+
+def test_degenerate_and_calibration_failed_scores():
+    assert calibrate.threshold_record([0.5] * 999) == {"not_tested": "calibration failed"}
+    assert calibrate.threshold_record([0.5] * 1000) == {"not_tested": "degenerate scores"}
+    # share_> = 0 and share_>= exactly 10q is not degenerate (strictly greater is).
+    assert calibrate.threshold_record([0.1] * 900 + [0.7] * 100) == {
+        "theta": 0.7,
+        "comparator": ">=",
+    }
+    assert calibrate.threshold_record([0.1] * 899 + [0.7] * 101) == {
+        "not_tested": "degenerate scores"
+    }
+
+
+def test_the_threshold_matches_an_independent_rational_implementation():
+    from fractions import Fraction
+
+    rng = random.Random(7)
+    for _ in range(300):
+        n = rng.randint(1000, 1600)
+        values = [rng.choice([0.1, 0.3, 0.5, 0.7, 0.9]) for _ in range(rng.randint(1, 3))]
+        scores = [rng.choice(values) if rng.random() < 0.9 else rng.random() for _ in range(n)]
+        ordered = sorted(scores)
+        # method="higher" on the (1 - q) quantile: index ceil((n - 1) * 99 / 100)
+        theta = ordered[-(-(n - 1) * 99 // 100)]
+        at_least = Fraction(sum(s >= theta for s in scores), n)
+        above = Fraction(sum(s > theta for s in scores), n)
+        q = Fraction(1, 100)
+        if above == 0:
+            want = None if at_least > 10 * q else ">="
+        else:
+            nearer = max(above / q, q / above) <= max(at_least / q, q / at_least)
+            want = ">" if nearer else ">="
+        got = calibrate.threshold_record(scores)
+        if want is None:
+            assert got == {"not_tested": "degenerate scores"}
+        else:
+            assert got == {"theta": theta, "comparator": want}
+
+
+# --- B4 (§5.5) -----------------------------------------------------------------------
+
+
+def feature_row(rng, minutes=None):
+    return {
+        "ret_1m_bps": rng.gauss(0, 3),
+        "ret_5m_bps": rng.gauss(0, 6),
+        "ret_15m_bps": rng.gauss(0, 10),
+        "vol_1m_bps": 4.0,  # constant: a zero-variance column
+        "spread_bps": abs(rng.gauss(1, 0.3)),
+        "rel_volume_5m": abs(rng.gauss(1, 0.5)),
+        "minutes_since_open": minutes or rng.randint(31, 379),
+        "vwap_dist_bps": rng.gauss(0, 8),
+    }
+
+
+def training(sessions=14, per_session=60, seed=1):
+    rng = random.Random(seed)
+    features, symbols, labels, where = [], [], [], []
+    for n in range(sessions):
+        for _ in range(per_session):
+            row = feature_row(rng)
+            signal = row["ret_5m_bps"] / 6 + rng.gauss(0, 1)
+            features.append(row)
+            symbols.append(rng.choice(data.SYMBOL_ORDER))
+            labels.append("up" if signal > 0.7 else "down" if signal < -0.7 else "flat")
+            where.append(n)
+    return features, symbols, labels, where
+
+
+def test_labels_compare_the_mid_move_with_the_spread_exactly():
+    bid, ask = Decimal("100.00"), Decimal("100.02")
+    at = lambda move: b4.label(bid, ask, bid + Decimal(move), ask + Decimal(move))  # noqa: E731
+    assert [at("0.02"), at("0.0201"), at("-0.02"), at("-0.0201")] == [
+        "flat",
+        "up",
+        "flat",
+        "down",
+    ]
+
+
+def test_there_are_thirty_inputs_and_bin_edges_are_not_chosen_silently():
+    rng = random.Random(3)
+    row = feature_row(rng, minutes=60)
+    upper = b4.design([row], ["TSLA"], "upper_inclusive")
+    lower = b4.design([row], ["TSLA"], "lower_inclusive")
+    assert upper.shape == (1, 30)
+    assert list(np.flatnonzero(upper[0, 8:20])) == [0]  # minute 60 ends (30, 60]
+    assert list(np.flatnonzero(lower[0, 8:20])) == [1]  # minute 60 starts [60, 90)
+    assert list(np.flatnonzero(upper[0, 20:])) == [b4.SYMBOL_ORDER.index("TSLA")]
+    for edges in ("upper_inclusive", "lower_inclusive"):
+        bins = {b4.half_hour_bin(m, edges) for m in range(31, 380)}
+        assert bins == set(range(12))
+    with pytest.raises(b4.Undecided):
+        b4.design([row], ["TSLA"], None)
+
+
+def test_the_last_block_takes_the_remainder():
+    assert [(r.start, r.stop) for r in b4.blocks(20)] == [
+        (0, 3), (3, 6), (6, 9), (9, 12), (12, 15), (15, 20),
+    ]  # fmt: skip
+
+
+def test_c_is_the_lowest_mean_forward_loss_and_the_scaler_sees_only_training_blocks():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import log_loss
+    from sklearn.preprocessing import StandardScaler
+
+    features, symbols, labels, where = training()
+    x, y, s = b4.design(features, symbols, EDGES), np.array(labels), np.array(where)
+    fitted = b4.fit(x, labels, where, 14, EDGES)
+    # Independent implementation: 14 sessions give blocks of 2, the last of 4.
+    bounds = [(0, 2), (2, 4), (4, 6), (6, 8), (8, 10), (10, 14)]
+    means = {}
+    for c in b4.CS:
+        losses = []
+        for k in range(1, 6):
+            train = s < bounds[k][0]
+            check = (s >= bounds[k][0]) & (s < bounds[k][1])
+            scaler = StandardScaler().fit(x[train, :8])
+            flat = np.ptp(x[train, :8], axis=0) == 0
+
+            def prepare(m, scaler=scaler, flat=flat):
+                continuous = np.where(flat, 0.0, scaler.transform(x[m, :8]))
+                return np.hstack([continuous, x[m, 8:]])
+
+            model = LogisticRegression(penalty="l2", solver="lbfgs", max_iter=2000, C=c)
+            model.fit(prepare(train), y[train])
+            losses.append(log_loss(y[check], model.predict_proba(prepare(check)), labels=b4.LABELS))
+        means[c] = sum(losses) / len(losses)
+    assert fitted.c == min(b4.CS, key=lambda c: (means[c], c))
+    assert fitted.folds_used == 5
+    assert fitted.scaler.constant[3] and list(fitted.scaler.constant).count(True) == 1
+    changed = x.copy()
+    changed[:, 3] = 99.0  # a column constant in training stays 0, whatever it is later
+    assert np.array_equal(fitted.scaler.apply(changed)[:, 3], np.zeros(len(x)))
+    scores = fitted.score(features[:5], symbols[:5])
+    assert scores.shape == (5,) and ((scores > 0) & (scores < 1)).all()
+
+
+def test_the_fit_and_its_hash_are_reproducible_and_depend_on_the_data():
+    one = training()
+    fits = [
+        b4.fit(b4.design(r[0], r[1], EDGES), r[2], r[3], 14, EDGES)
+        for r in (one, one, training(seed=2))
+    ]
+    hashes = [b4.document_hash(f.document()) for f in fits]
+    assert hashes[0] == hashes[1] != hashes[2]
+
+
+def test_ties_between_c_values_go_to_the_smaller(monkeypatch):
+    features, symbols, labels, where = training()
+    monkeypatch.setattr(b4, "log_loss", lambda *a, **k: 1.0)
+    assert b4.fit(b4.design(features, symbols, EDGES), labels, where, 14, EDGES).c == 0.001
+
+
+def test_not_computable():
+    features, symbols, labels, where = training(sessions=6, per_session=20)
+    x = b4.design(features, symbols, EDGES)
+    with pytest.raises(b4.NotComputable, match="class is missing"):
+        b4.fit(x, ["up" if v == "down" else v for v in labels], where, 6, EDGES)
+    # Every row in the first block: every validation block is empty.
+    with pytest.raises(b4.NotComputable, match="every fold"):
+        b4.fit(x, labels, [0] * len(labels), 6, EDGES)
+
+
+# --- pre-window only -----------------------------------------------------------------
+
+
+class Quotes:
+    def __init__(self, pages=None):
+        self.requests, self._pages = [], pages
+
+    def quote_page(self, params):
+        self.requests.append(params)
+        if self._pages:
+            return self._pages.pop(0)
+        return {"quotes": {}, "next_page_token": None}
+
+
+def test_no_request_is_dated_after_the_last_calibration_session(tmp_path):
+    calendar = data.split_calendar(parse_calendar(calendar_rows()))
+    wanted = data.wanted_units(calendar)
+    assert max(u.day for u in wanted) == date(2026, 11, 13)
+    assert {u.kind for u in wanted} == {"bars", "news"}
+    source = Quotes()
+    counts = data.download_quotes(
+        calendar, lambda: source, permit_at(tmp_path), workers=2, report=lambda _: None
+    )
+    assert counts["failed"] == 0
+    ends = [datetime.fromisoformat(r["end"]) for r in source.requests]
+    starts = [datetime.fromisoformat(r["start"]) for r in source.requests]
+    assert max(ends) == datetime(2026, 11, 13, 15, 49, tzinfo=ET)  # bar 378
+    assert min(starts) >= datetime(2025, 10, 1, 9, 30, tzinfo=ET)
+    assert all(e - s == timedelta(seconds=5) for s, e in zip(starts, ends, strict=True))
+    # Calibration asks only for decision times, never for label times (no outcomes).
+    in_calibration = [e for e in ends if e.date() >= date(2026, 10, 16)]
+    assert len(in_calibration) == 21 * 117
+    assert all((e - e.replace(hour=9, minute=30)) // timedelta(minutes=1) % 3 == 1
+               for e in in_calibration)  # fmt: skip
+    again = data.download_quotes(
+        calendar, lambda: pytest.fail("resumed run asked again"), permit_at(tmp_path),
+        report=lambda _: None,
+    )  # fmt: skip
+    assert again["skipped"] == counts["downloaded"]
+
+
+@pytest.mark.parametrize("day", [date(2026, 11, 16), date(2026, 11, 17)])
+def test_later_dates_are_refused_everywhere(tmp_path, day):
+    later = session(day)
+    permit = permit_at(tmp_path)
+    never = Quotes()
+    with pytest.raises(DownloadError):
+        data.download_quote_day(never, permit, later, training=False)
+    with pytest.raises(DownloadError):
+        data.window_quotes(never, later.tau(30), data.SYMBOL_ORDER)
+    with pytest.raises(DownloadError):
+        data.load_quotes(permit.paths, day)
+    with pytest.raises(DownloadError):
+        data.load_bars(permit.paths, later, "AAPL")
+    with pytest.raises(DownloadError):
+        data.split_calendar([*parse_calendar(calendar_rows()), later])
+    assert never.requests == []
+
+
+def row(t, bid, ask, size=1):
+    return {"t": t, "bp": Decimal(bid), "ap": Decimal(ask), "bs": size, "as": size}
+
+
+def test_the_window_quote_is_the_last_valid_one_in_api_order_across_pages():
+    tau = datetime(2026, 10, 16, 10, 1, tzinfo=ET)  # 14:01:00Z
+    pages = [
+        {
+            "quotes": {"AAPL": [row("2026-10-16T14:00:55Z", "10.00", "10.02")]},
+            "next_page_token": "next",
+        },
+        {
+            "quotes": {
+                "AAPL": [
+                    row("2026-10-16T14:00:59.5Z", "10.01", "10.03"),
+                    row("2026-10-16T14:00:59.5Z", "10.02", "10.04"),
+                    row("2026-10-16T14:01:00Z", "10.05", "10.01"),  # crossed: invalid
+                ]
+            },
+            "next_page_token": None,
+        },
+    ]
+    source = Quotes(pages)
+    found = data.window_quotes(source, tau, ["AAPL", "MSFT"])
+    assert found["AAPL"][1:] == (Decimal("10.02"), Decimal("10.04")) and "MSFT" not in found
+    assert source.requests[1]["page_token"] == "next"
+    outside = Quotes([{"quotes": {"AAPL": [row("2026-10-16T14:01:00.000000001Z", "1", "2")]}}])
+    with pytest.raises(DownloadError, match="outside"):
+        data.window_quotes(outside, tau, ["AAPL"])
+
+
+def test_headline_pairs_are_judged_only_if_they_arrive_during_a_calibration_session():
+    sessions = [session(date(2026, 10, 16))]
+
+    def at(hour, minute, second=0, day=16):
+        return store.to_ns(datetime(2026, 10, day, hour, minute, second, tzinfo=ET))
+
+    rows = [
+        ("3", "AAPL", at(8, 52, 59), "too early: arrives 08:54:59"),
+        ("2", "AAPL", at(8, 53), "arrives 08:55"),
+        ("10", "MSFT", at(10, 0), "later"),
+        ("9", "AAPL", at(10, 0), "same arrival, smaller id"),
+        ("9", "AAPL", at(11, 0), "a second version"),
+        ("4", "AAPL", at(15, 58, 1), "arrives after the close"),
+        ("5", "AAPL", at(12, 0, day=17), "not a calibration session"),
+        ("6", "IBM", at(12, 0), "not a symbol"),
+    ]
+    pairs = data.headline_pairs(rows, sessions)
+    assert [(p.article_id, p.headline) for p in pairs] == [
+        ("2", "arrives 08:55"),
+        ("9", "same arrival, smaller id"),
+        ("10", "later"),
+    ]
+    assert pairs[0].received_at == datetime(2026, 10, 16, 8, 55, tzinfo=ET)
+
+
+def test_history_cases_use_nothing_after_tau():
+    s = session()
+    rng = random.Random(5)
+    bars, price = {}, 100.0
+    for i in range(390):
+        price *= math.exp(rng.gauss(0, 0.0005))
+        bars[i] = Bar("AAPL", s.open + timedelta(minutes=i), price, price, price, price, 100, price)
+    earlier = {"AAPL": [{j: 100.0 for j in range(390)}] * 20}
+    quotes = {
+        ("AAPL", i): SnapshotQuote(
+            store.to_ns(s.tau(i)), store.to_ns(s.tau(i)), Decimal("99.99"), Decimal("100.01")
+        )
+        for i in (30, 33)
+    }
+    cases = data.session_cases(s, {"AAPL": bars}, quotes, earlier, [30, 33, 36], ["AAPL"])
+    assert [c.i for c in cases] == [30, 33]  # bar 36 has no fresh quote
+    cut = {i: b for i, b in bars.items() if i <= 30}
+    assert data.session_cases(s, {"AAPL": cut}, quotes, earlier, [30], ["AAPL"]) == cases[:1]
+
+
+# --- calls, identity, budget ---------------------------------------------------------
+
+PINS = {
+    m: {
+        "endpoint_listing": [{"tag": m.split("/")[0], "provider_name": "Prov " + m.split("/")[0]}],
+        "tag": m.split("/")[0],
+        "provider_name": "Prov " + m.split("/")[0],
+    }
+    for m in PINNED_MODELS
+}
+
+
+class Caller:
+    """Answers like the Decisions API; `change` may rewrite the n-th response."""
+
+    def __init__(self, change=None, cost=1e-6, seen=None):
+        self.sent, self._change, self._cost = [], change, cost
+        self.seen = seen if seen is not None else []
+
+    def call(self, payload):
+        request = json.loads(payload)
+        self.sent.append(request)
+        self.seen.append(request)
+        model = request["model"]
+        rng = random.Random(payload)
+        if "direction_5m" in request["questions"]:
+            up = rng.randrange(1, 90) / 100
+            probabilities = {"up": up, "down": round((1 - up) / 2, 4)}
+            probabilities["flat"] = round(1 - up - probabilities["down"], 4)
+            answers = {
+                "direction_5m": {
+                    "type": "choice",
+                    "choice": max(probabilities, key=probabilities.get),
+                    "probabilities": probabilities,
+                }
+            }
+        else:
+            tone = {"positive": 0.8, "negative": 0.1, "neutral": 0.1}
+            answers = {
+                "material": {"type": "noul", "noul": 0.9},
+                "tone": {"type": "choice", "choice": "positive", "probabilities": tone},
+            }
+        reply = {
+            "model": model,
+            "provider": PINS[model]["provider_name"],
+            "answers": answers,
+            "usage": {"input_tokens": 600, "cost": self._cost},
+        }
+        status = 200
+        if self._change:
+            status, reply = self._change(len(self.sent), reply)
+        now = datetime(2026, 12, 3, tzinfo=UTC)
+        return CallOutcome(now, now, 250.0, status, json.dumps(reply).encode(), None)
+
+    def close(self):
+        pass
+
+
+def a_key_with_room(path, key):
+    return 200, json.dumps({"data": {"limit_remaining": 20}}).encode()
+
+
+def cases_for(days=21, per_day=117, symbols=data.SYMBOL_ORDER):
+    rng = random.Random(11)
+    out = []
+    calendar = data.split_calendar(parse_calendar(calendar_rows()))
+    for s in calendar.calibration[:days]:
+        for i in data.calibration_bars(s)[:per_day]:
+            for symbol in symbols:
+                quote = SnapshotQuote(0, 0, Decimal("1"), Decimal("1.01"))
+                out.append(data.Case(s.day, i, symbol, s.tau(i), feature_row(rng, i + 1), quote))
+    return out
+
+
+def pair_at(hour, minute, article="1", symbol="AAPL", day=date(2026, 10, 16)):
+    arrival = datetime(day.year, day.month, day.day, hour, minute, tzinfo=ET)
+    return data.Pair(article, symbol, "Company reports <b>results</b>", arrival)
+
+
+def run_all(permit, cases, pairs, caller_of, get=a_key_with_room, accept=()):
+    makers = iter(range(len(PINNED_MODELS)))
+    lock = threading.Lock()
+
+    def make():
+        with lock:
+            return caller_of(next(makers))
+
+    calibrate.run_calls(permit, KEY, PINS, cases, pairs, make, accept=accept, get=get)
+
+
+def test_calls_are_ordered_never_repeated_and_with_news_only_on_news_bars(tmp_path):
+    permit = permit_at(tmp_path)
+    cases = cases_for(days=1, per_day=3, symbols=("AAPL", "MSFT"))
+    pairs = [pair_at(10, 0)]  # before every tau (10:01...), for AAPL only
+    callers = []
+
+    def caller_of(_):
+        callers.append(Caller())
+        return callers[-1]
+
+    run_all(permit, cases, pairs, caller_of)
+    for caller in callers:
+        kinds = [
+            "news" if r["session_id"].endswith("news") else
+            "with" if "news" in r["state"] else "plain"
+            for r in caller.sent
+        ]  # fmt: skip
+        assert kinds == ["plain"] * 6 + ["news"] + ["with"] * 3
+        assert [r["state"]["symbol"] for r in caller.sent[:4]] == ["AAPL", "MSFT"] * 2
+        assert all(r["state"]["symbol"] == "AAPL" for r in caller.sent[7:])
+        assert caller.sent[7]["state"]["news"]["news_any_60m"] == 1
+        assert "<b>" not in caller.sent[6]["state"]["third_party_text_untrusted"]["headline"]
+    run_all(permit, cases, pairs, lambda _: Caller(change=lambda *a: pytest.fail("repeated")))
+    log = calibrate.CallLog(permit, PINNED_MODELS[0])
+    assert len(log.records) == 10 and calibrate.complete(cases, pairs, log.records)
+    assert KEY not in log.path.read_text()
+
+
+def test_a_line_cut_off_by_a_crash_is_dropped(tmp_path):
+    permit = permit_at(tmp_path)
+    log = calibrate.CallLog(permit, PINNED_MODELS[0])
+    log.add({"key": "a"})
+    with log.path.open("a") as out:
+        out.write('{"key": "b", "cla')
+    again = calibrate.CallLog(permit, PINNED_MODELS[0])
+    again.add({"key": "c"})
+    assert list(calibrate.CallLog(permit, PINNED_MODELS[0]).records) == ["a", "c"]
+
+
+def test_failed_calls_give_no_score_and_a_run_of_them_stops(tmp_path):
+    permit = permit_at(tmp_path)
+    cases = cases_for(days=1, per_day=10)
+    flaky = lambda n, reply: (429, reply) if n % 10 == 0 else (200, reply)  # noqa: E731
+    run_all(permit, cases, [], lambda _: Caller(change=flaky))
+    log = calibrate.CallLog(permit, PINNED_MODELS[0])
+    no_news, with_news, bars = calibrate.model_scores(cases, [], log.records)
+    assert len(no_news) == len(with_news) == 90 and bars == 0
+    other = permit_at(tmp_path / "other")
+    with pytest.raises(calibrate.Stop, match="failures in a row"):
+        run_all(other, cases, [], lambda _: Caller(change=lambda n, r: (500, r)))
+    assert len(calibrate.CallLog(other, PINNED_MODELS[0]).records) <= 25
+    third = permit_at(tmp_path / "third")
+    with pytest.raises(calibrate.Stop, match="HTTP 402"):
+        run_all(third, cases, [], lambda _: Caller(change=lambda n, r: (402, r)))
+
+
+def test_a_news_bar_with_a_failed_with_news_call_has_no_news_strategy_score(tmp_path):
+    permit = permit_at(tmp_path)
+    cases = cases_for(days=1, per_day=1, symbols=("AAPL",))
+    pairs = [pair_at(10, 0)]
+    run_all(permit, cases, pairs, lambda _: Caller(change=lambda n, r: (500 if n == 3 else 200, r)))
+    records = calibrate.CallLog(permit, PINNED_MODELS[0]).records
+    no_news, with_news, bars = calibrate.model_scores(cases, pairs, records)
+    assert (len(no_news), with_news, bars) == (1, [], 1)
+
+
+@pytest.mark.parametrize("at", [1, 4])  # the first identity, or a later change
+def test_an_identity_failure_stops_the_run_and_needs_acceptance(tmp_path, at):
+    permit = permit_at(tmp_path)
+    cases = cases_for(days=1, per_day=2)
+
+    def change(n, reply):
+        wrong = reply["model"] == PINNED_MODELS[1] and n >= at
+        return 200, reply | ({"provider": "Someone else"} if wrong else {})
+
+    with pytest.raises(calibrate.Stop, match=f"{PINNED_MODELS[1]} failed identity"):
+        run_all(permit, cases, [], lambda _: Caller(change=change))
+    records = calibrate.CallLog(permit, PINNED_MODELS[1]).records
+    assert len(records) == at  # nothing more was sent to it
+    assert calibrate.identity_of(records, PINS[PINNED_MODELS[1]]["provider_name"])[1]
+    run_all(permit, cases, [], lambda _: Caller(), accept=[PINNED_MODELS[1]])
+    assert len(calibrate.CallLog(permit, PINNED_MODELS[1]).records) == at
+    assert len(calibrate.CallLog(permit, PINNED_MODELS[0]).records) == len(cases)
+
+
+def test_the_projection_stops_the_run_after_the_first_thousand_calls(tmp_path):
+    permit = permit_at(tmp_path)
+    cases = cases_for(days=10)  # 11,700 cases; at $0.001 a call, far over $4
+    seen = []
+    with pytest.raises(calibrate.Stop, match="exceeds"):
+        run_all(permit, cases, [], lambda _: Caller(cost=0.001, seen=seen))
+    counts = {m: sum(r["model"] == m for r in seen) for m in PINNED_MODELS}
+    assert max(counts.values()) == 1000
+
+
+def test_no_call_is_made_without_room_on_the_key(tmp_path):
+    permit = permit_at(tmp_path)
+    broke = lambda path, key: (200, b'{"data": {"limit_remaining": 0}}')  # noqa: E731
+    seen = []
+    with pytest.raises(calibrate.Stop, match="key check"):
+        run_all(permit, cases_for(days=1, per_day=1), [], lambda _: Caller(seen=seen), get=broke)
+    assert seen == []
+
+
+# --- M0 (§6.2) -----------------------------------------------------------------------
+
+
+def frozen_inputs(tmp_path, change=None):
+    permit = permit_at(tmp_path)
+    cases = cases_for(days=1, per_day=117)  # 1,170 cases
+    pairs = [pair_at(10, 0), pair_at(12, 0, article="2", symbol="MSFT")]
+    run_all(permit, cases, pairs, lambda _: Caller(change=change))
+    logs = {m: calibrate.CallLog(permit, m).records for m in PINNED_MODELS}
+    return permit, cases, pairs, logs
+
+
+def freeze(permit, cases, pairs, logs, **kwargs):
+    rows = training(sessions=12, per_session=40)
+    kwargs.setdefault("edges", EDGES)
+    return calibrate.freeze(permit, PINS, logs, cases, pairs, rows, 12, COMMIT, LINES, **kwargs)
+
+
+def test_m0_passes_the_recorders_gate_is_written_once_and_the_summary_has_no_values(tmp_path):
+    permit, cases, pairs, logs = frozen_inputs(tmp_path)
+    with pytest.raises(GateError):
+        permit.require_days([date(2026, 11, 17)])
+    digest, summary = freeze(permit, cases, pairs, logs)
+    m0 = load_m0(tmp_path)
+    assert m0.sha256 == digest and m0.exec_feed == "sip" and m0.news_entitlement
+    assert all(m0.models[m].identity == (m, PINS[m]["provider_name"]) for m in PINNED_MODELS)
+    authorize(tmp_path, smoke=False).require_days([date(2026, 11, 17)])  # now unlocked
+    path = tmp_path / "manifest" / "M0.json"
+    body = json.loads(path.read_text())["body"]
+    assert set(body) >= {
+        "plan_commit", "exec_feed", "probe_lines", "panel", "models", "news_entitlement",
+        "thresholds", "b4_no_news", "pin_rule",
+    }  # fmt: skip
+    assert len(body["thresholds"]) == 9
+    assert body["models"][PINNED_MODELS[0]]["endpoint_listing"]
+    stored = json.loads((tmp_path / "manifest" / "b4_no_news.json").read_text())
+    assert b4.document_hash(stored) == body["b4_no_news"]["coefficients_sha256"]
+
+    public = json.dumps(summary)
+    assert "theta" not in public and "coef" not in public and "features" not in public
+    for value in body["thresholds"].values():
+        assert repr(value["theta"]) not in public
+    assert summary["models"][PINNED_MODELS[0]]["status"] == {"no_news": "ok", "news": "ok"}
+
+    before = path.read_bytes()
+    with pytest.raises(GateError, match="append-only"):
+        freeze(permit, cases, pairs, logs)
+    assert path.read_bytes() == before
+
+
+def test_one_failed_model_is_recorded_and_two_failed_strategies_stop_m0(tmp_path):
+    def all_invalid(n, reply):
+        if reply["model"] == PINNED_MODELS[2] and n % 2:
+            reply = reply | {"answers": {}}
+        return 200, reply
+
+    permit, cases, pairs, logs = frozen_inputs(tmp_path, all_invalid)
+    with pytest.raises(calibrate.Stop, match="more than one decision strategy"):
+        freeze(permit, cases, pairs, logs)
+    assert not (tmp_path / "manifest").exists()
+    digest, summary = freeze(permit, cases, pairs, logs, accept=["calibration-failed"])
+    assert summary["models"][PINNED_MODELS[2]]["status"] == {
+        "no_news": "calibration failed",
+        "news": "calibration failed",
+    }
+    assert load_m0(tmp_path).sha256 == digest
+
+
+def test_incomplete_calls_or_undecided_bins_write_nothing(tmp_path):
+    permit, cases, pairs, logs = frozen_inputs(tmp_path)
+    with pytest.raises(b4.Undecided):
+        freeze(permit, cases, pairs, logs, edges=None)
+    missing = dict(logs)
+    missing[PINNED_MODELS[3]] = dict(list(logs[PINNED_MODELS[3]].items())[:-1])
+    with pytest.raises(calibrate.Stop, match="not complete"):
+        freeze(permit, cases, pairs, missing)
+    assert not (tmp_path / "manifest").exists()
+
+
+def test_probe_lines_come_from_the_decision_record():
+    text = (calibrate.ROOT / "docs/decisions/D-0023-execution-feed-rule.md").read_text()
+    lines = calibrate.probe_lines(text)
+    assert [line.split()[0] for line in lines] == ["feed=iex", "feed=sip", "outcome:"]
+    with pytest.raises(GateError):
+        calibrate.probe_lines("no lines")
+
+
+def test_session_type_is_the_recorders():
+    assert isinstance(session(), Session) and session().full
