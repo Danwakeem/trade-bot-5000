@@ -212,12 +212,13 @@ def test_missing_key_sends_nothing(monkeypatch):
 
 def test_an_echoed_key_is_redacted_and_not_kept(caplog):
     caplog.set_level(logging.DEBUG)
-    body = response(model=f"evil/{SECRET}", provider=SECRET, error=SECRET)
+    body = response(model=f"evil/{SECRET}", provider=SECRET[:12], error=SECRET)
     subject = client(FakeTransport(SimulatedClock(), body=body))
     reply = subject.decide(STATE)
+    assert_no_decision(reply, "unsafe_served_metadata")
     assert reply.alert
-    assert reply.served_model == "evil/[redacted]"
-    assert SECRET not in repr(reply) + caplog.text
+    assert (reply.served_model, reply.provider) == ("[unsafe]", "[unsafe]")
+    assert SECRET[:12] not in repr(reply) + caplog.text
     assert SECRET not in repr(vars(subject).values())
 
 
@@ -229,6 +230,96 @@ def test_a_malformed_key_does_not_surface_in_the_real_transports_errors(key, cap
     assert reply.reason.startswith("client_error:")
     captured = capfd.readouterr()
     assert SECRET not in repr(reply) + caplog.text + captured.out + captured.err
+
+
+BULLISH = json.dumps(choice_answer())
+
+
+@pytest.mark.parametrize(
+    "body,reason",
+    [
+        # json.loads would keep only the last of two equal keys.
+        (
+            response().replace(
+                b'"answers": {', b'"answers": {"direction": {"type": "refusal"}, ', 1
+            ),
+            "contradictory_body",
+        ),
+        (
+            response().replace(b'{"model"', b'{"provider": "Other", "model"', 1),
+            "contradictory_body",
+        ),
+        (response(error={"code": 402, "message": "out of credits"}), "contradictory_body"),
+        (response(error=None), "contradictory_body"),
+        (answered(choice_answer() | {"refusal": True}), "contradictory_answer"),
+        (answered(choice_answer() | {"error": "x"}), "contradictory_answer"),
+        (answered(choice_answer() | {"noul": 0.1}), "contradictory_answer"),
+        (answered(choice_answer() | {"confidence": 7}), "malformed_answer"),
+        (answered(choice_answer(choice="down")), "bad_probabilities"),
+    ],
+)
+def test_a_reply_that_contradicts_itself_is_no_decision(body, reason):
+    assert_no_decision(decide(body=body), reason)
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("x" * 99 + "A", "x" * 99 + "B"),  # differ only at the end
+        ("TypeSafe", "x" * 200),  # too long to store
+        ("TypeSafe", "TypeSafe "),
+        ("review-[redacted]", f"review-{SECRET}"),
+        ("TypeSafe", None),
+        ("TypeSafe", 7),
+    ],
+)
+def test_no_provider_change_is_masked(first, second):
+    transport = FakeTransport(SimulatedClock(), body=response(provider=first))
+    subject = client(transport)
+    before = subject.decide(STATE)
+    transport.body = response(provider=second)
+    after = subject.decide(STATE)
+    assert after.reason is not None and after.probabilities is None
+    assert after.alert
+    assert after.provider != before.provider or before.provider == "[unsafe]"
+    assert SECRET not in repr(after)
+    transport.body = response(provider=first)
+    assert subject.decide(STATE).reason is not None  # stays blocked
+
+
+def hostile(base=RuntimeError):
+    """An exception whose class name, message and repr all carry the key."""
+
+    class Hostile(base):
+        def __str__(self):
+            return SECRET
+
+        __repr__ = __str__
+
+    Hostile.__name__ = Hostile.__qualname__ = SECRET
+    return Hostile(SECRET)
+
+
+@pytest.mark.parametrize(
+    "base,reason",
+    [
+        (RuntimeError, "client_error:Other"),
+        (BaseException, "client_error:Other"),
+        (OSError, "connection_error"),
+        (TimeoutError, "timeout"),
+    ],
+)
+def test_an_injected_exception_cannot_carry_the_key_out(base, reason, caplog, capfd):
+    reply = decide(error=hostile(base))
+    assert_no_decision(reply, reason)
+
+    def raising():
+        raise hostile()
+
+    keyless = OpenRouterClient(MODEL, FakeTransport(), SimulatedClock(), key_provider=raising)
+    assert_no_decision(keyless.decide(STATE), "client_error:Other")
+    captured = capfd.readouterr()
+    assert SECRET not in caplog.text + captured.out + captured.err
 
 
 def news_answers(material=0.7, tone="negative"):

@@ -7,13 +7,26 @@ author: worker
 
 The harness is built, and `work-check (ubuntu-latest)` is green on PR #3, including the Python tests. The worker's permissions deny edits under `.github/`, so the executive added the `Install uv` workflow step (`pipx install uv==0.13.12`, commit `2c88d11`).
 
-Delivered:
+## Review round 1: changes per blocking finding
 
-- `.github/workflows/work-check.yml`: pinned `uv` install step.
+1. **News failure still ordered.** With news on, any needed judgment that failed (timeout, connection or client error, 402, 403, other non-2xx, malformed, refusal, unknown or missing answer, wrong served model) now gives `no_decision / news_unavailable:<reason>`; the price question is not asked. The failure is cached, so later bars that rely on that headline are blocked too. News off is unaffected. Tests: `test_a_failed_news_judgment_means_no_trade`, `test_the_same_bar_orders_when_news_succeeds_or_is_switched_off`.
+2. **Contradictory replies ordered.** Repeated JSON keys, any `error` member, undocumented fields in an answer and an invalid `confidence` are now no decision. A choice that is not the largest probability already was. Test: `test_a_reply_that_contradicts_itself_is_no_decision`.
+3. **Provider changes masked.** Names are no longer redacted or truncated before comparison. A name is kept unchanged or stored as `[unsafe]` (bad characters, over 100 long, or shares 8 characters with the key), which alerts and blocks. A name that disappears after being seen also alerts. Test: `test_no_provider_change_is_masked`.
+4. **Key via exception class names.** Reasons and engine logs use `error_class`, a fixed list matched by exact type; everything else is `Other`. Tests: `test_an_injected_exception_cannot_carry_the_key_out`, `test_a_hostile_exception_class_never_reaches_the_log` (includes DuckDB file bytes).
+5. **Fill before submission.** `Order` carries `submitted_at`; the entry bar is the first whole minute starting at or after it. A stop on a bar that opened below it now fills at the open on the entry bar too. Tests: in `tests/test_broker.py`, and `test_no_trade_is_entered_before_its_order_was_submitted`. The fixtures gained a longer lower wick and the wide bar moved to minute 23, so the replay still exercises fills and stop-first.
+6. **Late submit then cancel.** The budget is checked on the timestamp the order is stamped with, immediately before `submit`. The cancel after a slow `submit` stays. Test: `test_the_budget_is_checked_immediately_before_submit` (the reviewer's 590 + 900 + 11 ms case).
+7. **CODEOWNERS.** Added by the executive (`fc4efa5`). This round adds no other file that handles the key or places orders.
+
+Suggestion taken: `SystemClock` now never falls behind the monotonic clock (`tests/test_clock.py`). Not taken: transport cancellation on timeout (follow-up below).
+
+## Delivered
+
+- `.github/workflows/work-check.yml`: pinned `uv` install step (executive).
+- `.github/CODEOWNERS`: key and order modules (executive).
 
 - `pyproject.toml`, `uv.lock`, `.python-version`: package `tradebot`.
 - `src/tradebot/`: `clock`, `market` (Parquet schemas and loaders), `datasource`, `features`, `news`, `question`, `decision` (client), `broker` (fake), `engine`, `declog`, `config`, `fakes`, `cli`.
-- `tests/`: 122 tests, synthetic fixtures (invented symbols `SYNA`, `SYNB`) and their generator.
+- `tests/`: 167 tests, synthetic fixtures (invented symbols `SYNA`, `SYNB`) and their generator.
 - `scripts/ci-local` step 6 (ruff, format check, pytest) with tests in `scripts/ci-local.test.sh`; `scripts/doctor` now requires `uv`.
 - `README.md`, `work/README.md`.
 
@@ -37,17 +50,12 @@ uv run tradebot replay --data tests/fixtures/market --config tests/fixtures/repl
 scripts/agent-git fetch origin && scripts/ci-local
 ```
 
-`scripts/ci-local` on this Mac (code commit `b60b339`):
+`scripts/ci-local` on this Mac, after the review fixes:
 
 ```text
-work-check: 1 task(s) ok
-agent-identity tests: 203 checks passed, 0 failed
-ci-local tests: 114 checks passed, 0 failed
-doctor tests: 57 checks passed, 0 failed
-work-check tests: 168 checks passed, 0 failed
 All checks passed!
-23 files already formatted
-122 passed in 3.09s
+24 files already formatted
+167 passed
 PASS  1 lint (default bash)
 PASS  2 tests (default bash)
 N/A  3 lint and tests (/bin/bash 3.x)
@@ -57,18 +65,19 @@ PASS  6 python (ruff, pytest)
 ci-local: PASS
 ```
 
-GitHub, PR #3, commit `2c88d11` (run 47036616218): `122 passed`; steps 1, 2, 4, 5 and 6 PASS, step 3 N/A; `ci-local: PASS`.
+GitHub runs the same script; see the `work-check (ubuntu-latest)` checks on PR #3 for the head commit.
 
 Replay over the fixtures:
 
 ```text
-   16  no_trade    below_threshold
-   16  no_trade    position_or_order_open
-    8  order       up_above_threshold
+   10  no_decision news_unavailable:refusal
+   13  no_trade    below_threshold
+   12  no_trade    position_or_order_open
+    5  order       up_above_threshold
     1  skipped     data_gap
     1  skipped     stale_data
   118  skipped     missing_features:* (first day has no relative volume; first 15 minutes of a day)
-trades by exit: {'stop': 4, 'target': 4}
+trades by exit: {'stop': 2, 'target': 2, 'time': 1}
 ```
 
 ## Founder actions
@@ -86,18 +95,18 @@ trades by exit: {'stop': 4, 'target': 4}
 
 **Interpretations to confirm:**
 
-- A failed or refused **news** judgment removes the news features for that symbol while the headline is within 60 minutes, but the price question is still asked and can lead to a trade (criterion 4, D-0018 "no news feature"). D-0006 could be read as "no new trades" after any model error.
-- A failed judgment is not retried.
-- One position or pending order per symbol. The entry limit is the quoted ask and lives for one bar.
+- Executive ruling applied: a failed news judgment means no trade (D-0006); D-0018 says how it is represented. Because the failure is cached and not retried, it blocks the symbol for up to 60 minutes after the headline arrives, including for an ordinary refusal. The reviewer noted the founder may want to narrow this.
+- One position or pending order per symbol. The entry limit is the quoted ask and lives for one bar: the first whole minute after submission, so normally the second minute after the decision. This is pessimistic (it misses immediate fills in a rising market). The time exit stays 5 minutes after the decision, so a position is held at most 4. T-0001 should settle both.
 
 **Not done (later tasks):**
 
 - Risk limits, kill switch, HALT. The engine must not be wired to a real broker before them.
 - One model per run; shadow mode needs all four on every bar.
-- The served-model block lasts one process. `baseline=` exists but nothing loads it from the log yet.
+- The served-model block and identity baseline last one process. `baseline=` exists but nothing loads it from the log yet; persist it before evaluating or going live.
+- A call that times out is abandoned, not cancelled: its daemon thread lives until the transport's own socket timeout, which is per operation. Define cancellation before wiring the real transport.
 - `HttpTransport` is exercised only up to header validation (no network in tests).
 - News is judged inside the bar's budget; live code should judge on arrival.
-- Fills ignore spread and fees, and the entry bar includes the moments before the order was submitted.
+- Fills ignore spread and fees.
 - No exchange calendar (early closes, holidays); regular hours are 09:30–16:00 on weekdays.
 - Features, question wording and fill rules are placeholders until T-0001.
 - Replay history lookups scale linearly per bar; may need work for long windows.
@@ -107,4 +116,3 @@ trades by exit: {'stop': 4, 'target': 4}
 - **Dependencies:** `duckdb` (runtime: decision log and Parquet read/write, so no pyarrow or pandas; D-0010); `pytest` (dev: tests); `ruff` (dev: lint and format); `uv_build` (build backend). HTTP uses the standard library (`http.client`, which follows no redirects, so the key cannot be forwarded). `alpaca-py` is not added until something calls Alpaca. Record under D-0007 if foundational.
 - **Harness:** a contract that allows a `.github` change cannot be carried out by the worker, whose agent rules deny it. Decide who applies such changes.
 - **Harness:** the shell rule `*cat *.env*` also rejects `cat >` heredocs that merely contain `os.environ`; files were written with the edit tools instead.
-- **CODEOWNERS** (D-0015): consider adding `src/tradebot/decision.py` (key handling), `broker.py` and `engine.py` (orders).

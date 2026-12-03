@@ -1,5 +1,7 @@
 """The injectable clock. All budgets (D-0003) and data ages (D-0006) are measured on it."""
 
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
@@ -9,8 +11,25 @@ class Clock(Protocol):
 
 
 class SystemClock:
+    """Wall time that never falls behind the monotonic clock.
+
+    A wall clock stepped backwards cannot stretch a budget or make old data look fresh;
+    a wall clock that ran on while the machine slept still counts.
+    """
+
+    def __init__(
+        self,
+        wall: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic: Callable[[], float] = time.monotonic,
+    ):
+        self._wall, self._monotonic = wall, monotonic
+        self._anchor = (wall(), monotonic())
+
     def now(self) -> datetime:
-        return datetime.now(UTC)
+        wall, mono = self._anchor
+        now = max(self._wall(), wall + timedelta(seconds=self._monotonic() - mono))
+        self._anchor = (now, self._monotonic())
+        return now
 
 
 class SimulatedClock:

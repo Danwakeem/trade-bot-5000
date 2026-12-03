@@ -1,11 +1,14 @@
 """Brokers. Only the fake exists: there is no real broker in this task.
 
 Fill rules of the fake, from 1-minute bars and deliberately pessimistic:
-- A buy limit lives for the one bar after the decision. It fills, at the limit price, if
-  that bar opens at or below the limit or trades below it. Otherwise it expires.
+- Nothing fills from a bar that started before the order was submitted: its range may
+  have traded before the order existed. A buy limit lives for the first bar starting at
+  or after submission (normally the second minute after the decision). It fills, at the
+  limit price, if that bar opens at or below the limit or trades below it, else expires.
 - On the entry bar only the stop can fill (we cannot know whether the high came after entry).
 - Later bars: the stop is checked first, so if stop and target are both inside one bar the
-  stop fills. A bar opening below the stop fills at the open. The target fills at its price.
+  stop fills. The target fills at its price.
+- On any bar, a stop reached by a bar that opened below it fills at the open.
 - Time exit 5 minutes after the decision's bar close, at that bar's close; if that bar is
   missing, at the open of the next bar seen.
 - Nothing is held past the session: exit at the last close seen.
@@ -16,7 +19,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Protocol
 
-from tradebot.market import SESSION_CLOSE, Bar, et_time, session_date
+from tradebot.market import BAR, SESSION_CLOSE, Bar, et_time, session_date
 
 TIME_EXIT = timedelta(minutes=5)  # D-0005
 
@@ -31,6 +34,13 @@ class Order:
     stop_loss_frac: float
     take_profit_frac: float
     decided_at: datetime  # close of the bar that was decided on
+    submitted_at: datetime  # when the order could first trade
+
+    @property
+    def first_bar(self) -> datetime:
+        """Start of the first whole minute at or after submission."""
+        minute = self.submitted_at.replace(second=0, microsecond=0)
+        return minute if minute == self.submitted_at else minute + BAR
 
 
 @dataclass(frozen=True)
@@ -77,6 +87,8 @@ class FakeBroker:
             raise ValueError("long-only orders need a positive quantity and price")
         if not (0 < order.stop_loss_frac < 1 and order.take_profit_frac > 0):
             raise ValueError("every entry needs a stop-loss and a take-profit")
+        if order.submitted_at < order.decided_at:
+            raise ValueError("an order cannot be submitted before it was decided")
         if self.is_busy(order.symbol):
             raise ValueError("an order or position is already open for this symbol")
         self._orders[order.symbol] = order
@@ -93,11 +105,11 @@ class FakeBroker:
                 return [self._close(position, position.last, position.last.close, "session_end")]
             return self._advance(replace(position, last=bar), bar, entry_bar=False)
         order = self._orders.get(bar.symbol)
-        if order is None or bar.ts < order.decided_at:
-            return []
+        if order is None or bar.ts < order.submitted_at:
+            return []  # still waiting for a bar that began with the order resting
         del self._orders[bar.symbol]
         limit = order.limit_price
-        if bar.ts != order.decided_at or not (bar.open <= limit or bar.low < limit):
+        if bar.ts != order.first_bar or not (bar.open <= limit or bar.low < limit):
             return []  # expired
         return self._advance(_Position(order, bar.ts, bar), bar, entry_bar=True)
 
@@ -115,8 +127,7 @@ class FakeBroker:
         if bar.closes_at > deadline:  # the deadline bar was missing
             return [self._close(position, bar, bar.open, "time", at=bar.ts)]
         if bar.low <= stop:  # checked before the target: stop first
-            price = stop if entry_bar else min(stop, bar.open)
-            return [self._close(position, bar, price, "stop")]
+            return [self._close(position, bar, min(stop, bar.open), "stop")]
         if not entry_bar and bar.high >= target:
             return [self._close(position, bar, target, "target")]
         if bar.closes_at >= deadline:

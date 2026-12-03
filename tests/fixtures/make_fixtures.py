@@ -13,7 +13,7 @@ DAYS = (datetime(2026, 11, 16, 14, 30, tzinfo=UTC), datetime(2026, 11, 17, 14, 3
 MINUTES = 40
 GAP = ("SYNB", 1, 30)  # symbol, day, minute with no bar
 STALE = ("SYNB", 1, 35)  # the quote for this bar is 30 s old
-WIDE = (1, 24)  # day, minute of one bar wide enough to hold both stop and target
+WIDE = (1, 23)  # day, minute of one bar wide enough to hold both stop and target
 
 
 def build() -> dict[str, list]:
@@ -26,7 +26,8 @@ def build() -> dict[str, list]:
                 # Rising with a wobble, then falling: enough to trade and to be stopped out.
                 step = 0.0008 if minute < 26 else -0.0006
                 start, price = price, price * (1 + step + (0.0002 if minute % 3 == 0 else -0.0001))
-                high, low = max(start, price) * 1.0004, min(start, price) * 0.9996
+                # The longer lower wick lets a resting limit fill in a rising market.
+                high, low = max(start, price) * 1.0004, min(start, price) * 0.9985
                 if (day, minute) == WIDE:
                     high, low = price * 1.006, price * 0.994
                 bar = Bar(

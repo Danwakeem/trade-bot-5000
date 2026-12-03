@@ -16,7 +16,7 @@ from tradebot.broker import Broker, Order
 from tradebot.clock import Clock, ms_between
 from tradebot.config import Config
 from tradebot.datasource import DataSource
-from tradebot.decision import DecisionClient
+from tradebot.decision import DecisionClient, error_class
 from tradebot.declog import DecisionLog, DecisionRow, NewsRow
 from tradebot.features import compute_features
 from tradebot.market import SESSION_CLOSE, Quote, et_time, in_regular_hours
@@ -55,7 +55,8 @@ class Engine:
         self._broker = broker
         self._log = decision_log
         self._run_id = run_id
-        self._judgments: dict[tuple[str, str], Judgment | None] = {}
+        # (symbol, news_id) -> (judgment, why there is none)
+        self._judgments: dict[tuple[str, str], tuple[Judgment | None, str | None]] = {}
 
     def run(self, set_clock: Callable[[datetime], None] | None = None) -> Counter:
         """Process every bar the data source yields; return counts of (action, reason).
@@ -86,8 +87,8 @@ class Engine:
         try:
             row.action, row.reason = self._decide(row, symbol, closes_at)
         except Exception as error:  # fail closed, and still log the bar
-            log.error("decision failed for %s: %s", symbol, type(error).__name__)
-            row.action, row.reason = "skipped", f"error:{type(error).__name__}"
+            log.error("decision failed for %s: %s", symbol, error_class(error))
+            row.action, row.reason = "skipped", f"error:{error_class(error)}"
             self._broker.cancel(symbol)
         row.total_ms = ms_between(closes_at, self._clock.now())
         self._log.decision(row)
@@ -123,8 +124,13 @@ class Engine:
         row.feature_ms = ms_between(started, self._clock.now())
         if missing:
             return "skipped", "missing_features:" + ",".join(missing)
-        news = self._news(row, symbol, closes_at) if self._config.use_news else None
-        if news is not None:
+        news = None
+        if self._config.use_news:
+            news, failure = self._news(row, symbol, closes_at)
+            if news is None:
+                # D-0006: a model failure means no new trade. D-0018: the feature is
+                # absent, never "neutral". Only a run configured without news ignores news.
+                return "no_decision", f"news_unavailable:{failure}"
             row.features["news"] = news
         if self._late(closes_at):
             return "skipped", "budget_exceeded"
@@ -155,7 +161,11 @@ class Engine:
         if self._stale(closes_at, quote):
             return "skipped", "stale_data"
 
+        # The budget is checked on the very time the order is stamped with, with nothing
+        # but the order's construction between this and the submit (D-0003).
         started = self._clock.now()
+        if ms_between(closes_at, started) > SUBMIT_BUDGET_MS:
+            return "skipped", "budget_exceeded"
         self._broker.submit(
             Order(
                 symbol=symbol,
@@ -164,6 +174,7 @@ class Engine:
                 stop_loss_frac=self._config.stop_loss_frac,
                 take_profit_frac=self._config.take_profit_frac,
                 decided_at=closes_at,
+                submitted_at=started,
             )
         )
         row.submit_ms = ms_between(started, self._clock.now())
@@ -172,18 +183,24 @@ class Engine:
             return "skipped", "submit_budget_exceeded"
         return "order", "up_above_threshold"
 
-    def _news(self, row: DecisionRow, symbol: str, closes_at: datetime) -> dict | None:
-        """News features, judging each newly arrived headline once.
+    def _news(
+        self, row: DecisionRow, symbol: str, closes_at: datetime
+    ) -> tuple[dict | None, str | None]:
+        """(news features, None), or (None, why) if any needed judgment is unavailable.
 
-        The judgment calls count against this bar's budget.
+        Each newly arrived headline is judged once, and a failure is not retried: it
+        blocks the symbol for as long as the headline is within the lookback. The
+        judgment calls count against this bar's budget.
         """
         items = self._data.news(symbol, closes_at)
-        for item in visible_news(items, symbol, closes_at):
+        needed = visible_news(items, symbol, closes_at)
+        for item in needed:
             if (symbol, item.news_id) in self._judgments:
                 continue
             reply = self._client.judge_news(news_state(item))
             judgment = reply.judgment if reply.reason is None else None
-            self._judgments[(symbol, item.news_id)] = judgment
+            failure = None if judgment else reply.reason or "missing_judgment"
+            self._judgments[(symbol, item.news_id)] = (judgment, failure)
             row.alert = row.alert or reply.alert
             if reply.cost is not None:
                 row.cost = (row.cost or 0) + reply.cost
@@ -205,6 +222,10 @@ class Engine:
                     tone=judgment.tone if judgment else None,
                 )
             )
-        judged = {i: j for (s, i), j in self._judgments.items() if s == symbol}
+        for item in needed:
+            _, failure = self._judgments[(symbol, item.news_id)]
+            if failure:
+                return None, failure
+        judged = {i.news_id: self._judgments[(symbol, i.news_id)][0] for i in needed}
         threshold = self._config.news_material_threshold
-        return news_features(items, judged, symbol, closes_at, threshold)
+        return news_features(items, judged, symbol, closes_at, threshold), None

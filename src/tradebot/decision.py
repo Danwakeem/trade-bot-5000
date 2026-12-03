@@ -7,8 +7,12 @@ Request and response shapes follow, as read on 2026-12-02:
 The API is alpha. Our assumptions about it are `served_model_matches`, the `_parse_*`
 functions and `_read_envelope` below (marked ASSUMPTION); change them only here.
 
-Nothing here raises to the caller, and no response body or exception message is kept:
-only fixed reason codes and type names, so the API key cannot travel into logs.
+Nothing here raises to the caller. Reasons are fixed codes: no response body, exception
+message or exception class name is kept, and served metadata is stored only if it is
+plainly safe, so the API key cannot travel into logs.
+
+A reply that contradicts itself (repeated JSON keys, an `error` beside answers, extra
+fields in an answer, a choice that disagrees with its probabilities) is no decision.
 """
 
 import http.client
@@ -47,6 +51,34 @@ PINNED_MODELS = (  # D-0004; changing the panel is a founder decision
 )
 
 log = logging.getLogger(__name__)
+
+# What a served model or provider name may look like. Anything else is not stored.
+_SAFE_NAME = re.compile(r"[A-Za-z0-9 ._:/()+&~-]{1,100}")
+_UNSAFE = "[unsafe]"
+_KEY_FRAGMENT = 8  # a name sharing this many consecutive characters with the key is unsafe
+
+# Class names are chosen by whoever raises, so only these exact types are ever named.
+_NAMED_ERRORS = {
+    cls: cls.__name__
+    for cls in (
+        ArithmeticError,
+        AssertionError,
+        AttributeError,
+        IndexError,
+        KeyError,
+        OSError,
+        RuntimeError,
+        TypeError,
+        UnicodeEncodeError,
+        ValueError,
+        ZeroDivisionError,
+    )
+}
+
+
+def error_class(error: BaseException) -> str:
+    """A loggable name for an exception, from a fixed list."""
+    return _NAMED_ERRORS.get(type(error), "Other")
 
 
 class Transport(Protocol):
@@ -124,6 +156,21 @@ def _unit(value) -> float:
     return float(value)
 
 
+def _unique_keys(pairs: list) -> dict:
+    """json.loads silently keeps the last of two equal keys; that hides a contradiction."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise _Unusable("contradictory_body")
+    return out
+
+
+# ASSUMPTION: the documented fields of each answer type. Any other field is not understood.
+_ANSWER_FIELDS = {
+    "choice": {"type", "choice", "probabilities", "confidence"},
+    "noul": {"type", "noul", "confidence"},
+}
+
+
 def _typed(answer, kind: str) -> dict:
     if not isinstance(answer, dict):
         raise _Unusable("malformed_answer")
@@ -131,7 +178,25 @@ def _typed(answer, kind: str) -> dict:
         raise _Unusable("refusal")
     if answer.get("type") != kind:
         raise _Unusable("unexpected_answer_type")
+    if not set(answer) <= _ANSWER_FIELDS[kind]:
+        raise _Unusable("contradictory_answer")
+    if "confidence" in answer:
+        _unit(answer["confidence"])
     return answer
+
+
+def _safe_name(value, key: str) -> str | None:
+    """The value unchanged, None if absent, or _UNSAFE. Never shortened or rewritten:
+    two different providers must never look the same.
+    """
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or not _SAFE_NAME.fullmatch(value) or key in value:
+        return _UNSAFE
+    fragments = range(len(key) - _KEY_FRAGMENT + 1)
+    if any(key[i : i + _KEY_FRAGMENT] in value for i in fragments):
+        return _UNSAFE
+    return value
 
 
 def _parse_choice(answer, options: tuple[str, ...]) -> tuple[str, dict[str, float]]:
@@ -215,8 +280,8 @@ class OpenRouterClient:
             answer = parse(answers)
         except _Unusable as failure:
             reason = failure.reason
-        except Exception as error:  # fail closed on anything; the message is dropped
-            reason = f"client_error:{type(error).__name__}"
+        except Exception as error:  # fail closed on anything; message and class are dropped
+            reason = f"client_error:{error_class(error)}"
         latency = ms_between(started, self._clock.now())
         return reply_type(self.model, reason, latency, **seen, **answer)
 
@@ -239,7 +304,7 @@ class OpenRouterClient:
             try:
                 result["response"] = self._transport.post(headers, payload, timeout_s)
             except BaseException as error:  # never let the thread print a traceback
-                result["error"] = type(error)
+                result["error"] = error
             finally:
                 done.set()
 
@@ -250,11 +315,11 @@ class OpenRouterClient:
             raise _Unusable("timeout")
         error = result.get("error")
         if error is not None:
-            if issubclass(error, TimeoutError):
+            if isinstance(error, TimeoutError):
                 raise _Unusable("timeout")
-            if issubclass(error, OSError | http.client.HTTPException):
+            if isinstance(error, OSError | http.client.HTTPException):
                 raise _Unusable("connection_error")
-            raise _Unusable(f"client_error:{error.__name__}")
+            raise _Unusable(f"client_error:{error_class(error)}")
         status, body = result["response"]
         if not 200 <= status < 300:  # includes 402 and 403 (D-0008)
             raise _Unusable(f"http_{int(status)}")
@@ -265,18 +330,14 @@ class OpenRouterClient:
         if len(body) > MAX_BODY:
             raise _Unusable("malformed_body")
         try:
-            data = json.loads(body)
+            data = json.loads(body, object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError):
             raise _Unusable("malformed_body") from None
         if not isinstance(data, dict):
             raise _Unusable("malformed_body")
 
-        def clean(value) -> str | None:
-            if not isinstance(value, str) or not value:
-                return None
-            return value.replace(key, "[redacted]")[:200]
-
-        served, provider = clean(data.get("model")), clean(data.get("provider"))
+        served = _safe_name(data.get("model"), key)
+        provider = _safe_name(data.get("provider"), key)
         seen["served_model"], seen["provider"] = served, provider
         usage = data.get("usage")
         cost = usage.get("cost") if isinstance(usage, dict) else None
@@ -286,7 +347,12 @@ class OpenRouterClient:
         # ASSUMPTION: `provider` is optional in the schema, but D-0004 needs it to detect a
         # change, so an answer without it is not used.
         if served is None or provider is None:
+            if self._baseline is not None:  # it was there before: that is a change
+                self._alert(seen, "served model or provider disappeared", served, provider)
             raise _Unusable("missing_served_model_or_provider")
+        if _UNSAFE in (served, provider):
+            self._alert(seen, "unsafe served model or provider", served, provider)
+            raise _Unusable("unsafe_served_metadata")
         if not served_model_matches(self.model, served):
             self._alert(seen, "unexpected served model", served, provider)
             raise _Unusable("unexpected_served_model")
@@ -295,12 +361,14 @@ class OpenRouterClient:
         if self._blocked or (served, provider) != self._baseline:
             self._alert(seen, "served model or provider changed", served, provider)
             raise _Unusable("served_model_changed")
+        if "error" in data:  # an error beside answers is not an unambiguous success
+            raise _Unusable("contradictory_body")
         answers = data.get("answers")
         if not isinstance(answers, dict):
             raise _Unusable("malformed_body")
         return answers
 
-    def _alert(self, seen: dict, what: str, served: str, provider: str) -> None:
+    def _alert(self, seen: dict, what: str, served: str | None, provider: str | None) -> None:
         seen["alert"] = True
         self._blocked = True
         log.warning("%s for %s: served=%r provider=%r", what, self.model, served, provider)
