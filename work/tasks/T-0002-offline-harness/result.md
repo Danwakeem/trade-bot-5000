@@ -137,6 +137,12 @@ trades by exit: {'stop': 2, 'target': 2, 'time': 1}
 - Executive ruling applied: a failed news judgment means no trade (D-0006); D-0018 says how it is represented. Because the failure is cached and not retried, it blocks the symbol for up to 60 minutes after the headline arrives, including for an ordinary refusal. The reviewer noted the founder may want to narrow this.
 - One position or pending order per symbol. The entry limit is the quoted ask and lives for one bar: the first whole minute after submission, so normally the second minute after the decision. This is pessimistic (it misses immediate fills in a rising market). The time exit stays 5 minutes after the decision. So with normal submit latency and contiguous bars a position is held at most 4 minutes; an order submitted exactly on a minute boundary can be held 5, and a missing deadline bar exits at the next bar's open. The reviewer accepted this and the 60-minute news block as offline defaults; T-0001 should settle both before the pre-registered run.
 
+**Required of a future live adapter (round 4 reviewer notes):**
+
+- Broker-held stops, so a position stays protected when bars are rejected or the bot stops (D-0006).
+- Enforce the submit deadline at the adapter boundary too; the engine's gate cannot make its check and a network call atomic.
+- A deliberate way to recover from clock drift, including validating wall-clock synchronisation at start-up.
+
 **Not done (later tasks):**
 
 - The 250 ms clock-drift tolerance (accepted as a default) is not a founder decision. A legitimate clock correction, or drift accumulated by a long-running process, stops trading until restart; a live runner should start a new process each session. The anchor also assumes the wall clock was right at start-up.
