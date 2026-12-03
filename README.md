@@ -96,7 +96,7 @@ Data lands under `data/` (gitignored, never commit it; `--data DIR` before the c
 | `market/news/date=*/SYM.parquet` | historical headlines |
 | `shadow/decisions.duckdb` | tables `runs`, `snapshots`, `calls`, `decisions`, `judgments`, `events` |
 | `shadow/recorded/date=*/` | bars, quotes and headlines as the live streams delivered them, with receipt times |
-| `shadow/coverage/DATE.json` | counts and coverage after the close, and the hash of the sealed completion log; no prices, no P&L |
+| `shadow/coverage/DATE.json` | counts and coverage after the close, the hash of the sealed completion log (or `unsealable`, terminal after five retries); no prices, no P&L |
 | `shadow/seals/DATE.completions.json` | the completion entries, sealed once before the execution download; outages are decided from this file only |
 | `shadow/model_status.json` | which models are active, frozen or not tested, kept across sessions |
 | `smoke/` | everything a smoke run writes; never part of the evaluation |

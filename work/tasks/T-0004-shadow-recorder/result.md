@@ -83,6 +83,14 @@ they differ (C8.5, C8.6 completion, C5 sizes):
   later entries are ignored. A session that cannot be sealed (no download) or does not match is
   not a sample day and follows the five-retry rule. **Readiness evaluations and the run must read
   outages through `sealed_completions` + `case_status`.**
+- **Unsealable (round 7, `4c2d729`).** A session still without a seal after the fifth retry gets
+  `"unsealable": true` in its coverage record: terminal, not a sample day, never retried or
+  re-sealed, even if the job is run again for that day.
+- **Follow-up for the readiness and run tasks:** read outages only through
+  `sealed_completions` + `case_status`; skip `unsealable` sessions without waiting (they still
+  count toward D60); at a readiness evaluation a hash mismatch excludes the session, but **at the
+  final run it is an integrity failure that stops the run** (`4c2d729` §7.6). The last is not
+  implemented here.
 - **Sizes** are read by value (`alpaca_data.size_field`, the one place): a finite integer >= 0 that
   fits int64 (`125`, `125.0`, `1.25e2`) is an int; anything else, or missing, invalidates that record
   only. It is dropped and counted (`invalid_record` events; `invalid_records` in download
@@ -90,13 +98,13 @@ they differ (C8.5, C8.6 completion, C5 sizes):
 - Tests: commit stamp at σ−1ms … σ+200ms; commit before σ with the entry written after; late
   commit; failed commit; lost or altered entry; process killed before and after the entry; entry
   after the seal; tampered, deleted and unsealable logs; good and bad size values.
-- 763 tests pass. Smoke after the C8.5 and size changes (before the seal, which the smoke run does
+- 765 tests pass. Smoke after the C8.5 and size changes (before the seal, which the smoke run does
   not touch): 32 calls, 31 scored, 1 timeout, 3 cases with no outage, 1,089,827 IEX quotes with no
   invalid record, $0.00038 (total reported over five runs $0.00161).
 
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 763 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 765 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

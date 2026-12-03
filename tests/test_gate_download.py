@@ -416,3 +416,44 @@ def never_source():
             raise AssertionError("downloaded before the log was sealed")
 
     return Never()
+
+
+def test_a_log_still_unsealed_after_the_fifth_retry_is_terminally_unsealable(tmp_path):
+    arm, log, _ = sealed_world(tmp_path)
+    blocker = arm.paths.shadow / "seals"
+    blocker.write_text("in the way")
+    later = sessions(8)
+    first = close_out(arm, log, never_source())
+    assert first["unsealable"] is False
+    for n, session in enumerate(later[1:6], start=1):
+        summary = close_out(arm, log, never_source(), session)
+        assert (len(summary["retried_after"]), summary["unsealable"]) == (n, n == 5)
+    path = summary_path(arm.paths, SESSION.day)
+    record = json.loads(path.read_text())
+    assert record["unsealable"] is True and record["resolved"] is True
+    assert record["completion_log_sha256"] is None and record["sample_day"] is False
+
+    blocker.unlink()  # sealing would now work, and must not be tried
+    before = path.read_bytes()
+    results = after_close(
+        arm, later[6], [SESSION, later[6]], Source({"quotes": [quotes_for(later[6])]}), log,
+        later[6].close + timedelta(hours=1), symbols=("AAPL",), report=str,
+    )  # fmt: skip
+    assert [r["session"] for r in results] == [later[6].day.isoformat()]
+    again = after_close(  # the job run again for that very day
+        arm, SESSION, [SESSION], never_source(), log, SESSION.close + timedelta(days=9),
+        symbols=("AAPL",), report=str,
+    )  # fmt: skip
+    assert again == [record] and path.read_bytes() == before
+    assert not seal_path(arm.paths, SESSION.day).exists()
+    with pytest.raises(SealError):
+        sealed_completions(arm.paths, SESSION.day)
+
+
+def test_a_sealed_session_is_never_called_unsealable(tmp_path):
+    arm, log, _ = sealed_world(tmp_path)
+    broken = Source(fail={("quotes", "sip", "AAPL")})  # the download, not the seal, fails
+    close_out(arm, log, broken)
+    for session in sessions(6)[1:]:
+        summary = close_out(arm, log, broken, session)
+    assert summary["resolved"] and summary["seal_ok"] and summary["unsealable"] is False

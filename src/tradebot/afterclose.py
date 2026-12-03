@@ -3,8 +3,9 @@
 COUNTS AND COVERAGE ONLY (plan §6.2). Nothing here reads a price to produce a number
 other than "was there a fresh quote"; there is no P&L, return or statistic.
 
-A session whose download is incomplete is retried once after each of the next 5 sessions
-(plan §7.6, rule 3).
+A session whose seal or download is incomplete is retried once after each of the next 5
+sessions (plan §7.6, rule 3). A seal still missing after the fifth retry is recorded as
+"unsealable": terminal, excluded, and never tried again.
 """
 
 import hashlib
@@ -258,6 +259,8 @@ def after_close(
             continue
         old = json.loads(path.read_text())
         retried = old.get("retried_after", [])
+        if old.get("unsealable"):
+            continue  # terminal
         done = old.get("download_complete") and old.get("seal_ok")
         if done:  # and the seal must still match
             done = _seal_matches(paths, earlier.day)
@@ -267,6 +270,9 @@ def after_close(
     for target, is_retry in todo:
         path = summary_path(paths, target.day)
         record = json.loads(path.read_text()) if path.is_file() else {}
+        if record.get("unsealable"):  # run again for that day: nothing is retried
+            results.append(record)
+            continue
         retried = record.get("retried_after", [])
         if is_retry:
             retried.append(session.day.isoformat())
@@ -289,6 +295,8 @@ def after_close(
         summary["retried_after"] = retried
         done = summary["download_complete"] and summary["seal_ok"]
         summary["resolved"] = done or len(retried) >= MAX_RETRIES
+        # Terminal (§1.7): no seal and no retries left. Excluded, still counts toward D60.
+        summary["unsealable"] = sha is None and len(retried) >= MAX_RETRIES
         summary["download_units"] = dict(tally)
         store.write_json(permit, path, summary)
         results.append(summary)
