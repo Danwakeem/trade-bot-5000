@@ -17,11 +17,11 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from tradebot import store
-from tradebot.alpaca_data import MIN_REQUEST_INTERVAL_S, DownloadError, Session
+from tradebot.alpaca_data import MIN_REQUEST_INTERVAL_S, AlpacaData, DownloadError, Session
 from tradebot.download import Unit, _rows, download, units
 from tradebot.features import FRESH_NS, SnapshotQuote, snapshot_case
 from tradebot.gate import Paths, Permit
@@ -33,6 +33,8 @@ TRAINING = (date(2025, 10, 1), date(2026, 10, 15))  # plan §1.2
 CALIBRATION = (date(2026, 10, 16), date(2026, 11, 13))
 CALIBRATION_SESSIONS = 21  # §1.2
 LAST_DAY = CALIBRATION[1]
+# No request may name an instant at or after this. Separate from, and stricter than, the gate.
+REQUEST_CUTOFF = datetime(2026, 11, 14, tzinfo=UTC)
 CALENDAR_START = date(2025, 8, 1)  # far enough back for the warm-up sessions
 NEWS_START = CALIBRATION[0] - timedelta(days=7)  # an article may be updated after it is made
 ARRIVAL_DELAY = timedelta(seconds=120)  # §2.2
@@ -45,6 +47,41 @@ QUOTE_COLUMNS = {"symbol": "s", "i": "i", "tau": "t", "t_ns": "i", "bid": "d", "
 def check_days(days: Sequence[date]) -> None:
     if any(d > LAST_DAY for d in days):
         raise DownloadError("refusing a date after the last calibration session")
+
+
+def check_request(params: Mapping) -> None:
+    """Refuse any request time at or after the cutoff, and any request without one."""
+    for name in ("start", "end"):
+        text = params.get(name)
+        if not isinstance(text, str):
+            raise DownloadError("refusing a request without a start and an end")
+        if len(text) == 10:  # a calendar date: midnight UTC
+            instant = datetime.fromisoformat(text).replace(tzinfo=UTC)
+        else:
+            instant = datetime.fromisoformat(text)
+        if instant.tzinfo is None or instant >= REQUEST_CUTOFF:
+            raise DownloadError("refusing a request time at or after 2026-11-14T00:00:00Z")
+
+
+def capped_news(params: Mapping) -> dict:
+    """The downloader asks for a whole New York day, which on 2026-11-13 runs past the
+    cutoff. End that one request just before it: no article that could arrive during the
+    session (by 16:00 ET) is lost."""
+    last = REQUEST_CUTOFF - timedelta(seconds=1)
+    if datetime.fromisoformat(params["end"]) > last:
+        return dict(params) | {"end": last.isoformat()}
+    return dict(params)
+
+
+class PreWindowData(AlpacaData):
+    """AlpacaData that cannot ask for anything at or after the cutoff. Every historical
+    request, the calendar's included, goes through `_get`."""
+
+    def _get(self, client, path: str, params: dict) -> dict:
+        if path == "/news":
+            params = capped_news(params)
+        check_request(params)
+        return super()._get(client, path, params)
 
 
 @dataclass(frozen=True)

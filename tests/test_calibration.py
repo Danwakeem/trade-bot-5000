@@ -12,13 +12,14 @@ import pytest
 
 from tradebot import b4, calibrate, store
 from tradebot import calibdata as data
-from tradebot.alpaca_data import DownloadError, Session, parse_calendar
+from tradebot import download as download_module
+from tradebot.alpaca_data import AlpacaData, DownloadError, Session, parse_calendar
 from tradebot.decision import PINNED_MODELS, CallOutcome
 from tradebot.features import SnapshotQuote
 from tradebot.gate import GateError, authorize, load_m0
 from tradebot.market import ET, Bar
+from tradebot.support import QuoteBook, Tick
 
-EDGES = "upper_inclusive"  # tests exercise both readings; the real one is not chosen here
 KEY = "sk-or-test-0123456789abcdef"
 COMMIT = "017d96c" + "ab" * 16 + "c"
 LINES = [
@@ -144,20 +145,17 @@ def test_labels_compare_the_mid_move_with_the_spread_exactly():
     ]
 
 
-def test_there_are_thirty_inputs_and_bin_edges_are_not_chosen_silently():
+def test_there_are_thirty_inputs_and_bar_i_is_in_half_hour_floor_i_over_30():
     rng = random.Random(3)
-    row = feature_row(rng, minutes=60)
-    upper = b4.design([row], ["TSLA"], "upper_inclusive")
-    lower = b4.design([row], ["TSLA"], "lower_inclusive")
-    assert upper.shape == (1, 30)
-    assert list(np.flatnonzero(upper[0, 8:20])) == [0]  # minute 60 ends (30, 60]
-    assert list(np.flatnonzero(lower[0, 8:20])) == [1]  # minute 60 starts [60, 90)
-    assert list(np.flatnonzero(upper[0, 20:])) == [b4.SYMBOL_ORDER.index("TSLA")]
-    for edges in ("upper_inclusive", "lower_inclusive"):
-        bins = {b4.half_hour_bin(m, edges) for m in range(31, 380)}
-        assert bins == set(range(12))
-    with pytest.raises(b4.Undecided):
-        b4.design([row], ["TSLA"], None)
+    x = b4.design([feature_row(rng, minutes=60)], ["TSLA"])
+    assert x.shape == (1, 30)
+    assert list(np.flatnonzero(x[0, 8:20])) == [0]  # minute 60 ends (30, 60]
+    assert list(np.flatnonzero(x[0, 20:])) == [b4.SYMBOL_ORDER.index("TSLA")]
+    for i in range(30, 379):  # minutes_since_open = i + 1
+        assert b4.half_hour_bin(i + 1) == i // 30 - 1
+    assert {b4.half_hour_bin(i + 1) for i in range(30, 379)} == set(range(12))
+    with pytest.raises(ValueError):
+        b4.half_hour_bin(30)
 
 
 def test_the_last_block_takes_the_remainder():
@@ -172,8 +170,8 @@ def test_c_is_the_lowest_mean_forward_loss_and_the_scaler_sees_only_training_blo
     from sklearn.preprocessing import StandardScaler
 
     features, symbols, labels, where = training()
-    x, y, s = b4.design(features, symbols, EDGES), np.array(labels), np.array(where)
-    fitted = b4.fit(x, labels, where, 14, EDGES)
+    x, y, s = b4.design(features, symbols), np.array(labels), np.array(where)
+    fitted = b4.fit(x, labels, where, 14)
     # Independent implementation: 14 sessions give blocks of 2, the last of 4.
     bounds = [(0, 2), (2, 4), (4, 6), (6, 8), (8, 10), (10, 14)]
     means = {}
@@ -205,10 +203,7 @@ def test_c_is_the_lowest_mean_forward_loss_and_the_scaler_sees_only_training_blo
 
 def test_the_fit_and_its_hash_are_reproducible_and_depend_on_the_data():
     one = training()
-    fits = [
-        b4.fit(b4.design(r[0], r[1], EDGES), r[2], r[3], 14, EDGES)
-        for r in (one, one, training(seed=2))
-    ]
+    fits = [b4.fit(b4.design(r[0], r[1]), r[2], r[3], 14) for r in (one, one, training(seed=2))]
     hashes = [b4.document_hash(f.document()) for f in fits]
     assert hashes[0] == hashes[1] != hashes[2]
 
@@ -216,17 +211,17 @@ def test_the_fit_and_its_hash_are_reproducible_and_depend_on_the_data():
 def test_ties_between_c_values_go_to_the_smaller(monkeypatch):
     features, symbols, labels, where = training()
     monkeypatch.setattr(b4, "log_loss", lambda *a, **k: 1.0)
-    assert b4.fit(b4.design(features, symbols, EDGES), labels, where, 14, EDGES).c == 0.001
+    assert b4.fit(b4.design(features, symbols), labels, where, 14).c == 0.001
 
 
 def test_not_computable():
     features, symbols, labels, where = training(sessions=6, per_session=20)
-    x = b4.design(features, symbols, EDGES)
+    x = b4.design(features, symbols)
     with pytest.raises(b4.NotComputable, match="class is missing"):
-        b4.fit(x, ["up" if v == "down" else v for v in labels], where, 6, EDGES)
+        b4.fit(x, ["up" if v == "down" else v for v in labels], where, 6)
     # Every row in the first block: every validation block is empty.
     with pytest.raises(b4.NotComputable, match="every fold"):
-        b4.fit(x, labels, [0] * len(labels), 6, EDGES)
+        b4.fit(x, labels, [0] * len(labels), 6)
 
 
 # --- pre-window only -----------------------------------------------------------------
@@ -362,6 +357,121 @@ def test_history_cases_use_nothing_after_tau():
     assert [c.i for c in cases] == [30, 33]  # bar 36 has no fresh quote
     cut = {i: b for i, b in bars.items() if i <= 30}
     assert data.session_cases(s, {"AAPL": cut}, quotes, earlier, [30], ["AAPL"]) == cases[:1]
+
+
+def test_no_request_can_name_an_instant_at_or_after_the_cutoff(monkeypatch):
+    monkeypatch.setenv("APCA_API_KEY_ID", "PKTESTTESTTEST")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "secret-for-tests")
+    asked = []
+    monkeypatch.setattr(
+        AlpacaData, "_get", lambda self, client, path, params: asked.append(params) or {}
+    )
+    source = data.PreWindowData()
+
+    def get(start, end, path="/stocks/bars"):
+        source._get(None, path, {"start": start, "end": end})
+
+    get("2026-11-13T09:30:00-05:00", "2026-11-13T18:59:59-05:00")
+    get("2025-08-01", "2026-11-13", "/calendar")
+    for start, end in [
+        ("2026-11-13T09:30:00-05:00", "2026-11-13T19:00:00-05:00"),  # exactly the cutoff
+        ("2026-11-17T09:30:00-05:00", "2026-11-17T09:31:00-05:00"),
+        ("2026-11-14T00:00:00+00:00", "2026-11-13T09:30:00-05:00"),
+        ("2025-08-01", "2026-11-14"),
+        ("2026-11-13T09:30:00-05:00", "2026-11-13T10:00:00"),  # no offset
+        ("2026-11-13T09:30:00-05:00", None),
+    ]:
+        with pytest.raises(DownloadError):
+            get(start, end)
+    assert len(asked) == 2
+    # The downloader's whole-day news request for the last session is ended before it.
+    calendar = data.split_calendar(parse_calendar(calendar_rows()))
+    for unit in data.wanted_units(calendar):
+        params = download_module._params(unit)
+        data.check_request(data.capped_news(params) if unit.kind == "news" else params)
+    last = download_module._params(download_module.Unit("news", "", "AAPL", date(2026, 11, 13)))
+    get(last["start"], last["end"], "/news")
+    assert asked[-1]["end"] == "2026-11-13T23:59:59+00:00"
+
+
+class Stream:
+    """One synthetic day of quotes, served as the API does: both ends inclusive, by symbol
+    then time, in pages."""
+
+    def __init__(self, rows, page=7):
+        self.rows, self._page = rows, page
+
+    def quote_page(self, params):
+        low, high = (store.parse_ns(params[k]) for k in ("start", "end"))
+        wanted = [
+            (symbol, r)
+            for symbol in sorted(params["symbols"].split(","))
+            for r in self.rows.get(symbol, [])
+            if low <= store.parse_ns(r["t"]) <= high
+        ]
+        at = int(params.get("page_token") or 0)
+        body: dict = {}
+        for symbol, r in wanted[at : at + self._page]:
+            body.setdefault(symbol, []).append(r)
+        more = at + self._page < len(wanted)
+        return {"quotes": body, "next_page_token": str(at + self._page) if more else None}
+
+    def pages(self, kind, params):
+        yield self.rows.get(params["symbols"], [])
+
+
+def synthetic_day(s, symbols, seed):
+    rng = random.Random(seed)
+    base = store.to_ns(s.open)
+    out = {}
+    for symbol in symbols:
+        times = [rng.randrange(0, 390 * 60) * 10**9 + rng.randrange(10**9) for _ in range(900)]
+        for minute in range(1, 391):  # every boundary of the 5 s window, 1 ns either side
+            if rng.random() < 0.3:
+                edge = rng.choice([-5 * 10**9 - 1, -5 * 10**9, -5 * 10**9 + 1, -1, 0, 1])
+                times += [minute * 60 * 10**9 + edge] * rng.choice([1, 1, 2, 3])
+        rows = []
+        for t in sorted(t for t in times if 0 <= t <= 390 * 60 * 10**9):
+            seconds, ns = divmod(base + t, 10**9)
+            stamp = datetime.fromtimestamp(seconds, UTC).strftime("%Y-%m-%dT%H:%M:%S")
+            bid = Decimal(rng.randrange(9000, 11000)) / 100
+            ask = bid + Decimal(rng.choice(["0.01", "0.02", "0.00", "-0.01"]))  # some invalid
+            size = rng.choice([1, 2, 3, Decimal("1.5"), -1]) if rng.random() < 0.1 else 1
+            rows.append({"t": f"{stamp}.{ns:09d}Z", "bp": bid, "ap": ask, "bs": size, "as": 1})
+        out[symbol] = rows
+    return out
+
+
+@pytest.mark.parametrize("day", [date(2025, 10, 31), date(2025, 11, 3)])  # across a DST change
+def test_the_windowed_fetch_gives_the_same_q_iex_as_the_full_stream(tmp_path, day):
+    s, symbols = session(day), ["AAPL", "MSFT", "SPY"]
+    source = Stream(synthetic_day(s, symbols, day.toordinal()))
+    permit = permit_at(tmp_path)
+    # The full stream, through T-0004's downloader and the simulator's own q_F(x).
+    full = []
+    for symbol in symbols:
+        unit = download_module.Unit("quotes", "iex", symbol, day)
+        download_module.download_unit(unit, source, permit)
+        columns = "ts_ns, bid, ask, valid, seq"
+        full += [
+            Tick(t, symbol, Decimal(bid), Decimal(ask))
+            for t, bid, ask, valid, _ in sorted(
+                store.read_columns(unit.path(permit.paths), columns), key=lambda r: r[4]
+            )
+            if valid
+        ]
+    book = QuoteBook(full)
+    found = stale = 0
+    for i in data.quote_bars(s, training=True):  # every decision and label time
+        window = data.window_quotes(source, s.tau(i), symbols)
+        tau = store.to_ns(s.tau(i))
+        for symbol in symbols:
+            quote = book.fresh_at(symbol, tau)
+            want = None if quote is None else (quote.t, quote.bid, quote.ask)
+            assert window.get(symbol) == want
+            found += want is not None
+            stale += want is None
+    assert found > 100 and stale > 100  # both outcomes were really exercised
 
 
 # --- calls, identity, budget ---------------------------------------------------------
@@ -572,7 +682,6 @@ def frozen_inputs(tmp_path, change=None):
 
 def freeze(permit, cases, pairs, logs, **kwargs):
     rows = training(sessions=12, per_session=40)
-    kwargs.setdefault("edges", EDGES)
     return calibrate.freeze(permit, PINS, logs, cases, pairs, rows, 12, COMMIT, LINES, **kwargs)
 
 
@@ -626,10 +735,8 @@ def test_one_failed_model_is_recorded_and_two_failed_strategies_stop_m0(tmp_path
     assert load_m0(tmp_path).sha256 == digest
 
 
-def test_incomplete_calls_or_undecided_bins_write_nothing(tmp_path):
+def test_incomplete_calls_write_nothing(tmp_path):
     permit, cases, pairs, logs = frozen_inputs(tmp_path)
-    with pytest.raises(b4.Undecided):
-        freeze(permit, cases, pairs, logs, edges=None)
     missing = dict(logs)
     missing[PINNED_MODELS[3]] = dict(list(logs[PINNED_MODELS[3]].items())[:-1])
     with pytest.raises(calibrate.Stop, match="not complete"):

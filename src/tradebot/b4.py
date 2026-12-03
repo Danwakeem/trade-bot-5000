@@ -27,18 +27,9 @@ BLOCKS = 6
 HOUR_BINS = 12
 SYMBOL_ORDER = tuple(sorted(SYMBOLS))  # C8.2
 
-# OPEN QUESTION (result.md): §5.5 says "12 one-hot half-hour bins of minutes_since_open"
-# without saying which end of a bin a boundary minute belongs to. Both readings give 12
-# bins over the eligible range 31..379 and differ only at exact multiples of 30:
-#   "upper_inclusive": minutes (30k, 30k + 30] -> bin k, which is (m - 1) // 30
-#   "lower_inclusive": minutes [30k, 30k + 30) -> bin k, which is m // 30
-# Not chosen here. No B4 fit is possible while this is None.
-HALF_HOUR_EDGES: str | None = None
-_EDGE_OFFSET = {"upper_inclusive": 1, "lower_inclusive": 0}
-
-
-class Undecided(Exception):
-    """A rule the plan leaves open has not been settled."""
+# §5.5 (stated in plan v1.2): the 12 bins of minutes_since_open are (30k, 30k + 30], so bar i
+# is in bin floor(i / 30).
+HALF_HOUR_EDGES = "upper_inclusive"
 
 
 class NotComputable(Exception):
@@ -54,22 +45,21 @@ def label(bid: Decimal, ask: Decimal, later_bid: Decimal, later_ask: Decimal) ->
     return "down" if move < -width else "flat"
 
 
-def half_hour_bin(minutes_since_open: int, edges: str | None) -> int:
-    if edges not in _EDGE_OFFSET:
-        raise Undecided("the half-hour bin edges of plan §5.5 are not settled")
-    index = (int(minutes_since_open) - _EDGE_OFFSET[edges]) // 30 - 1
+def half_hour_bin(minutes_since_open: int) -> int:
+    """0-based: minutes (30, 60] are bin 0, which is bars 30..59."""
+    index = (int(minutes_since_open) - 1) // 30 - 1
     if not 0 <= index < HOUR_BINS:
         raise ValueError("minutes_since_open is outside the eligible range")
     return index
 
 
-def design(features: Sequence[dict], symbols: Sequence[str], edges: str | None) -> np.ndarray:
+def design(features: Sequence[dict], symbols: Sequence[str]) -> np.ndarray:
     """The 30 inputs, unscaled: 8 continuous, 12 half-hour bins, 10 symbols."""
     width = len(PLAN_FEATURES)
     out = np.zeros((len(features), width + HOUR_BINS + len(SYMBOL_ORDER)))
     for n, (row, symbol) in enumerate(zip(features, symbols, strict=True)):
         out[n, :width] = [row[name] for name in PLAN_FEATURES]
-        out[n, width + half_hour_bin(row["minutes_since_open"], edges)] = 1.0
+        out[n, width + half_hour_bin(row["minutes_since_open"])] = 1.0
         out[n, width + HOUR_BINS + SYMBOL_ORDER.index(symbol)] = 1.0
     return out
 
@@ -121,7 +111,6 @@ class Fit:
     c: float
     scaler: Scaler
     model: LogisticRegression
-    edges: str
     folds_used: int
     convergence_warnings: int
 
@@ -129,7 +118,7 @@ class Fit:
         """P(up)."""
         if not features:
             return np.zeros(0)
-        x = self.scaler.apply(design(features, symbols, self.edges))
+        x = self.scaler.apply(design(features, symbols))
         return self.model.predict_proba(x)[:, list(self.model.classes_).index("up")]
 
     def document(self) -> dict:
@@ -137,7 +126,7 @@ class Fit:
         return {
             "sklearn": sklearn.__version__,
             "C": self.c,
-            "half_hour_edges": self.edges,
+            "half_hour_edges": HALF_HOUR_EDGES,
             "features": list(PLAN_FEATURES),
             "symbols": list(SYMBOL_ORDER),
             "classes": [str(c) for c in self.model.classes_],
@@ -159,7 +148,6 @@ def fit(
     y: Sequence[str],
     session_of_row: Sequence[int],
     sessions: int,
-    edges: str | None = None,
     cs: Sequence[float] = CS,
 ) -> Fit:
     """Choose C by forward folds over session blocks, then refit on every row.
@@ -167,8 +155,6 @@ def fit(
     `session_of_row` is the index (0 .. sessions - 1) of each row's session among ALL
     training sessions, including sessions that gave no row.
     """
-    if edges not in _EDGE_OFFSET:
-        raise Undecided("the half-hour bin edges of plan §5.5 are not settled")
     y = np.asarray(y)
     where = np.asarray(session_of_row)
     if set(y.tolist()) != set(LABELS):
@@ -191,4 +177,4 @@ def fit(
         raise NotComputable("every fold was skipped")
     best = min(cs, key=lambda c: (float(np.mean(losses[c])), c))  # a tie: the smaller C
     scaler, model, warned = _train(x, y, best)
-    return Fit(best, scaler, model, edges, used, unconverged + warned)
+    return Fit(best, scaler, model, used, unconverged + warned)

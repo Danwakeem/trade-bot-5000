@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 from tradebot import b4, redact, store
 from tradebot import calibdata as data
-from tradebot.alpaca_data import AlpacaData, DownloadError
+from tradebot.alpaca_data import DownloadError
 from tradebot.clock import SteadyClock
 from tradebot.decision import (
     PINNED_MODELS,
@@ -417,14 +417,14 @@ def training_rows(paths, calendar: data.Calendar, history: data.History, symbols
     return features, names, labels, where
 
 
-def fit_b4(rows, sessions: int, cases: Sequence[data.Case], edges: str | None):
+def fit_b4(rows, sessions: int, cases: Sequence[data.Case]):
     """(M0 entry, fit document or None, public status)."""
     features, symbols, labels, where = rows
     public = {"training_sessions": sessions, "training_rows": len(labels)}
     try:
         if not labels:
             raise b4.NotComputable("there are no training rows")
-        fitted = b4.fit(b4.design(features, symbols, edges), labels, where, sessions, edges)
+        fitted = b4.fit(b4.design(features, symbols), labels, where, sessions)
     except b4.NotComputable as reason:
         return {"not_computable": str(reason)}, None, public | {"status": str(reason)}
     scores = fitted.score([c.features for c in cases], [c.symbol for c in cases])
@@ -550,13 +550,9 @@ def freeze(
     sessions: int,
     commit: str,
     lines: list[str],
-    edges: str | None = None,
     accept: Sequence[str] = (),
 ) -> tuple[str, dict]:
     """Compute every M0 value and write M0. Returns (hash, public summary)."""
-    edges = edges or b4.HALF_HOUR_EDGES
-    if edges is None:
-        raise b4.Undecided("the half-hour bin edges of plan §5.5 are not settled")
     identities, not_tested, thresholds, public = {}, {}, {}, {}
     for model in PINNED_MODELS:
         records = logs.get(model, {})
@@ -594,7 +590,7 @@ def freeze(
         raise Stop("calibration failed for more than one decision strategy")
     b3 = b3_scores(cases)
     thresholds["b3"] = threshold_record(b3)
-    b4_entry, document, b4_public = fit_b4(rows, sessions, cases, edges)
+    b4_entry, document, b4_public = fit_b4(rows, sessions, cases)
     if document is not None:
         path = permit.paths.base / "manifest" / "b4_no_news.json"
         text = json.dumps(document, allow_nan=False)
@@ -728,17 +724,16 @@ def run(args) -> int:
     if os.path.lexists(manifest):
         print(f"M0 already exists, sha256 {load_m0(permit.paths.root).sha256}; nothing to do")
         return 0
-    commit = plan_commit()
-    lines = probe_lines((ROOT / "docs/decisions/D-0023-execution-feed-rule.md").read_text())
-    source = AlpacaData()
-    calendar = load_calendar(source)
+    calendar = load_calendar(data.PreWindowData())
     if args.step in ("all", "download"):
-        counts = data.download_all(calendar, AlpacaData, permit, args.workers)
+        counts = data.download_all(calendar, data.PreWindowData, permit, args.workers)
         if any(c["failed"] for c in counts.values()):
             print("some downloads failed; run again to resume")
             return 1
         if args.step == "download":
             return 0
+    commit = plan_commit()
+    lines = probe_lines((ROOT / "docs/decisions/D-0023-execution-feed-rule.md").read_text())
     history = data.History(permit.paths, calendar)
     cases, pairs = calibration_inputs(permit, calendar, history)
     print(f"calibration: {len(cases)} decidable cases, {len(pairs)} headline pairs")
@@ -771,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
         logging.basicConfig(level=logging.WARNING, force=True, stream=sys.stderr)
         try:
             return run(args)
-        except (GateError, DownloadError, Stop, b4.Undecided) as refusal:
+        except (GateError, DownloadError, Stop) as refusal:
             print(f"calibrate: stopped: {refusal}", file=sys.stderr)
             return 2
         finally:
