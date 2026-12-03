@@ -28,11 +28,11 @@ from tradebot.gate import Permit
 from tradebot.market import DUCKDB_CONFIG
 
 # column -> "s" text, "d" Decimal kept as its exact text, "b" bool, "i" integer,
-# "t" UTC timestamp given as integer nanoseconds
+# "t" UTC timestamp given as integer nanoseconds. Sizes and volumes are "i" (C5).
 BARS = {"symbol": "s", "ts": "t", "open": "d", "high": "d", "low": "d", "close": "d"}
-BARS |= {"volume": "d", "vwap": "d", "ts_ns": "i"}
+BARS |= {"volume": "i", "vwap": "d", "ts_ns": "i"}
 QUOTES = {"symbol": "s", "ts": "t", "bid": "d", "ask": "d", "ts_ns": "i", "seq": "i"}
-QUOTES |= {"bid_size": "d", "ask_size": "d", "valid": "b"}
+QUOTES |= {"bid_size": "i", "ask_size": "i", "valid": "b"}
 NEWS_HISTORY = {"news_id": "s", "symbol": "s", "created_at": "t", "updated_at": "t"}
 NEWS_HISTORY |= {"headline": "s", "summary": "s"}
 LIVE_BARS = BARS | {"received_at": "t"}
@@ -88,6 +88,8 @@ def _frame(columns: dict[str, str], rows: list[tuple]) -> pd.DataFrame:
         elif kind == "d":
             data[name] = pd.Series([_decimal_text(v) for v in values], dtype="str")
         else:
+            if kind == "i" and any(type(v) is not int for v in values):
+                raise TypeError("integers only: sizes and volumes are never converted (C5)")
             dtype = {"i": "int64", "b": "bool"}[kind]
             data[name] = pd.Series(values, dtype=dtype)
     return pd.DataFrame(data)

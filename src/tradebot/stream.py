@@ -22,7 +22,7 @@ from alpaca.data.live.news import NewsDataStream
 from alpaca.data.live.stock import StockDataStream
 
 from tradebot import store
-from tradebot.alpaca_data import decimal_field, parse_json
+from tradebot.alpaca_data import decimal_field, parse_json, size_field
 from tradebot.clock import Clock
 
 TEST_STREAM_URL = "wss://stream.data.alpaca.markets/v2/test"  # fake symbol FAKEPACA
@@ -206,18 +206,27 @@ def feed(runner, source: str, payload, received: datetime) -> None:
         try:
             kind = message["T"]
             if kind == "q":
-                runner.on_quote(
-                    message["S"],
-                    store.parse_ns(message["t"]),
-                    decimal_field(message["bp"]),
-                    decimal_field(message["ap"]),
-                    (decimal_field(message.get("bs", 0)), decimal_field(message.get("as", 0))),
-                    received,
-                )
+                sizes = (size_field(message.get("bs")), size_field(message.get("as")))
+                if None in sizes:
+                    runner.event("invalid_record", f"{source} quote size", received)
+                else:
+                    runner.on_quote(
+                        message["S"],
+                        store.parse_ns(message["t"]),
+                        decimal_field(message["bp"]),
+                        decimal_field(message["ap"]),
+                        sizes,
+                        received,
+                    )
             elif kind == "b":
-                keys = ("o", "h", "l", "c", "v", "vw")
-                values = tuple(decimal_field(message[k]) for k in keys)
-                runner.on_bar(message["S"], store.parse_ns(message["t"]), values, received)
+                o, h, low, c, vw = (decimal_field(message[k]) for k in ("o", "h", "l", "c", "vw"))
+                volume = size_field(message.get("v"))
+                if volume is None:
+                    runner.event("invalid_record", f"{source} bar volume", received)
+                else:
+                    values = (o, h, low, c, volume, vw)
+                    ns = store.parse_ns(message["t"])
+                    runner.on_bar(message["S"], ns, values, received)
             elif kind == "n":
                 runner.on_news(
                     str(message["id"]),

@@ -7,7 +7,9 @@ A session whose download is incomplete is retried once after each of the next 5 
 (plan §7.6, rule 3).
 """
 
+import hashlib
 import json
+import os
 from collections import Counter
 from datetime import date, datetime, timedelta
 
@@ -60,21 +62,130 @@ def execution_coverage(paths: Paths, session: Session, feed: str, symbols=SYMBOL
     return out
 
 
-def log_counts(log: ShadowLog, session: Session) -> dict:
+# --- the sealed completion log and the outage rule (plan v1.1 C8.5) ----------------------
+#
+# A session's completion entries are sealed ONCE, after its close and before its execution
+# data is downloaded, and the file's hash goes into the coverage record. Every later read
+# (readiness evaluations, the run) uses only that sealed file: `sealed_completions`.
+# Entries added to the log afterwards are ignored.
+
+RECORD_BY = timedelta(milliseconds=1500)  # sigma - tau
+
+
+class SealError(Exception):
+    """The completion log cannot be sealed, or does not match its recorded hash."""
+
+
+def seal_path(paths: Paths, day: date):
+    return paths.shadow / "seals" / f"{day.isoformat()}.completions.json"
+
+
+def completion_entries(log: ShadowLog, day: date) -> list[list]:
+    """What the log holds now. Only for making a seal; evaluations read the seal."""
+    rows = log.rows(
+        "SELECT run_id, i, committed_at FROM snapshot_commits WHERE session = ? "
+        "ORDER BY run_id, i, committed_at",
+        [day.isoformat()],
+    )
+    return [
+        [r["run_id"], r["i"], r["committed_at"] and r["committed_at"].isoformat()] for r in rows
+    ]
+
+
+def seal_completions(permit: Permit, log: ShadowLog, day: date) -> str:
+    """Write the seal file if there is none (never replace one) and return its hash."""
+    permit.require_days([day])
+    path = seal_path(permit.paths, day)
+    permit.require_path(path)
+    try:
+        if not path.exists():
+            content = {"session": day.isoformat(), "entries": completion_entries(log, day)}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            partial = path.with_name(path.name + ".partial")
+            with open(partial, "wb") as handle:
+                handle.write(json.dumps(content, separators=(",", ":")).encode())
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.link(partial, path)  # fails rather than overwrite
+            partial.unlink()
+            folder = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except Exception as error:
+        raise SealError(f"cannot seal {day}: {type(error).__name__}") from None
+
+
+def sealed_completions(paths: Paths, day: date) -> list[list]:
+    """The entries of the sealed log named by the coverage record, or SealError."""
+    try:
+        wanted = json.loads(summary_path(paths, day).read_text())["completion_log_sha256"]
+        raw = seal_path(paths, day).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != wanted:
+            raise SealError(f"the sealed log of {day} does not match its hash")
+        content = json.loads(raw)
+        if content["session"] != day.isoformat():
+            raise SealError(f"the sealed log of {day} is for another session")
+        return content["entries"]
+    except SealError:
+        raise
+    except Exception as error:
+        raise SealError(f"no readable sealed log for {day}: {type(error).__name__}") from None
+
+
+def _seal_matches(paths: Paths, day: date) -> bool:
+    try:
+        sealed_completions(paths, day)
+    except SealError:
+        return False
+    return True
+
+
+def case_status(log: ShadowLog, day: date, entries: list[list]) -> list[dict]:
+    """THE outage rule. A case is an outage unless `entries` hold, for its record, a
+    readable commit-return stamp before sigma. One row per (symbol, i)."""
+    stamps: dict[tuple, list] = {}
+    for run_id, i, committed_at in entries:
+        stamps.setdefault((run_id, i), []).append(committed_at)
+
+    def returned(row: dict) -> bool:
+        for text in stamps.get((row["run_id"], row["i"]), ()):
+            try:
+                if datetime.fromisoformat(text) < row["tau"] + RECORD_BY:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
+    cases: dict[tuple, dict] = {}
+    for row in log.rows(
+        "SELECT run_id, symbol, i, tau, decidable, support FROM snapshots WHERE session = ?",
+        [day.isoformat()],
+    ):
+        case = cases.setdefault(
+            (row["symbol"], row["i"]),
+            {"decidable": False, "support": False, "outage": True},
+        )
+        ok = returned(row)
+        case["decidable"] |= bool(row["decidable"])
+        case["support"] |= bool(row["support"]) and ok
+        case["outage"] &= not ok
+    return [{"symbol": s, "i": i} | c for (s, i), c in sorted(cases.items())]
+
+
+def log_counts(log: ShadowLog, session: Session, entries: list[list]) -> dict:
     day = [session.day.isoformat()]
 
     def counts(sql: str) -> dict:
         return {" ".join(str(v) for v in list(r.values())[:-1]): r["n"] for r in log.rows(sql, day)}
 
-    cases = log.rows(
-        "SELECT count(*) AS records, coalesce(sum(decidable::INT), 0) AS decidable, "
-        "coalesce(sum(support::INT), 0) AS support FROM "
-        "(SELECT symbol, i, bool_or(decidable) AS decidable, bool_or(support) AS support "
-        "FROM snapshots WHERE session = ? AND written_at IS NOT NULL GROUP BY symbol, i)",
-        day,
-    )[0]
+    status = case_status(log, session.day, entries)
+    cases = {"records": len(status)}
+    cases |= {k: sum(c[k] for c in status) for k in ("decidable", "support", "outage")}
     return {
-        "cases": {k: int(v) for k, v in cases.items()},
+        "cases": cases,
         "calls": counts(
             "SELECT model, kind, class, coalesce(reason, 'used'), count(*) AS n FROM calls "
             "WHERE session = ? GROUP BY ALL ORDER BY ALL"
@@ -94,10 +205,16 @@ def log_counts(log: ShadowLog, session: Session) -> dict:
 
 
 def summarize(
-    paths: Paths, session: Session, exec_feed: str, log: ShadowLog, symbols=SYMBOLS
+    paths: Paths,
+    session: Session,
+    exec_feed: str,
+    log: ShadowLog,
+    entries: list[list] | None,
+    symbols=SYMBOLS,
 ) -> dict:
+    """`entries` is the sealed log; None (unsealed or mismatched) excludes the session."""
     coverage = execution_coverage(paths, session, exec_feed, symbols)
-    counts = log_counts(log, session)
+    counts = log_counts(log, session, entries or [])
     eligible_cases = len(symbols) * len(session.eligible_bars())
     execution_ok = all(c["passes"] for c in coverage.values())
     support_ok = counts["cases"]["support"] * 2 >= eligible_cases
@@ -105,11 +222,12 @@ def summarize(
         "session": session.day.isoformat(),
         "exec_feed": exec_feed,
         "download_complete": all(u.done(paths) for u in session_units(session, symbols)),
+        "seal_ok": entries is not None,
         "eligible_cases": eligible_cases,
         "execution_coverage": coverage,
         "execution_ok": execution_ok,
         "support_ok": support_ok,
-        "sample_day": execution_ok and support_ok,
+        "sample_day": entries is not None and execution_ok and support_ok,
         **counts,
     }
 
@@ -140,23 +258,37 @@ def after_close(
             continue
         old = json.loads(path.read_text())
         retried = old.get("retried_after", [])
-        if (
-            not old["download_complete"]
-            and len(retried) < MAX_RETRIES
-            and session.day.isoformat() not in retried
-        ):
+        done = old.get("download_complete") and old.get("seal_ok")
+        if done:  # and the seal must still match
+            done = _seal_matches(paths, earlier.day)
+        if not done and len(retried) < MAX_RETRIES and session.day.isoformat() not in retried:
             todo.append((earlier, True))
     results = []
     for target, is_retry in todo:
         path = summary_path(paths, target.day)
-        retried = json.loads(path.read_text()).get("retried_after", []) if path.is_file() else []
+        record = json.loads(path.read_text()) if path.is_file() else {}
+        retried = record.get("retried_after", [])
         if is_retry:
             retried.append(session.day.isoformat())
+        sha = record.get("completion_log_sha256")
+        entries = None
+        try:
+            if sha is None:  # sealed once; recorded BEFORE anything is downloaded
+                sha = seal_completions(permit, log, target.day)
+                record |= {"session": target.day.isoformat(), "completion_log_sha256": sha}
+                store.write_json(permit, path, record | {"retried_after": retried})
+            entries = sealed_completions(paths, target.day)
+        except SealError as error:
+            report(str(error))
         tally: Counter = Counter()
-        tally.update(download(session_units(target, symbols), source, permit, report=report))
-        summary = summarize(paths, target, exec_feed, log, symbols)
+        if sha is not None:  # no execution data for a session whose log was never sealed
+            wanted = session_units(target, symbols)
+            tally.update(download(wanted, source, permit, report=report))
+        summary = summarize(paths, target, exec_feed, log, entries, symbols)
+        summary["completion_log_sha256"] = sha
         summary["retried_after"] = retried
-        summary["resolved"] = summary["download_complete"] or len(retried) >= MAX_RETRIES
+        done = summary["download_complete"] and summary["seal_ok"]
+        summary["resolved"] = done or len(retried) >= MAX_RETRIES
         summary["download_units"] = dict(tally)
         store.write_json(permit, path, summary)
         results.append(summary)

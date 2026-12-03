@@ -1,5 +1,6 @@
 """No window data or shadow snapshot without M0; smoke never reaches evaluation data."""
 
+import json
 import os
 from datetime import date, datetime, time, timedelta
 
@@ -7,7 +8,15 @@ import pytest
 from plan_helpers import DAY, SESSION, D, permit
 
 from tradebot import shadow, store
-from tradebot.afterclose import after_close, session_units
+from tradebot.afterclose import (
+    SealError,
+    after_close,
+    case_status,
+    seal_path,
+    sealed_completions,
+    session_units,
+    summary_path,
+)
 from tradebot.alpaca_data import AlpacaData, DownloadError, parse_calendar
 from tradebot.download import Unit, download, units
 from tradebot.gate import GateError, authorize, open_paths
@@ -233,9 +242,13 @@ def test_after_close_reports_coverage_counts_only(tmp_path):
     log = ShadowLog(arm)
     day = SESSION.day.isoformat()
     log.add("snapshots", *[
-        {"run_id": "r", "session": day, "symbol": symbol, "i": i, "decidable": True,
-         "support": True, "written_at": SESSION.kappa(i)}
+        {"run_id": "r", "session": day, "symbol": symbol, "i": i, "tau": SESSION.tau(i),
+         "decidable": True, "support": True}
         for symbol in ("AAPL", "MSFT") for i in SESSION.eligible_bars()
+    ])  # fmt: skip
+    log.add("snapshot_commits", *[
+        {"run_id": "r", "session": day, "i": i, "committed_at": SESSION.kappa(i)}
+        for i in SESSION.eligible_bars()
     ])  # fmt: skip
     source = Source({"quotes": [quotes_for(SESSION, bid="123.456")]})
     symbols = ("AAPL", "MSFT")
@@ -243,7 +256,7 @@ def test_after_close_reports_coverage_counts_only(tmp_path):
     (summary,) = after_close(arm, SESSION, [SESSION], source, log, now, symbols=symbols, report=str)
     assert summary["sample_day"] and summary["download_complete"]
     assert summary["execution_coverage"]["AAPL"]["fresh_tau"] == 349
-    assert summary["cases"] == {"records": 698, "decidable": 698, "support": 698}
+    assert summary["cases"] == {"records": 698, "decidable": 698, "support": 698, "outage": 0}
     assert {c[1]["feed"] for c in source.calls} == {"sip", "iex"}
     assert len(source.calls) == len(session_units(SESSION, symbols)) == 6
     text = (paths.shadow / "coverage" / f"{day}.json").read_text()
@@ -296,3 +309,110 @@ def test_the_after_close_job_never_runs_without_m0(tmp_path):
             symbols=("AAPL",),
         )  # fmt: skip
     assert not list(arm.paths.market.rglob("*.parquet"))
+
+
+# --- the sealed completion log (C8.5) -----------------------------------------------------
+
+
+def sealed_world(tmp_path, committed=True):
+    arm = permit(tmp_path)
+    log = ShadowLog(arm)
+    day = SESSION.day.isoformat()
+    bars = list(SESSION.eligible_bars())
+    log.add("snapshots", *[
+        {"run_id": "r", "session": day, "symbol": "AAPL", "i": i, "tau": SESSION.tau(i),
+         "decidable": True, "support": True}
+        for i in bars
+    ])  # fmt: skip
+    if committed:
+        add_entries(log, bars)
+    source = Source({"quotes": [quotes_for(SESSION)]})
+    return arm, log, source
+
+
+def add_entries(log, bars):
+    day = SESSION.day.isoformat()
+    log.add("snapshot_commits", *[
+        {"run_id": "r", "session": day, "i": i, "committed_at": SESSION.kappa(i)} for i in bars
+    ])  # fmt: skip
+
+
+def close_out(arm, log, source, session=SESSION):
+    results = after_close(
+        arm, session, [SESSION, session], source, log, session.close + timedelta(hours=1),
+        symbols=("AAPL",), report=str,
+    )  # fmt: skip
+    return {r["session"]: r for r in results}[SESSION.day.isoformat()]
+
+
+def evaluate(arm, log):
+    return case_status(log, SESSION.day, sealed_completions(arm.paths, SESSION.day))
+
+
+def test_an_entry_written_after_the_seal_is_ignored(tmp_path):
+    arm, log, source = sealed_world(tmp_path, committed=False)
+    add_entries(log, [30])
+    first = close_out(arm, log, source)
+    assert first["seal_ok"] and first["cases"]["outage"] == 348
+    add_entries(log, list(SESSION.eligible_bars())[1:])  # late: after the seal
+    assert sum(c["outage"] for c in evaluate(arm, log)) == 348
+    again = close_out(arm, log, source)  # running the job again does not re-seal
+    assert again["completion_log_sha256"] == first["completion_log_sha256"]
+    assert again["cases"]["outage"] == 348 and again["sample_day"] is False
+
+
+def test_the_log_is_sealed_and_recorded_before_anything_is_downloaded(tmp_path):
+    arm, log, _ = sealed_world(tmp_path)
+    seen = []
+
+    class Watching(Source):
+        def pages(self, kind, params):
+            record = json.loads(summary_path(arm.paths, SESSION.day).read_text())
+            seen.append(record["completion_log_sha256"])
+            seen.append(seal_path(arm.paths, SESSION.day).is_file())
+            return super().pages(kind, params)
+
+    summary = close_out(arm, log, Watching({"quotes": [quotes_for(SESSION)]}))
+    assert seen[:2] == [summary["completion_log_sha256"], True]
+    assert summary["sample_day"]
+
+
+@pytest.mark.parametrize("damage", ["edit", "delete", "truncate"])
+def test_a_seal_that_does_not_match_excludes_the_session(tmp_path, damage):
+    arm, log, source = sealed_world(tmp_path)
+    assert close_out(arm, log, source)["sample_day"]
+    path = seal_path(arm.paths, SESSION.day)
+    if damage == "delete":
+        path.unlink()
+    else:
+        raw = path.read_bytes()
+        path.write_bytes(raw[:-5] if damage == "truncate" else raw.replace(b'"r"', b'"s"'))
+    with pytest.raises(SealError):
+        evaluate(arm, log)
+    later = sessions(7)
+    for n, session in enumerate(later[1:6], start=1):
+        summary = close_out(arm, log, source, session)
+        assert (summary["seal_ok"], summary["sample_day"]) == (False, False)
+        assert summary["resolved"] is (n == 5)
+
+
+def test_a_log_that_cannot_be_sealed_gets_no_execution_download(tmp_path):
+    arm, log, _ = sealed_world(tmp_path)
+    (arm.paths.shadow / "seals").write_text("in the way")
+    summary = close_out(arm, log, never_source())
+    assert summary["completion_log_sha256"] is None
+    assert (summary["seal_ok"], summary["download_complete"], summary["sample_day"]) == (
+        False, False, False,
+    )  # fmt: skip
+    (arm.paths.shadow / "seals").unlink()  # a later retry can seal it
+    assert close_out(arm, log, Source({"quotes": [quotes_for(SESSION)]}), sessions(2)[1])[
+        "sample_day"
+    ]
+
+
+def never_source():
+    class Never(Source):
+        def pages(self, *_):
+            raise AssertionError("downloaded before the log was sealed")
+
+    return Never()

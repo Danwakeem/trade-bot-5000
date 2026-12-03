@@ -65,9 +65,38 @@ the pin following §3.4, an identity naming the pinned provider, probe lines con
 decision; T-0006 should follow them or change both. **A checksum cannot prove who wrote M0**; the
 checks refuse incomplete or self-contradicting manifests, not a careful forgery.
 
+### Rules settled after round 2 (applied before re-review)
+
+From PR #11 at `ff28214` and the executive's later rulings, which supersede the table above where
+they differ (C8.5, C8.6 completion, C5 sizes):
+
+- **C8.5 / step 1.1(a) / step 6.** The snapshot is computed and support decided at κ; the record is
+  written on its own thread and DuckDB cursor, and dispatch does not wait. A stamp is taken from
+  the steady clock when the commit returns and appended as a completion entry
+  (`snapshot_commits`; DuckDB syncs its log on commit). A late record is kept. Eligibility (a) is
+  now "snapshot computed at κ". The bot's view at σ is only logged.
+- **Outages** are decided only from persisted completion entries: a missing or unreadable entry,
+  or a stamp not before σ, is an outage (`afterclose.case_status`).
+- **Seal.** After the close and before that session's execution download, the entries are written
+  once to `shadow/seals/DATE.completions.json` (fsynced, never replaced) and its SHA-256 recorded
+  in the coverage record. `afterclose.sealed_completions` reads only that file and checks the hash;
+  later entries are ignored. A session that cannot be sealed (no download) or does not match is
+  not a sample day and follows the five-retry rule. **Readiness evaluations and the run must read
+  outages through `sealed_completions` + `case_status`.**
+- **Sizes** are read by value (`alpaca_data.size_field`, the one place): a finite integer >= 0 that
+  fits int64 (`125`, `125.0`, `1.25e2`) is an int; anything else, or missing, invalidates that record
+  only. It is dropped and counted (`invalid_record` events; `invalid_records` in download
+  sidecars), not stored.
+- Tests: commit stamp at σ−1ms … σ+200ms; commit before σ with the entry written after; late
+  commit; failed commit; lost or altered entry; process killed before and after the entry; entry
+  after the seal; tampered, deleted and unsealable logs; good and bad size values.
+- 763 tests pass. Smoke after the C8.5 and size changes (before the seal, which the smoke run does
+  not touch): 32 calls, 31 scored, 1 timeout, 3 cases with no outage, 1,089,827 IEX quotes with no
+  invalid record, $0.00038 (total reported over five runs $0.00161).
+
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 709 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 763 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

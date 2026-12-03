@@ -61,7 +61,7 @@ def test_frames_keep_nanoseconds_and_drive_coverage(tmp_path):
     stream.feed(world.runner, "news", '[{"T":"error","code":406}]', at + ms(1))
     assert not world.runner.coverage.connected
     stream.feed(world.runner, "stocks", "garbage", at)
-    stream.feed(world.runner, "stocks", '[{"T":"q","S":"AAPL"}]', at)
+    stream.feed(world.runner, "stocks", '[{"T":"q","S":"AAPL","bs":1,"as":1}]', at)
     assert world.runner.counts["event:bad_frame"] == 1
     assert world.runner.counts["event:bad_message"] == 1
 
@@ -195,6 +195,7 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
         bar |= {k: D(100 + j) / 100 + 99 for k in ("o", "h", "l", "c", "vw")} | {"v": 10}
         messages.append((min(session.tau(j), clock.now()), "stocks", bar))
     quote = {"T": "q", "S": "AAPL", "t": rfc(tau - ms(100)), "bp": D("100.00"), "ap": D("100.02")}
+    quote |= {"bs": 1, "as": 1}
     messages.append((tau, "stocks", quote))
     item = {"T": "n", "id": 1, "symbols": ["AAPL"], "headline": "Synthetic raises"}
     item |= {"created_at": rfc(tau), "updated_at": rfc(tau)}
@@ -220,7 +221,8 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     decisions = log.rows("SELECT * FROM decisions")
     assert len(decisions) == 8 and all(d["score"] == 0.6 for d in decisions)
     (snapshot,) = log.rows("SELECT * FROM snapshots")
-    assert snapshot["decidable"] and timedelta() <= snapshot["written_at"] - naive < window
+    (commit,) = log.rows("SELECT * FROM snapshot_commits")
+    assert snapshot["decidable"] and timedelta() <= commit["committed_at"] - naive < window
     (run,) = log.rows("SELECT * FROM runs")
     assert run["m0_sha256"] == arm.m0.sha256 and run["exec_feed"] == "sip"
     log.close()
@@ -234,10 +236,10 @@ def test_replayed_receipt_times_cut_at_the_last_snapshot(tmp_path):
     arm = permit(tmp_path)
     paths, day, one = arm.paths, session.day, D("1.0")
     minutes = (store.to_ns(session.open) + k * 60_000_000_000 for k in range(40))
-    rows = [("AAPL", ns, one, one, one, one, one, one, ns) for ns in minutes]
+    rows = [("AAPL", ns, one, one, one, one, 1, one, ns) for ns in minutes]
     store.write_table(arm, Unit("bars", "iex", "AAPL", day).path(paths), store.BARS, [rows])
     ns = store.to_ns(session.tau(30))
-    quotes = [("AAPL", t, one, D("1.1"), t, 0, one, one, True) for t in (ns, ns + 10**12)]
+    quotes = [("AAPL", t, one, D("1.1"), t, 0, 1, 1, True) for t in (ns, ns + 10**12)]
     unit = Unit("quotes", "iex", "AAPL", day)
     store.write_table(arm, unit.path(paths), store.QUOTES, [quotes])
     messages = shadow.replay_messages(paths, session, "AAPL", [30], [])

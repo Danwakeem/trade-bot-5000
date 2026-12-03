@@ -11,6 +11,7 @@ Only `news_job` is called from other threads.
 import hashlib
 import itertools
 import json
+import threading
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from tradebot.decision import (
     Classified,
     classify,
     eligible,
+    error_class,
 )
 from tradebot.features import SnapshotQuote, snapshot_case, valid_quote
 from tradebot.gate import GateError, ModelPin, Permit
@@ -199,7 +201,11 @@ class SessionRunner:
         self._quotes: dict[str, deque] = {s: deque() for s in self.symbols}
         self._queues = {m: PairQueue((seen_pairs or {}).get(m, ())) for m in PINNED_MODELS}
         self._judgments: dict[str, list[UsableJudgment]] = {m: [] for m in PINNED_MODELS}
-        self._cases: dict[int, dict] = {}  # only cases whose snapshot record was written
+        self._cases: dict[int, dict] = {}  # cases whose snapshot was computed at kappa
+        self._commits: dict[int, datetime] = {}  # bar -> stamp of the record's commit return
+        self._commit_lock = threading.Lock()
+        self._writers: list[threading.Thread] = []
+        self._noted: set[int] = set()
         self._dispatched: set[int] = set()  # seq of price calls dispatched by step 6
         self._answers: dict[tuple, tuple] = {}
         self._closed = False
@@ -321,9 +327,8 @@ class SessionRunner:
         return out
 
     def snapshot(self, i: int) -> list[Job]:
-        """Write the snapshot records of bar `i` and return the price calls to dispatch.
-
-        The record counts only if its write completes strictly before sigma (C8.5)."""
+        """Compute the snapshot of bar `i`, decide support, start writing the record and
+        return the price calls, without waiting for the write (plan v1.1 step 6, C8.5)."""
         session = self.session
         day = session.day.isoformat()
         tau, kappa, sigma = session.tau(i), session.kappa(i), session.sigma(i)
@@ -357,7 +362,6 @@ class SessionRunner:
                     "i": i,
                     "tau": tau,
                     "kappa": kappa,
-                    "written_at": None,  # set once the record is complete
                     "decidable": decidable,
                     "reasons": ",".join(reasons),
                     "news_covered": covered,
@@ -370,22 +374,56 @@ class SessionRunner:
                     "bar_received_at": received_bar[1] if received_bar else None,
                 }
             )
-        self._log.add("snapshots", *records)
-        completed = self._clock.now()
-        if completed >= sigma:
-            self._log.discard_snapshot(self._run_id, day, i)
-            self.event("snapshot_missed", str(i), completed)
-            return []
-        self._log.complete_snapshot(self._run_id, day, i, completed)
         self.status.first_snapshot(kappa)
         for record in records:
             self.counts["cases"] += 1
             self.counts["decidable"] += record["decidable"]
-            self.counts["support"] += record["support"]
+            self.counts["support_at_kappa"] += record["support"]  # before outages
         self._cases[i] = cases
         jobs = self._price_jobs(i, cases, kappa, sigma)
         self._dispatched.update(job.seq for job in jobs)
+        self._start_commit(i, records)
         return jobs
+
+    # --- the record's commit and the outage condition (C8.5) --------------------------
+
+    def _start_commit(self, i: int, records: list[dict]) -> None:
+        log = self._log.cursor()
+        entry = {"run_id": self._run_id, "session": self.session.day.isoformat(), "i": i}
+
+        def write() -> None:
+            try:
+                log.add("snapshots", *records)  # returns when the commit has returned
+                with self._commit_lock:  # stamp and in-process record together
+                    stamp = self._commits[i] = self._clock.now()
+                # The completion entry only records the stamp; it may land after sigma.
+                log.add("snapshot_commits", entry | {"committed_at": stamp})
+            except Exception as error:  # no stamp or no entry: an outage, not a crash
+                self.counts[f"internal_error:snapshot_write:{error_class(error)}"] += 1
+
+        writer = threading.Thread(target=write, daemon=True)
+        self._writers.append(writer)
+        writer.start()
+
+    def note_outage_at_sigma(self, i: int) -> bool | None:
+        """The bot's own view at sigma, LOGGED ONLY. Every evaluation decides outages from
+        the sealed completion log (`afterclose.case_status`), never from this."""
+        if i not in self._cases:
+            return None
+        if i not in self._noted:
+            self._noted.add(i)
+            with self._commit_lock:
+                stamp = self._commits.get(i)
+            late = stamp is None or stamp >= self.session.sigma(i)
+            if late:
+                self.event("snapshot_commit_not_seen_by_sigma", str(i))
+            return late
+        return None
+
+    def join_commits(self, timeout_s: float = 10) -> None:
+        for writer in self._writers:
+            writer.join(timeout_s)
+        self._writers = [w for w in self._writers if w.is_alive()]
 
     def _price_jobs(self, i: int, cases: dict, kappa: datetime, sigma: datetime) -> list[Job]:
         """Panel order, then symbol, then no-news before with-news (step 6)."""
@@ -464,7 +502,7 @@ class SessionRunner:
             job.sigma,
             outcome.sent_at,
             outcome.received_at,
-            written=job.i in self._cases,
+            computed=job.i in self._cases,
             dispatched=job.seq in self._dispatched,
         )
         if outcome.body is None:

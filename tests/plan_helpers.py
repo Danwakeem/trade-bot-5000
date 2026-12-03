@@ -147,11 +147,11 @@ class World:
     def bar(self, i, symbol="AAPL", close=None, received: datetime | None = None, volume=100):
         close = D(close or round(100 + i * 0.01, 2))
         t_ns = store.to_ns(self.session.tau(i) - timedelta(minutes=1))
-        values = (close, close, close, close, D(volume), close)
+        values = (close, close, close, close, volume, close)
         self.runner.on_bar(symbol, t_ns, values, received or self.session.tau(i) + ms(200))
 
     def quote(self, at: datetime, bid=100.0, ask=100.02, symbol="AAPL", received=None):
-        sizes = (D(1), D(1))
+        sizes = (1, 1)
         received = received or at + ms(20)
         self.runner.on_quote(symbol, store.to_ns(at), D(bid), D(ask), sizes, received)
 
@@ -165,7 +165,9 @@ class World:
 
     def snapshot(self, i, late=timedelta()):
         self.clock.set(self.session.kappa(i) + late)
-        return self.runner.snapshot(i)
+        jobs = self.runner.snapshot(i)
+        self.runner.join_commits()
+        return jobs
 
     def connect_news(self):
         self.runner.on_news_connection(True, self.session.news_connect + ms(500))

@@ -1,7 +1,9 @@
 """The shadow decision log (D-0010), DuckDB. Local only: never commit it (D-0016).
 
 - `runs`: one row per start of the runner.
-- `snapshots`: the snapshot record of each case written at kappa (plan §1.7 (b)).
+- `snapshots`: the snapshot record of each case, computed at kappa; `support` is decided
+  then. `snapshot_commits`: the stamp of its commit's return. A case with no stamp before
+  sigma is an outage (plan v1.1 C8.5).
 - `calls`: every price and news call, sent or not, with class, identity, latency and usage.
 - `decisions`: for every snapshotted case, each model and variant: a score, or why none.
 - `judgments`: successful headline judgments only. A failure has no row here.
@@ -10,6 +12,7 @@
 Times are UTC TIMESTAMPs; exact exchange times are `*_ns` integers.
 """
 
+import copy
 import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -28,9 +31,12 @@ TABLES = {
     },
     "snapshots": {
         "run_id": _S, "session": _S, "symbol": _S, "i": _I, "tau": _T, "kappa": _T,
-        "written_at": _T, "decidable": _B, "reasons": _S, "news_covered": _B, "support": _B,
+        "decidable": _B, "reasons": _S, "news_covered": _B, "support": _B,
         "features": _S, "quote_t_ns": _I, "quote_received_at": _T, "bid": _S, "ask": _S,
         "bar_received_at": _T,
+    },
+    "snapshot_commits": {  # the completion entry: when the record's commit returned
+        "run_id": _S, "session": _S, "i": _I, "committed_at": _T,
     },
     "calls": {
         "run_id": _S, "session": _S, "seq": _I, "kind": _S, "model": _S, "symbol": _S, "i": _I,
@@ -84,7 +90,7 @@ class ShadowLog:
                 raise ValueError(f"unknown column in {table}: {sorted(unknown)}")
             day = date.fromisoformat(row["session"])
             self._permit.require_days([day])
-            if table == "snapshots":
+            if table in ("snapshots", "snapshot_commits"):
                 self._permit.require_snapshot(day)
             self._permit.require_times(row.values())
         known = redact.secrets()
@@ -95,17 +101,11 @@ class ShadowLog:
             f"INSERT INTO {table} ({names}) VALUES {', '.join([marks] * len(rows))}", values
         )
 
-    def complete_snapshot(self, run_id: str, session: str, i: int, written_at: datetime) -> None:
-        self._db.execute(
-            "UPDATE snapshots SET written_at = ? WHERE run_id = ? AND session = ? AND i = ?",
-            [_adapt(written_at, set()), run_id, session, i],
-        )
-
-    def discard_snapshot(self, run_id: str, session: str, i: int) -> None:
-        self._db.execute(
-            "DELETE FROM snapshots WHERE run_id = ? AND session = ? AND i = ?",
-            [run_id, session, i],
-        )
+    def cursor(self) -> "ShadowLog":
+        """The same log on its own DuckDB cursor, for writing from another thread."""
+        other = copy.copy(self)
+        other._db = self._db.cursor()
+        return other
 
     def rows(self, sql: str, parameters: list | None = None) -> list[dict]:
         cursor = self._db.execute(sql, parameters or [])

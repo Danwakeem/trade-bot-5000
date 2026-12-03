@@ -516,15 +516,15 @@ def eligible(
     sigma: datetime | None,
     sent_at: datetime | None,
     received_at: datetime | None,
-    written: bool = True,
+    computed: bool = True,
     dispatched: bool = True,
 ) -> tuple[bool, str | None]:
-    """Plan v1.1 §4.1 step 1.1. A price response needs its case's snapshot record, a
-    dispatched call, `kappa <= e <= kappa + 100 ms`, `kappa < r <= sigma`, and
+    """Plan v1.1 §4.1 step 1.1. A price response needs its case's snapshot computed at
+    kappa, a dispatched call, `kappa <= e <= kappa + 100 ms`, `kappa < r <= sigma`, and
     `e <= r <= e + 1,000 ms`. News calls pass `kappa=None, sigma=None`."""
     price = kappa is not None
-    if price and not written:
-        return False, "no_snapshot_record"
+    if price and not computed:
+        return False, "no_snapshot"
     if price and not dispatched:
         return False, "not_dispatched"
     if sent_at is None:

@@ -100,18 +100,32 @@ def next_scheduled_kappa(calendar: list[Session], after: datetime) -> datetime |
 
 
 def parse_json(text: str | bytes):
-    """Every number becomes an exact Decimal, straight from the text (plan v1.1 C5). The
-    one parser for historical pages and live frames."""
-    return json.loads(text, parse_float=Decimal, parse_int=Decimal)
+    """Non-integer numbers become exact Decimals straight from the text, integers stay
+    `int` (plan v1.1 C5). The one parser for historical pages and live frames."""
+    return json.loads(text, parse_float=Decimal)
 
 
 def decimal_field(value) -> Decimal:
-    """A price, size or volume from `parse_json`. A float means exactness is already lost."""
+    """A price from `parse_json`. A float means exactness is already lost."""
     if isinstance(value, Decimal) and value.is_finite():
         return value
     if type(value) is int:
         return Decimal(value)
     raise ValueError("not an exact finite decimal")
+
+
+MAX_SIZE = 2**63 - 1  # what the int64 column holds
+
+
+def size_field(value) -> int | None:
+    """A quote size or bar volume, by VALUE: a finite integer >= 0 (`125`, `125.0`,
+    `1.25e2`) becomes an int. Anything else returns None, which invalidates that record
+    only (plan §0); the run goes on. THE ONE PLACE for this rule."""
+    if type(value) is int:
+        value = Decimal(value)
+    if not isinstance(value, Decimal) or not value.is_finite() or not 0 <= value <= MAX_SIZE:
+        return None
+    return int(value) if value == value.to_integral_value() else None
 
 
 def _exact_json(response, **_) -> None:

@@ -2,6 +2,10 @@
 
 import ast
 import json
+import os
+import subprocess
+import sys
+import threading
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -21,17 +25,20 @@ from plan_helpers import (
 )
 
 from tradebot import shadow, store, stream
+from tradebot.afterclose import completion_entries, log_counts
 from tradebot.alpaca_data import (
     AlpacaData,
     decimal_field,
     next_scheduled_kappa,
     parse_calendar,
     parse_json,
+    size_field,
 )
 from tradebot.clock import SteadyClock
 from tradebot.decision import classify, eligible
-from tradebot.download import Unit, download_unit
+from tradebot.download import Unit, download, download_unit
 from tradebot.gate import authorize
+from tradebot.shadowlog import ShadowLog
 
 US = timedelta(microseconds=1)
 BAR = 60
@@ -133,7 +140,7 @@ def test_eligibility_sweep():
             news, _ = eligible(None, None, KAPPA + e * US, KAPPA + r * US)
             assert news == (0 <= r - e <= 1_000_000)
     assert wrong == []
-    for flags in ({"written": False}, {"dispatched": False}):
+    for flags in ({"computed": False}, {"dispatched": False}):
         assert not eligible(KAPPA, SIGMA, KAPPA, KAPPA + ms(5), **flags)[0]
 
 
@@ -145,7 +152,7 @@ def test_a_response_for_an_unwritten_or_undispatched_case_never_scores(tmp_path)
                   job.__class__(**(job.__dict__ | {"i": BAR + 1}))):  # fmt: skip
         world.runner.on_result(other, outcome(other, price_reply()))
     reasons = [r["reason"] for r in world.rows("calls")]
-    assert reasons == ["not_dispatched", "no_snapshot_record"]
+    assert reasons == ["not_dispatched", "no_snapshot"]
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1, 10_000])
@@ -290,29 +297,185 @@ def test_identity_effects_follow_eligibility(tmp_path, sent, latency, now):
 # --- C8 ---------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("offset", [-1000, -1, 0, 1, 1000])
-def test_a_record_counts_only_if_completed_before_sigma(tmp_path, offset):
+def slow_log(monkeypatch, table, gate, reached):
+    """The write of `table` waits for `gate`, as a slow disk would."""
+    real = ShadowLog.add
+
+    def add(log, name, *rows):
+        if name == table:
+            reached.set()
+            assert gate.wait(5)
+        real(log, name, *rows)
+
+    monkeypatch.setattr(ShadowLog, "add", add)
+
+
+def held(tmp_path, monkeypatch, table):
     world = World(tmp_path)
+    world.connect_news()
     world.market(BAR)
-    real = world.log.add
+    gate, reached = threading.Event(), threading.Event()
+    slow_log(monkeypatch, table, gate, reached)
+    world.clock.set(KAPPA)
+    jobs = world.runner.snapshot(BAR)  # returns while the write is still held
+    assert jobs and reached.wait(5)
+    return world, jobs, gate
 
-    def slow(table, *rows):
-        real(table, *rows)
-        if table == "snapshots":
-            world.clock.set(SIGMA + offset * US)
 
-    world.runner._log.add = slow
-    jobs = world.snapshot(BAR)
-    world.runner._log.add = real
+def outage_counts(world):
+    entries = completion_entries(world.log, SESSION.day)
+    return log_counts(world.log, SESSION, entries)["cases"]
+
+
+@pytest.mark.parametrize("offset", [-1000, -1, 0, 1, 200_000])
+def test_the_persisted_commit_return_stamp_alone_decides_an_outage(tmp_path, monkeypatch, offset):
+    world, jobs, gate = held(tmp_path, monkeypatch, "snapshots")
+    world.clock.set(SIGMA + offset * US)  # the commit returns now
+    gate.set()
+    world.runner.join_commits()
     world.runner.finalize(BAR)
-    if offset < 0:
-        (row,) = world.rows("snapshots")
-        assert row["written_at"] == (SIGMA + offset * US).astimezone(UTC).replace(tzinfo=None)
-        assert jobs and world.rows("decisions")
-    else:
-        assert jobs == [] and world.rows("snapshots") == [] and world.rows("decisions") == []
-        assert world.status.state["first_snapshot"] is None
-        assert world.rows("events", "event = 'snapshot_missed'")
+    # a late commit does not delete the record; it is only an outage
+    (row,) = world.rows("snapshots")
+    assert row["support"] is True
+    (entry,) = world.rows("snapshot_commits")
+    assert entry["committed_at"] == (SIGMA + offset * US).astimezone(UTC).replace(tzinfo=None)
+    assert outage_counts(world)["support"] == (offset < 0)
+    assert outage_counts(world)["outage"] == (offset >= 0)
+
+
+def test_commit_before_sigma_with_the_entry_written_after_it(tmp_path, monkeypatch):
+    world, jobs, gate = held(tmp_path, monkeypatch, "snapshot_commits")
+    world.runner.on_result(jobs[0], outcome(jobs[0], price_reply()))
+    world.clock.set(SIGMA)
+    assert world.runner.note_outage_at_sigma(BAR) is False  # returned; entry not written yet
+    assert outage_counts(world)["outage"] == 1  # what a reader sees without the entry
+    world.clock.set(SIGMA + ms(200))
+    gate.set()
+    world.runner.join_commits()
+    world.runner.finalize(BAR)
+    assert world.rows("calls")[0]["outcome"] == "score"
+    assert outage_counts(world) == {"records": 1, "decidable": 1, "support": 1, "outage": 0}
+
+
+def test_a_late_commit_is_an_outage_and_its_decisions_are_kept(tmp_path, monkeypatch):
+    world, jobs, gate = held(tmp_path, monkeypatch, "snapshots")
+    world.runner.on_result(jobs[0], outcome(jobs[0], price_reply()))  # still eligible
+    world.clock.set(SIGMA)
+    assert world.runner.note_outage_at_sigma(BAR) is True
+    gate.set()
+    world.runner.join_commits()
+    world.runner.finalize(BAR)
+    (call,) = world.rows("calls")
+    assert (call["eligible"], call["outcome"]) == (True, "score")  # telemetry
+    assert outage_counts(world)["outage"] == 1 and outage_counts(world)["support"] == 0
+    assert world.rows("events", "event = 'snapshot_commit_not_seen_by_sigma'")
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DELETE FROM snapshot_commits",
+        "UPDATE snapshot_commits SET committed_at = NULL",
+        "UPDATE snapshot_commits SET run_id = 'other'",
+        "UPDATE snapshot_commits SET i = i + 1",
+    ],
+)
+def test_a_lost_or_unreadable_entry_is_an_outage_on_re_read(tmp_path, damage):
+    world = World(tmp_path)
+    world.connect_news()
+    world.market(BAR)
+    world.snapshot(BAR)
+    world.clock.set(SIGMA)
+    assert world.runner.note_outage_at_sigma(BAR) is False  # the in-process view...
+    assert outage_counts(world)["outage"] == 0
+    world.log._db.execute(damage)
+    world.log.close()
+    reread = ShadowLog(world.permit)  # ...is not what an evaluation uses
+    entries = completion_entries(reread, SESSION.day)
+    assert log_counts(reread, SESSION, entries)["cases"]["outage"] == 1
+
+
+@pytest.mark.parametrize("die_before_entry", [False, True])
+def test_a_committed_entry_survives_a_killed_process(tmp_path, die_before_entry):
+    """The process exits without closing the database: what was committed is still there."""
+    script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "from plan_helpers import SESSION, World\n"
+        "world = World(Path(sys.argv[1]))\n"
+        "world.market(60)\n"
+        "if sys.argv[2] == 'True':\n"
+        "    from tradebot.shadowlog import ShadowLog\n"
+        "    real = ShadowLog.add\n"
+        "    def add(log, table, *rows):\n"
+        "        if table == 'snapshot_commits': os._exit(0)\n"
+        "        real(log, table, *rows)\n"
+        "    ShadowLog.add = add\n"
+        "world.snapshot(60)\n"
+        "os._exit(0)\n"
+    )
+    root = Path(__file__).parents[1]
+    path = os.pathsep.join([str(root / "tests"), str(root / "src")])
+    subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path), str(die_before_entry)],
+        env=os.environ | {"PYTHONPATH": path},
+        check=True,
+        timeout=60,
+    )
+    log = ShadowLog(authorize(tmp_path, smoke=False))
+    cases = log_counts(log, SESSION, completion_entries(log, SESSION.day))["cases"]
+    assert cases["records"] == 1
+    assert cases["outage"] == int(die_before_entry)
+
+
+# --- C5: sizes by value; a bad one invalidates that record only -------------------------
+
+GOOD_SIZES = [("125", 125), ("125.0", 125), ("1.25e2", 125), ("0", 0), ("-0.0", 0),
+              ("9007199254740993", 2**53 + 1), ("9007199254740993.0", 2**53 + 1)]  # fmt: skip
+BAD_SIZES = ["1.5", "-1", "1.0000000000000000000001", "NaN", "Infinity", '"100"', "true",
+             "null", "1e30", "1e999999999"]  # fmt: skip
+
+
+def size_frame(field, text):
+    stamp = '"t":"2026-12-07T14:30:00Z"'
+    if field == "v":
+        return f'{{"T":"b","S":"AAPL",{stamp},"o":1,"h":1,"l":1,"c":1,"vw":1,"v":{text}}}'
+    other = "as" if field == "bs" else "bs"
+    return f'{{"T":"q","S":"AAPL",{stamp},"bp":1,"ap":2,"{field}":{text},"{other}":7}}'
+
+
+@pytest.mark.parametrize("text,value", GOOD_SIZES)
+def test_an_integral_size_becomes_an_int(text, value):
+    got = size_field(parse_json(text))
+    assert got == value and type(got) is int
+
+
+@pytest.mark.parametrize("text", BAD_SIZES)
+@pytest.mark.parametrize("field", ["bs", "as", "v"])
+def test_a_bad_size_invalidates_that_record_only(tmp_path, field, text):
+    world = World(tmp_path)
+    frame = f"[{size_frame(field, text)},{size_frame('bs', '5')}]"
+    shadow.process(world.runner, [(SESSION.tau(BAR), "frame", "stocks", frame)])
+    assert len(world.runner._quotes["AAPL"]) == 1 and not world.runner._bars["AAPL"]
+    assert world.runner.counts["event:invalid_record"] == 1
+
+
+@pytest.mark.parametrize("text", ["1.5", "-1", "null"])
+def test_a_bad_size_in_history_drops_that_record_and_goes_on(tmp_path, text):
+    rows = parse_json(
+        f'[{{"t":"2026-10-15T14:00:00Z","bp":1,"ap":2,"bs":{text},"as":1}},'
+        '{"t":"2026-10-15T14:00:01Z","bp":1,"ap":2,"bs":2.0,"as":1}]'
+    )
+
+    class Pages:
+        def pages(self, *_):
+            yield rows
+
+    arm = authorize(tmp_path, smoke=False)
+    unit = Unit("quotes", "iex", "AAPL", date(2026, 10, 15))
+    assert download([unit], Pages(), arm, report=str)["downloaded"] == 1
+    assert store.read_columns(unit.path(arm.paths), "bid_size, seq") == [(2, 1)]
+    assert json.loads(unit.sidecar(arm.paths).read_text())["invalid_records"] == 1
 
 
 def test_a_frozen_models_queue_is_dropped_and_nothing_more_is_sent(tmp_path):
@@ -382,7 +545,7 @@ def test_historical_pages_keep_every_digit(tmp_path, monkeypatch):
     unit = Unit("quotes", "iex", "AAPL", date(2026, 10, 15))
     assert download_unit(unit, source, arm) == 1
     stored = store.read_columns(unit.path(arm.paths), "bid, ask, bid_size, valid")
-    assert stored == [(A, B_, SIZE, True)]
+    assert stored == [(A, B_, int(SIZE), True)]
     assert Decimal(stored[0][0]) < Decimal(stored[0][1])
 
 
@@ -407,15 +570,15 @@ def test_live_frames_keep_every_digit_into_the_log_and_the_recording(tmp_path, b
     (quote,) = [
         r
         for path in (folder / "quotes").glob("*.parquet")
-        for r in store.read_columns(path, "bid, ask, bid_size, valid", f"bid_size = '{SIZE}'")
+        for r in store.read_columns(path, "bid, ask, bid_size, valid", f"bid_size = {SIZE}")
     ]
-    assert quote == (bid, ask, SIZE, valid)
+    assert quote == (bid, ask, int(SIZE), valid)
     bars = [
         r
         for path in (folder / "bars").glob("*.parquet")
-        for r in store.read_columns(path, "high, close, volume", f"volume = '{SIZE}'")
+        for r in store.read_columns(path, "high, close, volume", f"volume = {SIZE}")
     ]
-    assert bars == [(B_, B_, SIZE)]
+    assert bars == [(B_, B_, int(SIZE))]
     row = world.rows("snapshots")[0]
     if valid and Decimal(ask) > Decimal(bid):
         assert (row["bid"], row["ask"]) == (bid, ask)
@@ -424,7 +587,8 @@ def test_live_frames_keep_every_digit_into_the_log_and_the_recording(tmp_path, b
 @pytest.mark.parametrize("text", ["NaN", "Infinity", "-Infinity", '"100.5"', "true", "null"])
 def test_a_value_that_is_not_a_finite_decimal_is_not_used(tmp_path, text):
     world = World(tmp_path)
-    frame = f'[{{"T":"q","S":"AAPL","t":"2026-12-07T15:00:00Z","bp":{text},"ap":2}}]'
+    quote = f'"bp":{text},"ap":2,"bs":1,"as":1'
+    frame = f'[{{"T":"q","S":"AAPL","t":"2026-12-07T15:00:00Z",{quote}}}]'
     stream.feed(world.runner, "stocks", frame, SESSION.tau(BAR))
     assert not world.runner._quotes["AAPL"] and world.runner.counts["event:bad_message"] == 1
 
@@ -432,9 +596,9 @@ def test_a_value_that_is_not_a_finite_decimal_is_not_used(tmp_path, text):
 def test_floats_are_refused_not_converted(tmp_path):
     with pytest.raises(ValueError):
         decimal_field(1.5)
-    assert parse_json("[1.10, 2]") == [Decimal("1.10"), Decimal(2)]
+    assert [type(v) for v in parse_json("[1.10, 2]")] == [Decimal, int]
     arm = authorize(tmp_path, smoke=False)
-    rows = [("AAPL", 0, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 0)]
+    rows = [("AAPL", 0, 1.5, 1.5, 1.5, 1.5, 1, 1.5, 0)]
     with pytest.raises(TypeError):
         store.write_table(arm, arm.paths.market / "x.parquet", store.BARS, [rows])
 

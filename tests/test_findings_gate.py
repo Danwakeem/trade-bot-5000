@@ -201,7 +201,7 @@ def lib_disguised_row(p):
 
 def lib_write_table(p):
     one = D("1")
-    rows = [("AAPL", WINDOW_START_NS, one, one, one, one, one, one, WINDOW_START_NS)]
+    rows = [("AAPL", WINDOW_START_NS, one, one, one, one, 1, one, WINDOW_START_NS)]
     store.write_table(p, p.paths.market / "x.parquet", store.BARS, [rows])
 
 
@@ -290,7 +290,7 @@ def test_smoke_output_cannot_be_redirected_into_the_evaluation_data(tmp_path):
     real = authorize(tmp_path, smoke=False)
     (p.paths.market / "bars").symlink_to(real.paths.market)
     one = D("1")
-    rows = [("AAPL", 0, one, one, one, one, one, one, 0)]
+    rows = [("AAPL", 0, one, one, one, one, 1, one, 0)]
     with pytest.raises(GateError):
         store.write_table(p, p.paths.market / "bars/x.parquet", store.BARS, [rows])
     assert not list(real.paths.market.rglob("*.parquet"))
@@ -298,8 +298,8 @@ def test_smoke_output_cannot_be_redirected_into_the_evaluation_data(tmp_path):
 
 def row(ts: str) -> dict:
     one = D("1")
-    return {"t": ts, "o": one, "h": one, "l": one, "c": one, "v": one, "vw": one,
-            "bp": one, "ap": one}  # fmt: skip
+    return {"t": ts, "o": one, "h": one, "l": one, "c": one, "v": 1, "vw": one,
+            "bp": one, "ap": one, "bs": 1, "as": 1}  # fmt: skip
 
 
 # The request for 2026-11-16 runs from 09:30:00 to 15:59:00 (bars) or 16:00:00 (quotes).

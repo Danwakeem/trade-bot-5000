@@ -10,7 +10,7 @@ from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from tradebot import store
-from tradebot.alpaca_data import DownloadError, decimal_field
+from tradebot.alpaca_data import DownloadError, decimal_field, size_field
 from tradebot.features import valid_quote
 from tradebot.gate import WINDOW_START, WINDOW_START_NS, Paths, Permit
 from tradebot.market import ET
@@ -82,17 +82,20 @@ def _rows(unit: Unit, page: list, seq: int) -> list[tuple]:
         out = []
         for r in page:
             ns = store.parse_ns(r["t"])
-            values = tuple(decimal_field(r[k]) for k in ("o", "h", "l", "c", "v", "vw"))
-            out.append((unit.symbol, ns, *values, ns))
+            o, h, low, c, vw = (decimal_field(r[k]) for k in ("o", "h", "l", "c", "vw"))
+            volume = size_field(r.get("v"))
+            if volume is not None:
+                out.append((unit.symbol, ns, o, h, low, c, volume, vw, ns))
         return out
     if unit.kind == "quotes":
         out = []
         for n, r in enumerate(page):
             ns = store.parse_ns(r["t"])
             bid, ask = decimal_field(r["bp"]), decimal_field(r["ap"])
-            sizes = (decimal_field(r.get("bs", 0)), decimal_field(r.get("as", 0)))
-            valid = valid_quote(bid, ask)
-            out.append((unit.symbol, ns, bid, ask, ns, seq + n, *sizes, valid))
+            sizes = (size_field(r.get("bs")), size_field(r.get("as")))
+            if None not in sizes:
+                valid = valid_quote(bid, ask)
+                out.append((unit.symbol, ns, bid, ask, ns, seq + n, *sizes, valid))
         return out
     return [
         (
@@ -120,7 +123,7 @@ def download_unit(unit: Unit, source, permit: Permit) -> int:
     """Fetch every page and write them. Returns the row count."""
     paths = permit.paths
     permit.require_days([unit.day])
-    pages = 0
+    pages = invalid = 0
     low, high = _interval(unit)
     # A pre-window article updated inside the window is window data: leave it out.
     limit = None
@@ -128,7 +131,7 @@ def download_unit(unit: Unit, source, permit: Permit) -> int:
         limit = WINDOW_START_NS
 
     def batches():
-        nonlocal pages
+        nonlocal pages, invalid
         seq = 0
         for page in source.pages(unit.kind, _params(unit)):
             try:
@@ -136,7 +139,8 @@ def download_unit(unit: Unit, source, permit: Permit) -> int:
             except (KeyError, TypeError, ValueError, AttributeError):
                 raise DownloadError("malformed record") from None
             pages += 1
-            seq += len(rows)
+            invalid += len(page) - len(rows)
+            seq += len(page)
             # A market row outside what was asked for is not stored, whatever its date.
             if unit.kind != "news" and any(not low <= r[1] <= high for r in rows):
                 raise DownloadError("a row is outside the requested interval")
@@ -146,7 +150,7 @@ def download_unit(unit: Unit, source, permit: Permit) -> int:
 
     columns = _COLUMNS[unit.kind]
     count = store.write_table(permit, unit.path(paths), columns, batches(), spill=True)
-    sidecar = {"pages": pages, "rows": count, "complete": True}
+    sidecar = {"pages": pages, "rows": count, "invalid_records": invalid, "complete": True}
     store.write_json(permit, unit.sidecar(paths), sidecar)
     return count
 

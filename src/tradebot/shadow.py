@@ -20,7 +20,12 @@ from pathlib import Path
 
 from tradebot import redact, store, stream
 from tradebot.afterclose import after_close
-from tradebot.alpaca_data import AlpacaData, DownloadError, Session, credentials
+from tradebot.alpaca_data import (
+    AlpacaData,
+    DownloadError,
+    Session,
+    credentials,
+)
 from tradebot.clock import Clock, SteadyClock
 from tradebot.decision import (
     KEY_ENV,
@@ -209,6 +214,8 @@ def bar_events(
         events.append(
             (session.kappa(i), lambda i=i: dispatcher.dispatch(runner, runner.snapshot(i)))
         )
+
+        events.append((session.sigma(i), lambda i=i: runner.note_outage_at_sigma(i)))
 
         def after(i=i):
             runner.finalize(i)
@@ -404,6 +411,7 @@ def run_session(
         if runner:
             runner.close()
             process(runner, inbox.drain())
+            runner.join_commits()
             for i in bars:
                 runner.finalize(i)
         if flusher:
@@ -486,11 +494,12 @@ def cmd_after_close(args) -> int:
     for summary in results:
         print(
             f"{summary['session']}: download_complete={summary['download_complete']} "
+            f"seal_ok={summary['seal_ok']} "
             f"execution_ok={summary['execution_ok']} support_ok={summary['support_ok']} "
             f"sample_day={summary['sample_day']} support_cases={summary['cases']['support']}"
             f"/{summary['eligible_cases']}"
         )
-    return 0 if all(s["download_complete"] for s in results) else 1
+    return 0 if all(s["download_complete"] and s["seal_ok"] for s in results) else 1
 
 
 def cmd_download(args) -> int:
@@ -538,8 +547,8 @@ def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[
     columns = "ts_ns, open, high, low, close, volume, vwap"
     for ts_ns, o, h, low, c, v, vw in store.read_columns(unit.path(paths), columns):
         message = {"T": "b", "S": symbol, "t": _rfc3339(ts_ns)}
-        values = map(Decimal, (o, h, low, c, v, vw))
-        message |= dict(zip(("o", "h", "l", "c", "v", "vw"), values, strict=True))
+        prices = map(Decimal, (o, h, low, c, vw))
+        message |= dict(zip(("o", "h", "l", "c", "vw"), prices, strict=True)) | {"v": v}
         received = _instant(ts_ns) + timedelta(seconds=60.2)
         if received <= session.kappa(bars[-1]):
             messages.append((received, "stocks", message))
@@ -547,11 +556,14 @@ def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[
     first = store.to_ns(session.tau(bars[0]) - timedelta(minutes=2))
     last = store.to_ns(session.kappa(bars[-1]))
     rows = store.read_columns(
-        unit.path(paths), "ts_ns, bid, ask", f"ts_ns BETWEEN {first} AND {last}", "ts_ns"
+        unit.path(paths),
+        "ts_ns, bid, ask, bid_size, ask_size",
+        f"ts_ns BETWEEN {first} AND {last}",
+        "ts_ns",
     )
-    for ts_ns, bid, ask in rows:
+    for ts_ns, bid, ask, bid_size, ask_size in rows:
         message = {"T": "q", "S": symbol, "t": _rfc3339(ts_ns)}
-        message |= {"bp": Decimal(bid), "ap": Decimal(ask)}
+        message |= {"bp": Decimal(bid), "ap": Decimal(ask), "bs": bid_size, "as": ask_size}
         messages.append((_instant(ts_ns) + timedelta(milliseconds=50), "stocks", message))
     messages.append((session.news_connect, "news", {"T": "subscription"}))
     at = session.kappa(bars[0]) - timedelta(seconds=15)
