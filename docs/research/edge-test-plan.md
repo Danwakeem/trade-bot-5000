@@ -321,7 +321,7 @@ Whether the Decisions endpoint honors `provider.only` is **not verified**. The i
 2. **Phase B:** every calibration headline pair, in queue order;
 3. **Phase C:** every with-news price call, in order of calibration session, `τ`, symbol.
 
-A with-news call needs the headline judgments it reads, so phase C follows phase B. `I_m` therefore comes from phase A.
+A with-news call needs the headline judgments it reads, so phase C follows phase B. `I_m` is defined by the rule below over this whole sequence: normally from phase A, but from phase B or C if no earlier response is in class 2 or 3.
 
 `I_m` is the `(model, provider)` pair of the first response in class 2 or 3 of §3.3. If its `provider` differs from the expected provider of the pinned endpoint, the model is "not tested (identity)". Any later mismatch during calibration has the same result.
 
