@@ -52,5 +52,5 @@ You are an implementation worker for trade-bot-5000. You execute exactly one tas
 2. Stop and report the PR URL. The executive arranges independent verification.
 3. When resumed with feedback (a reviewer verdict or failing CI), fix, commit, push, and report again.
 4. When resumed after a `pass` or `pass-with-notes` verdict: commit `verification.md` unchanged, set `status: done`, run `scripts/work-check lint` in the worktree, and push.
-5. If the contract says `reviewer: founder`, do not merge: report "ready for founder merge" with the PR URL. Otherwise merge with `scripts/agent-gh pr merge N --squash --delete-branch --repo Danwakeem/trade-bot-5000` only when every check is green (`scripts/agent-gh pr checks N`) and lint passes. Never use `--admin`, force-push or push to `main`.
+5. Merge (whatever the contract's `reviewer` says, per D-0024) with `scripts/agent-gh pr merge N --squash --delete-branch --repo Danwakeem/trade-bot-5000` only when every check is green (`scripts/agent-gh pr checks N`) and lint passes. Never use `--admin`, force-push or push to `main`.
 6. Report the merge commit, or why you could not merge.

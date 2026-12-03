@@ -1,9 +1,9 @@
-# PRs that touch these paths need the founder's approval (D-0015), enforced by the
-# "Require review from Code Owners" branch rule. Last matching pattern wins.
+# GitHub requests the founder's review on PRs that touch these paths, for visibility only:
+# agents merge once CI and the reviewer pass (D-0024). Last matching pattern wins.
 #
 # When code for order placement, the broker client, endpoint configuration, risk limits,
 # the kill switch, key handling, the tunnel or the dashboard login is added, add its paths
-# here in the same PR (which the founder then reviews).
+# here in the same PR.
 
 /AGENTS.md          @Danwakeem
 /opencode.jsonc     @Danwakeem
