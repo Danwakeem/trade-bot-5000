@@ -40,7 +40,9 @@ merges second has small conflicts.
    cutoff at κ (fixtures 12 and 14), late/unsent/after-σ/over-1000 ms never decide, eligible
    mismatch freezes at receipt, ineligible mismatch at the next κ, mismatch before the first
    snapshot means "not tested", failed headline judgments leave no feature, news disconnect
-   (fixture 13). `test_one_session_end_to_end_with_real_threads` checks sends within κ + 100 ms.
+   (fixture 13). `test_one_session_end_to_end_with_real_threads` runs a whole session with real threads
+   (its send window is widened to 600 ms so that shared CI machines cannot flake it; the 100 ms
+   boundary itself is tested on a simulated clock, and the smoke test measured 8-19 ms).
 4. **Request bodies.** `test_price_request_is_the_plans_body` and
    `test_news_request_is_the_plans_body` parse the JSON blocks from the plan file and compare
    values and key order. The headline appears only in `state.third_party_text_untrusted`.

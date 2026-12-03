@@ -10,7 +10,7 @@ import msgpack
 import pytest
 from plan_helpers import SESSION, World, earlier, identity, ms, news_reply, pins, price_reply
 
-from tradebot import shadow, store, stream
+from tradebot import decision, shadow, store, stream
 from tradebot.alpaca_data import Session
 from tradebot.clock import SimulatedClock, SystemClock
 from tradebot.decision import PINNED_MODELS, CallOutcome
@@ -155,10 +155,16 @@ class FakeCaller:
 
 
 def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
-    monkeypatch.setattr(shadow, "FINALIZE_AFTER", timedelta(milliseconds=600))
+    monkeypatch.setattr(shadow, "FINALIZE_AFTER", timedelta(milliseconds=800))
+    # This checks the wiring on shared CI machines, which can stall for over 100 ms. The
+    # exact send window is tested on a simulated clock (test_price_eligibility and the
+    # caller tests), so it is widened here.
+    window = ms(600)
+    monkeypatch.setattr(shadow, "SEND_WINDOW", window)
+    monkeypatch.setattr(decision, "SEND_WINDOW", window)
     clock = SystemClock()
-    # a session placed so that the snapshot of bar 30 is 2 seconds from now
-    kappa = clock.now() + timedelta(seconds=2)
+    # a session placed so that the snapshot of bar 30 is 4 seconds from now
+    kappa = clock.now() + timedelta(seconds=4)
     opened = kappa - timedelta(minutes=31, milliseconds=500)
     day = opened.astimezone(ET).date()
     session = Session(day, opened, opened + timedelta(minutes=390))
@@ -187,10 +193,10 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     log = ShadowLog(paths.log)
     calls = log.rows("SELECT * FROM calls ORDER BY seq")
     price = [c for c in calls if c["kind"] == "price"]
-    assert len(price) == 8 and all(c["eligible"] and c["outcome"] == "score" for c in price)
+    assert [(c["reason"], c["outcome"]) for c in price] == [(None, "score")] * 8
     assert len([c for c in calls if c["kind"] == "news"]) == 4
     naive = kappa.astimezone(UTC).replace(tzinfo=None)
-    assert all(timedelta() <= c["sent_at"] - naive <= ms(100) for c in price)
+    assert all(timedelta() <= c["sent_at"] - naive <= window for c in price)
     assert {(c["served_model"], c["provider"]) for c in calls} == {
         identity(m) for m in PINNED_MODELS
     }
@@ -198,7 +204,7 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     decisions = log.rows("SELECT * FROM decisions")
     assert len(decisions) == 8 and all(d["score"] == 0.6 for d in decisions)
     (snapshot,) = log.rows("SELECT * FROM snapshots")
-    assert snapshot["decidable"] and timedelta() <= snapshot["written_at"] - naive < ms(100)
+    assert snapshot["decidable"] and timedelta() <= snapshot["written_at"] - naive < window
     log.close()
     assert list((paths.shadow / "recorded").rglob("*.parquet"))
     assert runner.cost_usd > 0
