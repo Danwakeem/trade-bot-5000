@@ -112,6 +112,7 @@ expect_out "PASS  2 tests (default bash)" "clean branch"
 expect_out "N/A  3 lint and tests (/bin/bash 3.x)" "clean branch" # opt-in only
 expect_out "PASS  4 shellcheck" "clean branch"
 expect_out "PASS  5 contract-diff" "clean branch"
+expect_out "N/A  6 python (ruff, pytest)" "clean branch" # no Python project
 expect_out "base:       $(git rev-parse origin/main)" "header base"
 expect_out "head:       $(git rev-parse HEAD)" "header head"
 case $out in
@@ -196,6 +197,62 @@ expect_out "FAIL  4 shellcheck" "shellcheck missing"
 expect_out "install: brew install shellcheck" "shellcheck missing"
 expect_out "PASS  1 lint" "shellcheck missing"
 expect_clean "shellcheck missing"
+
+# The same PATH has no uv.
+echo '[project]' >pyproject.toml
+commit python
+before=$(git rev-parse HEAD)
+out=$(PATH=$TMP/bin "$BASH" scripts/ci-local 2>&1)
+code=$?
+expect_code 1 "uv missing"
+expect_out "FAIL  6 python (ruff, pytest)" "uv missing"
+expect_out "uv not found on PATH" "uv missing"
+
+# --- the Python step, with a stand-in uv ---
+# fake_uv STATUS: a 'uv' that records its arguments; its pytest run exits STATUS.
+fake_uv() {
+  mkdir -p "$TMP/uvbin"
+  printf '#!/usr/bin/env bash\necho "uv $*" >>"%s"\ncase $* in *pytest*) exit %s ;; esac\n' \
+    "$TMP/uv.log" "$1" >"$TMP/uvbin/uv"
+  chmod +x "$TMP/uvbin/uv"
+  : >"$TMP/uv.log"
+}
+run_with_fake_uv() {
+  before=$(git rev-parse HEAD)
+  out=$(PATH=$TMP/uvbin:$PATH "$BASH" scripts/ci-local 2>&1)
+  code=$?
+}
+python_repo() {
+  new_repo
+  echo '[project]' >pyproject.toml
+  commit python
+}
+
+python_repo
+fake_uv 0
+run_with_fake_uv
+expect_code 0 "python passes"
+expect_out "PASS  6 python (ruff, pytest)" "python passes"
+out=$(cat "$TMP/uv.log")
+expect_out "uv run --locked ruff check src tests" "python runs the linter"
+expect_out "uv run --locked pytest" "python runs the tests"
+
+python_repo
+fake_uv 1
+run_with_fake_uv
+expect_code 1 "failing pytest"
+expect_out "FAIL  6 python (ruff, pytest)" "failing pytest"
+expect_clean "failing pytest"
+
+# Python sources must not be skipped just because the project file is gone.
+new_repo
+mkdir tests
+echo 'x = 1' >tests/test_x.py
+commit orphan
+fake_uv 0
+run_with_fake_uv
+expect_code 1 "tests without pyproject"
+expect_out "FAIL  6 python (ruff, pytest)" "tests without pyproject"
 
 # --- --no-merge: which base the contract guard uses ---
 # A push run on a branch sees an edit made before the last commit, even after

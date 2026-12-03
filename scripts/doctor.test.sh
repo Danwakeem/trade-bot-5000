@@ -74,7 +74,7 @@ expect_out "PASS  github-app.pem (exists, -rw-------)" "all present"
 expect_no_out "$SENTINEL" "never prints credential contents"
 
 # --- each required tool, when missing, fails ---
-for t in git gh jq openssl curl shellcheck opencode; do
+for t in git gh jq openssl curl shellcheck opencode uv; do
   new_case
   rm "$BIN/$t"
   run
@@ -84,7 +84,7 @@ for t in git gh jq openssl curl shellcheck opencode; do
 done
 
 # --- tools needed later only warn ---
-for t in uv node pnpm opentunnel; do
+for t in node pnpm opentunnel; do
   new_case
   rm "$BIN/$t"
   run
