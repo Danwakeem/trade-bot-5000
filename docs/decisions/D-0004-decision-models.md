@@ -1,6 +1,6 @@
 # D-0004 Pinned panel of four decision models, no fallback
 
-Status: decided by the founder, 2026-12-02
+Status: decided by the founder, 2026-12-02; panel amended by D-0021
 
 ## Decision
 
