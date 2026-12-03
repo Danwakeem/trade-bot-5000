@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Install, check or remove the launchd jobs that run shadow mode on this Mac (T-0007).
+#
+#   scripts/shadow-schedule install   session job at 08:25 ET, after-close job at 16:25 ET, Mon-Fri
+#   scripts/shadow-schedule status    is each job loaded, and its last exit status
+#   scripts/shadow-schedule remove    unload and delete both jobs
+#
+# The runner itself refuses non-session days, a missing M0 and a low OpenRouter
+# balance, so a plain weekday schedule is safe. Logs: data/shadow/logs/DATE[-after].log.
+# Tests override LAUNCHCTL, TRADEBOT_TZ and HOME.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+agents=${HOME:?}/Library/LaunchAgents
+launchctl=${LAUNCHCTL:-launchctl}
+domain=gui/$(id -u)
+labels=(com.tradebot5000.shadow-session com.tradebot5000.after-close)
+
+die() {
+  echo "shadow-schedule: $*" >&2
+  exit 2
+}
+
+zone() {
+  if [ -n "${TRADEBOT_TZ:-}" ]; then
+    printf '%s\n' "$TRADEBOT_TZ"
+  else
+    readlink /etc/localtime | sed 's#.*/zoneinfo/##'
+  fi
+}
+
+# Hour offset to subtract from Eastern time to get local time.
+offset() {
+  case $(zone) in
+    America/New_York) echo 0 ;;
+    America/Chicago) echo 1 ;;
+    *) die "local time zone $(zone) is not America/New_York or America/Chicago; refusing to guess the conversion" ;;
+  esac
+}
+
+# plist LABEL HOUR MINUTE SUBCOMMAND LOGSUFFIX
+plist() {
+  local label=$1 hour=$2 minute=$3 sub=$4 suffix=$5 days='' d
+  for d in 1 2 3 4 5; do
+    days="$days    <dict><key>Weekday</key><integer>$d</integer><key>Hour</key><integer>$hour</integer><key>Minute</key><integer>$minute</integer></dict>
+"
+  done
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>mkdir -p data/shadow/logs &amp;&amp; PYTHONUNBUFFERED=1 exec scripts/shadow-session $sub &gt;&gt; "data/shadow/logs/\$(date +%F)$suffix.log" 2&gt;&amp;1</string>
+  </array>
+  <key>WorkingDirectory</key><string>$repo</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>$HOME</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <array>
+$days  </array>
+  <key>ProcessType</key><string>Standard</string>
+</dict>
+</plist>
+EOF
+}
+
+install() {
+  local off
+  off=$(offset)
+  mkdir -p "$agents"
+  plist "${labels[0]}" $((8 - off)) 25 run '' >"$agents/${labels[0]}.plist"
+  plist "${labels[1]}" $((16 - off)) 25 after-close -after >"$agents/${labels[1]}.plist"
+  local l
+  for l in "${labels[@]}"; do
+    "$launchctl" bootout "$domain/$l" >/dev/null 2>&1 || true
+    "$launchctl" bootstrap "$domain" "$agents/$l.plist" || die "could not load $l"
+  done
+  echo "installed: session 08:25 ET, after-close 16:25 ET, Mon-Fri (local zone $(zone))"
+}
+
+status() {
+  local l out
+  for l in "${labels[@]}"; do
+    if out=$("$launchctl" print "$domain/$l" 2>/dev/null); then
+      printf '%s: loaded, last exit %s\n' "$l" "$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*last exit code = //p' | head -1)"
+    else
+      printf '%s: not loaded\n' "$l"
+    fi
+  done
+}
+
+remove() {
+  local l
+  for l in "${labels[@]}"; do
+    "$launchctl" bootout "$domain/$l" >/dev/null 2>&1 || true
+    rm -f "$agents/$l.plist"
+  done
+  echo "removed"
+}
+
+case ${1-} in
+  install) install ;;
+  status) status ;;
+  remove) remove ;;
+  *)
+    sed -n '2,10s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+    ;;
+esac

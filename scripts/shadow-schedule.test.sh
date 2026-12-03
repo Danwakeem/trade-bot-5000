@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# Offline tests for shadow-schedule: fake launchctl, temporary HOME, no real jobs.
+# ok and bad always return 0, so `test && ok || bad` cannot run both.
+# shellcheck disable=SC2015
+set -u
+
+SCRIPT=$(cd "$(dirname "$0")" && pwd)/shadow-schedule
+SCRATCH=${TMPDIR:-/tmp}/trade-bot-5000/shadow-schedule-test
+mkdir -p "$SCRATCH" || exit 1
+TMP=$(mktemp -d "$SCRATCH/t.XXXXXX") || exit 1
+trap 'chmod -R u+rwx "$TMP"; rm -rf "$TMP"' EXIT
+
+passed=0
+failed=0
+ok() { passed=$((passed + 1)); }
+bad() {
+  failed=$((failed + 1))
+  echo "FAIL: $*"
+}
+has() { case $1 in *"$2"*) return 0 ;; *) return 1 ;; esac }
+
+# Fake launchctl: records calls; `print` succeeds only for loaded labels.
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/launchctl" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_LOG"
+case $1 in
+  bootstrap) basename "$3" .plist >>"$FAKE_LOADED" ;;
+  bootout) l=${2##*/}; grep -vx "$l" "$FAKE_LOADED" >"$FAKE_LOADED.n" 2>/dev/null; mv "$FAKE_LOADED.n" "$FAKE_LOADED" ;;
+  print) l=${2##*/}; grep -qx "$l" "$FAKE_LOADED" 2>/dev/null || exit 113; echo "	last exit code = 0" ;;
+esac
+EOF
+chmod +x "$TMP/bin/launchctl"
+
+run() { # run ZONE ARGS...
+  local zone=$1
+  shift
+  out=$(HOME="$TMP/home" LAUNCHCTL="$TMP/bin/launchctl" TRADEBOT_TZ="$zone" \
+    FAKE_LOG="$TMP/calls" FAKE_LOADED="$TMP/loaded" "$SCRIPT" "$@" 2>&1)
+  code=$?
+}
+: >"$TMP/loaded"
+A=$TMP/home/Library/LaunchAgents
+
+# Chicago: 07:25 and 15:25 local.
+run America/Chicago install
+[ "$code" -eq 0 ] && ok || bad "install exit $code: $out"
+s=$(cat "$A/com.tradebot5000.shadow-session.plist" 2>/dev/null)
+a=$(cat "$A/com.tradebot5000.after-close.plist" 2>/dev/null)
+has "$s" "<key>Hour</key><integer>7</integer><key>Minute</key><integer>25</integer>" && ok || bad "Chicago session time"
+has "$a" "<key>Hour</key><integer>15</integer><key>Minute</key><integer>25</integer>" && ok || bad "Chicago after-close time"
+[ "$(grep -c '<key>Weekday</key>' <<<"$s")" -eq 5 ] && ok || bad "five weekdays"
+has "$s$a" "KeepAlive" && bad "KeepAlive present" || ok
+has "$s$a" "RunAtLoad" && bad "RunAtLoad present" || ok
+has "$a" "shadow-session after-close" && ok || bad "after-close subcommand"
+has "$s" "<string>$(cd "$(dirname "$SCRIPT")/.." && pwd)</string>" && ok || bad "absolute working directory"
+if command -v plutil >/dev/null; then plutil -lint "$A"/*.plist >/dev/null && ok || bad "plist lint"; fi
+
+# Idempotent install, then status shows both loaded.
+run America/Chicago install
+[ "$code" -eq 0 ] && ok || bad "second install exit $code"
+[ "$(sort -u "$TMP/loaded" | wc -l | tr -d ' ')" -eq 2 ] && ok || bad "loaded twice"
+run America/Chicago status
+has "$out" "com.tradebot5000.shadow-session: loaded" && has "$out" "com.tradebot5000.after-close: loaded" && ok || bad "status: $out"
+
+# New York: 08:25 and 16:25 local.
+run America/New_York install
+s=$(cat "$A/com.tradebot5000.shadow-session.plist")
+has "$s" "<integer>8</integer><key>Minute</key><integer>25</integer>" && ok || bad "New York session time"
+
+# Unsupported zone refuses and writes nothing new.
+rm -f "$A"/*.plist
+run Europe/London install
+[ "$code" -eq 2 ] && ok || bad "unsupported zone exit $code"
+[ -z "$(ls -A "$A")" ] && ok || bad "unsupported zone wrote files"
+
+# Remove leaves nothing.
+run America/Chicago install
+run America/Chicago remove
+[ "$code" -eq 0 ] && ok || bad "remove exit $code"
+[ -z "$(ls -A "$A")" ] && ok || bad "plists left after remove"
+run America/Chicago status
+has "$out" "not loaded" && ok || bad "status after remove: $out"
+
+run America/Chicago bogus
+[ "$code" -eq 2 ] && ok || bad "unknown command exit $code"
+
+echo "shadow-schedule tests (bash $BASH_VERSION): $passed checks passed, $failed failed"
+[ "$failed" -eq 0 ]
