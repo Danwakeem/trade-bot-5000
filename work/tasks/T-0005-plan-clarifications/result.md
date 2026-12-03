@@ -105,6 +105,16 @@ Rule per item:
    - §1.7, §6.2 (dependency order), §7.6 (rule 3 and the evaluation paragraph) and C8.5 match.
    - Fixture 32 adds the after-seal case: an entry flushed after the seal is ignored by both readiness and the run, so the case is an outage and a session at 1,744 supported cases stays at 1,744.
 
+
+### Round 7 (after the sixth review failed)
+
+1. **Permanent seal failure:** after the last seal retry (one after each of the next 5 closes), a terminal "unsealable" record is written. The session is excluded for every strategy and still counts toward `D60`. Readiness evaluations move on in order and never wait on it again (§1.7, §7.6 rule 3, §6.2, C8.5).
+2. **Hash mismatch:** every readiness evaluation and the final run verify sealed-log hashes first.
+   - A mismatch at a readiness evaluation (before `S*`) excludes the session.
+   - At the final run, any mismatch in the fixed sample stops the run with "integrity failure", before anything is computed. There are no p-values and no strategy passes. The sample is never recomputed or re-chosen. A mismatch arising after `S*` is handled only by this rule.
+   - §7.6, §6.2, §1.7, §10 (report line) and C8.5 match.
+3. **Fixtures:** fixture 32 adds an unsealable session (excluded, counts toward `D60`, no waiting) and a hash mismatch (excluded if found at readiness; integrity failure if first found at the run).
+
 ## Acceptance criteria
 
 1. **One rule per item, other sections consistent.** Met: C1–C8 (C8 covers the ten T-0004 rows added by the executive in round 2). I grepped for every other statement of the same rule ("next snapshot", "any exit", "float64", replicate seeding) and pointed it at the rule: §0, §3.4 mismatch timing, the §4.1 freeze rule, step 1, step 3c, step 4, "Settled by this procedure", §1.5, §5.1, §5.3 and §6.1.
