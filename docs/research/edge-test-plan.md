@@ -22,7 +22,7 @@ EXEC_FEED  = RULE    # D-0023: sip if founder probe 4 succeeds, otherwise iex
 
 ### `EXEC_FEED` rule (D-0023)
 
-**Probe.** Founder probe 4 is the script `probe-quote-feeds`. It is drafted in `experiments/T-0001/probe-quote-feeds` with offline tests in `experiments/T-0001/probe-quote-feeds.test.sh`. Its intended home is `scripts/` (result.md explains why it isn't there yet). It downloads every quote page for AAPL on the pre-window session 2026-10-15 (13:30:00Z to 20:00:00Z), once with `feed=iex` and once with `feed=sip`.
+**Probe.** Founder probe 4 is the script `probe-quote-feeds`. It lives in `scripts/probe-quote-feeds`, with offline tests in `scripts/probe-quote-feeds.test.sh` that `ci-local` runs. It downloads every quote page for AAPL on the pre-window session 2026-10-15 (13:30:00Z to 20:00:00Z), once with `feed=iex` and once with `feed=sip`.
 
 **Success** requires all of the following, for **both** feeds:
 

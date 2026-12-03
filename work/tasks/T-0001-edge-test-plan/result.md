@@ -46,7 +46,7 @@ Revision 4 fixes round-3 findings R3-1 to R3-5. Findings 1 to 3 belonged to the 
   - The offline test covers 39 checks, all synthetic: non-numeric prices, missing fields, a non-200 page mid-stream, a malformed page, a missing page, a truncated session, a late start, an out-of-window timestamp, a repeated token, empty feeds, and a valid two-page case with no prices printed.
   - The news probe's inconclusive outcome now blocks M0 until it resolves to `yes` or `no`.
 
-**Where the probe script lives (needs the executive).** The architect role may only edit `docs/research/`, `experiments/` and task files, and my attempt to create `scripts/probe-quote-feeds` was denied. I did not work around that. The script and its test are in `experiments/T-0001/`. They resolve paths relative to their own directory, so `git mv experiments/T-0001/probe-quote-feeds* scripts/` makes them work unchanged, and `ci-local` will then run the test and shellcheck them automatically. Until then `ci-local` does not run them. I ran both by hand: 39 checks pass, and shellcheck is clean.
+**Where the probe script lives.** The architect role could not create files in `scripts/`, so the script and its test were drafted in `scripts/`; the executive moved them to `scripts/` in this PR, where `ci-local` runs the test and shellcheck.
 
 Confidence: high that each event now has one outcome under §4.1. Medium on the volume, timeline and cost assumptions.
 
@@ -65,8 +65,8 @@ Confidence: high that each event now has one outcome under §4.1. Medium on the 
 cd .worktrees/T-0001
 scripts/work-check lint
 scripts/ci-local
-bash experiments/T-0001/probe-quote-feeds.test.sh     # 39 checks, offline
-shellcheck experiments/T-0001/probe-quote-feeds experiments/T-0001/probe-quote-feeds.test.sh
+bash scripts/probe-quote-feeds.test.sh     # 39 checks, offline
+shellcheck scripts/probe-quote-feeds scripts/probe-quote-feeds.test.sh
 ```
 
 Step through Appendix A against §4.1 by hand. Recompute §8.4 and §7.7.
@@ -106,13 +106,12 @@ Use **paper** keys. Every probe prints only status codes, counts and timestamps,
    ```bash
    scripts/probe-quote-feeds; echo "exit=$?"
    ```
-   Until then, run `experiments/T-0001/probe-quote-feeds`. Exit 0 and `outcome: EXEC_FEED = sip` means `sip`; anything else means `iex`. Paste the three output lines and the outcome into D-0023, and the outcome into M0.
+   Run `scripts/probe-quote-feeds`. Exit 0 and `outcome: EXEC_FEED = sip` means `sip`; anything else means `iex`. Paste the three output lines and the outcome into D-0023, and the outcome into M0.
 5. **CAT rate (M2):** record the equity per-share CAT rate from https://files.alpaca.markets/disclosures/library/BrokFeeSched.pdf.
 6. **Publishing permission:** ask Alpaca in writing whether aggregate statistics (mean profit per trade in bps, trade counts, p-values, verdicts) from a personal paper-trading research project may be published, with no prices, quotes, timestamps or headlines.
 
 ## Limitations and follow-ups
 
-- **Executive:** move `experiments/T-0001/probe-quote-feeds` and its `.test.sh` into `scripts/`. This could go in this PR, by a role allowed to edit `scripts/`, or in a follow-up. Moving them adds them to ci-local and shellcheck.
 - Whether the Decisions API honors `provider.only` is unverified; the identity check catches it if not.
 - Identity checks cannot detect a model change that keeps the same `model` and `provider` strings.
 - B4-news may be biased in an unknown direction by the models' knowledge of pre-release news.

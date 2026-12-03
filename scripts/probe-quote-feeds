@@ -4,7 +4,6 @@
 # Alpaca's historical API, once with feed=iex and once with feed=sip, and checks
 # D-0023's success criterion for both feeds. Prints only HTTP status codes,
 # counts and first/last timestamps; never prices, keys or raw responses.
-# Intended home: scripts/probe-quote-feeds (drafted in experiments/T-0001/).
 set -u
 
 SYMBOL=AAPL
