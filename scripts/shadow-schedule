@@ -106,18 +106,24 @@ status() {
   done
 }
 
-loaded() { "$launchctl" print "$domain/$1" >/dev/null 2>&1; }
+# absent LABEL: true only when launchctl positively reports the service as not found
+# (exit 113, "Could not find service"). Any other failure is not proof of absence.
+absent() {
+  local rc=0
+  "$launchctl" print "$domain/$1" >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 113 ]
+}
 
-# Unload first; delete a plist only once its job is confirmed unloaded.
+# Delete a plist only when bootout succeeded or launchd positively reports the job
+# absent; otherwise keep it and fail.
 remove() {
   local l failed=0
   for l in "${labels[@]}"; do
-    "$launchctl" bootout "$domain/$l" >/dev/null 2>&1 || true
-    if loaded "$l"; then
-      echo "shadow-schedule: $l is still loaded; leaving $agents/$l.plist in place" >&2
-      failed=1
-    else
+    if "$launchctl" bootout "$domain/$l" >/dev/null 2>&1 || absent "$l"; then
       rm -f "$agents/$l.plist"
+    else
+      echo "shadow-schedule: could not confirm $l is unloaded; leaving $agents/$l.plist in place" >&2
+      failed=1
     fi
   done
   [ "$failed" -eq 0 ] || exit 1
