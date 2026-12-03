@@ -10,8 +10,8 @@ Shadow mode is built: a historical downloader, a live shadow runner, an after-se
 evaluation window was downloaded and no shadow snapshot was taken. The live IEX and news streams
 have therefore **not** been exercised on real symbols by this code (see Limitations).
 
-Round 2 (after the `fail` verdict) fixes the blocking findings; see "Changes after review".
-Where this file and that section differ, that section is current.
+Two review rounds failed it. "Round 3" below is current; where older sections differ from it,
+it governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
 
 Files, all under `src/tradebot/` unless noted:
 
@@ -28,6 +28,35 @@ Files, all under `src/tradebot/` unless noted:
 shared modules are kept above the new code because `engine.py` (T-0003's) still imports them.
 T-0003 also changes the panel line, `pyproject.toml`, `uv.lock` and `README.md`, so whichever PR
 merges second has small conflicts.
+
+## Round 3: fixes for the second verdict
+
+| Finding | Structural fix | Generated tests (`test_findings_round2.py`) |
+| --- | --- | --- |
+| 1. Branch did not merge | Merged `origin/main`; conflicts in `README.md`, `pyproject.toml`, `uv.lock`, `decision.py` resolved. | `ci-local` on the merge |
+| 2. Writes before M0 | Only `store.py`, `shadowlog.py` and `gate.py` open anything for writing, each through a `Permit`. The evaluation log cannot be opened without a valid M0. `ShadowLog.rows` accepts one SELECT only. A symlinked data root is refused. M0 field sets are exact and contradictions are refused (rules in `gate.py`). | AST scan of every non-harness module for write constructs, with the scan itself tested; 11 write statements against `rows`; every M0 field mutated and removed; contradiction cases |
+| 3. Key in a parse error | Parsing happens inside the scrubber; an argument containing a key is refused before parsing; a parse error never repeats what was typed; no abbreviations. | every subcommand, the key (and a fragment) in every position, output, file names and file bytes scanned |
+| 4a. Same-instant order across drains | `Inbox.drain` releases a receipt instant only once it is over, so all its items are handled together, by dispatch order. | every publish order x drain split |
+| 4b. Second implementation of rules | `simulator.ineligibility` and `simulator.commit_outage` (extracted from T-0003's methods) are the only eligibility and outage rules; the recorder, after-close job and simulator call them. | no other definition exists; recorder swept at κ, κ+100 ms, σ, 1,000 ms ±1 µs |
+| 4c. Classification | Probabilities are summed as exact decimals (`1 ± 0.01` means that); any field outside the documented envelope means no answer. | totals around 0.99 and 1.01; unknown fields |
+| 4d. Deadlines | The bot clock is never re-anchored, so latency and cutoffs are one monotonic timeline (wall offset is only logged). The watchdog starts before the send check, nothing runs between check and write, and a news send holds a lock that any status change needs. | clock steps; time passing in the old gap; freeze during a write |
+| 5. Sizes above int64 | Python `int` of any size, stored as exact text. One resource guard: a value of more than 1,000 digits is invalid. | 2^63−1, 2^63, 2^64+1, 2^70, through disk |
+| 6. Unreadable seal | A seal file must be fully readable and well-formed to be recorded; no execution download without a seal just read; each failure is a retry; `unsealable` after the fifth. `sample_day` also needs a complete download. | 12 unusable seals |
+
+**For the simulator:** `afterclose.sealed_written_at(log, paths, day)` returns `{(symbol, i):
+epoch ns | None}` from the sealed log only, and raises `SealError` without a matching seal.
+**A2** is implemented in `tests/test_sim_appendix.py` (no longer skipped).
+
+§3.3 has no second implementation to import: main's simulator takes already-classified answers.
+`decision.classify` is the only one, and calibration and replay should call it.
+
+**The envelope allowlist** (`id`, `model`, `provider`, `answers`, `annotations`, `usage`) comes from
+OpenRouter's schema page and the keys seen in real replies on 2026-12-03. If OpenRouter adds a
+field, every answer becomes `unknown_field_in_body` (no scores, visible in the counts) until
+the list is updated.
+
+Smoke on this code: 32 of 32 calls scored, price calls sent 4-13 ms after κ, $0.00038. A key-name
+probe cost $0.000087. Total reported spend: $0.0021. Tests: 1,277 passed, none skipped.
 
 ## Changes after review (round 2)
 
@@ -104,7 +133,7 @@ they differ (C8.5, C8.6 completion, C5 sizes):
 
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 765 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 1,277 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

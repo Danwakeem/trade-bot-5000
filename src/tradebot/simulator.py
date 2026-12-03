@@ -48,6 +48,49 @@ ACTIVE, FROZEN, NOT_TESTED = "active", "frozen", "not tested"
 FAILURE, MISMATCH, MATCH = "failure", "mismatch", "match"  # §3.3 classes
 
 CaseKey = tuple[date, int, str]  # session, bar index, symbol
+
+
+def ineligibility(
+    sent: int | None,
+    received: int | None,
+    *,
+    is_price: bool,
+    kappa: int | None = None,
+    sigma: int | None = None,
+    computed: bool = True,
+    dispatched: bool = True,
+) -> str | None:
+    """Step 1.1 (a)-(e): why a response is ineligible, or None. THE one implementation:
+    the shadow recorder and this simulator both call it. Times are integer nanoseconds."""
+    if is_price and not computed:
+        return "no_snapshot"
+    if is_price and not dispatched:
+        return "not_dispatched"
+    if sent is None:
+        return "unsent"
+    if is_price and sent < kappa:
+        return "sent_before_kappa"
+    if is_price and sent > kappa + SEND_LIMIT:
+        return "sent_late"
+    if received is None:
+        return "no_response"
+    # A receipt at exactly kappa precedes that timestamp's dispatch (step 1 before step 6).
+    if is_price and received <= kappa:
+        return "received_by_kappa"
+    if is_price and received > sigma:
+        return "after_sigma"
+    if received < sent:
+        return "received_before_sent"
+    if received - sent > LATENCY_LIMIT:
+        return "latency_over_1000ms"
+    return None
+
+
+def commit_outage(written_at: int | None, sigma: int) -> bool:
+    """Rule C8.5: no readable commit-return stamp before sigma. The one implementation."""
+    return written_at is None or written_at >= sigma
+
+
 # A position is found by its account and index: the object itself is replaced on change.
 Ref = tuple["Account", int]
 
@@ -434,7 +477,7 @@ class Simulator:
         if self.replay:
             return False
         sigma = self._by_date[case.session].sigma(case.i)
-        return not case.computed or case.written_at is None or case.written_at >= sigma
+        return not case.computed or commit_outage(case.written_at, sigma)
 
     def account(self, copy: str, strategy: str, day: date) -> Account:
         return self.accounts.setdefault((copy, strategy, day), Account())
@@ -482,22 +525,21 @@ class Simulator:
             self._receive(x, answer)
 
     def _eligible(self, answer: Answer) -> bool:
-        """Step 1.1 (a)-(e). A receipt at exactly kappa precedes that timestamp's dispatch
-        (step 1 before step 6), so it is ineligible; one at exactly sigma is eligible.
-        """
-        if not 0 <= answer.received - answer.sent <= LATENCY_LIMIT:
-            return False
+        """Step 1.1 (a)-(e), through `ineligibility`."""
         if not answer.is_price:
-            return True
+            return ineligibility(answer.sent, answer.received, is_price=False) is None
         if (answer.case, answer.model, answer.variant) not in self._calls:
             return False  # (a), (b): no such call was dispatched
         day, i, _ = answer.case
         session = self._by_date[day]
-        kappa = session.kappa(i)
-        return (
-            kappa <= answer.sent <= kappa + SEND_LIMIT
-            and kappa < answer.received <= session.sigma(i)
+        why = ineligibility(
+            answer.sent,
+            answer.received,
+            is_price=True,
+            kappa=session.kappa(i),
+            sigma=session.sigma(i),
         )
+        return why is None
 
     def _receive(self, x: int, answer: Answer) -> None:
         eligible = self._eligible(answer)  # decided first, never changed by the class

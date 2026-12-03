@@ -40,11 +40,13 @@ def quiet_libraries() -> None:
 
 
 class Inbox:
-    """Everything that arrives, in order, with its receipt time.
+    """Everything that arrives, with its receipt time.
 
-    The stamp is taken under the lock, so once `drain` has run at time T, nothing stamped
-    at or before T can still appear: a snapshot cannot miss data that was received.
-    Call results are stamped and put under the same `lock` by the caller.
+    The stamp is taken under the lock, and `drain` hands out only instants that are OVER
+    (stamp strictly before now): so every item of one receipt time is handed out together,
+    and can be ordered by dispatch order (plan step 1), and once `drain` has run after
+    time T nothing stamped at or before T can still appear. Call results are stamped and
+    put under the same `lock` by the caller.
     """
 
     def __init__(self, clock: Clock):
@@ -58,12 +60,15 @@ class Inbox:
             self._items.append((at or self._clock.now(), kind, source, payload))
             self._ready.notify()
 
-    def drain(self, wait_s: float = 0) -> list[tuple]:
+    def drain(self, wait_s: float = 0, everything: bool = False) -> list[tuple]:
+        """`everything` is for the end of a run, when nothing more can arrive."""
         with self._ready:
-            if not self._items and wait_s > 0:
-                self._ready.wait(wait_s)
-            items, self._items = self._items, []
-        return items
+            if wait_s > 0:
+                self._ready.wait(wait_s if not self._items else min(wait_s, 0.001))
+            now = self._clock.now()
+            ready = [x for x in self._items if everything or x[0] < now]
+            self._items = [] if everything else [x for x in self._items if x[0] >= now]
+        return ready
 
 
 class _NoRedirect(websockets.connect):

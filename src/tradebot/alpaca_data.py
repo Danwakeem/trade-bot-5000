@@ -114,18 +114,20 @@ def decimal_field(value) -> Decimal:
     raise ValueError("not an exact finite decimal")
 
 
-MAX_SIZE = 2**63 - 1  # what the int64 column holds
+MAX_SIZE_DIGITS = 1000  # a resource guard only: int("1e999999999") would exhaust memory
 
 
 def size_field(value) -> int | None:
     """A quote size or bar volume, by VALUE: a finite integer >= 0 (`125`, `125.0`,
-    `1.25e2`) becomes an int. Anything else returns None, which invalidates that record
-    only (plan §0); the run goes on. THE ONE PLACE for this rule."""
+    `1.25e2`) becomes a Python int, however large. Anything else returns None, which
+    invalidates that record only (plan §0). THE ONE PLACE for this rule."""
     if type(value) is int:
-        value = Decimal(value)
-    if not isinstance(value, Decimal) or not value.is_finite() or not 0 <= value <= MAX_SIZE:
+        return value if value >= 0 else None
+    if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         return None
-    return int(value) if value == value.to_integral_value() else None
+    if value.adjusted() >= MAX_SIZE_DIGITS or value != value.to_integral_value():
+        return None
+    return int(value)
 
 
 def _exact_json(response, **_) -> None:

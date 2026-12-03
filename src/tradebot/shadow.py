@@ -96,6 +96,7 @@ class Dispatcher:
                 "result", job.kind, (job, outcome), at=outcome.received_at
             ),
             lock=self._inbox.lock,
+            sending=runner.send_lock(job),
         )
 
     def warm(self) -> None:
@@ -180,8 +181,8 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
     while pending:
         when, action = pending[0]
         wait = (when - clock.now()).total_seconds()
-        if wait > 0:
-            process(runner, inbox.drain(min(wait, 0.2)))
+        if wait >= 0:  # `when` itself must be over before the action
+            process(runner, inbox.drain(min(max(wait, 0.001), 0.2)))
             continue
         items = inbox.drain()
         process(runner, [x for x in items if x[0] <= when])
@@ -190,25 +191,14 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
         pending.popleft()
 
 
-def resync(runner: SessionRunner, clock: Clock) -> None:
-    """Take in a wall-clock correction, only between snapshots."""
-    if hasattr(clock, "resync"):
-        moved = clock.resync() / timedelta(milliseconds=1)
-        if abs(moved) >= 1:
-            runner.event("clock_resync_ms", f"{moved:.1f}")
-
-
 def bar_events(
     session: Session,
     bars: Sequence[int],
     runner: SessionRunner,
     dispatcher,
     flush: Callable[[], None],
-    clock: Clock,
 ) -> list[tuple]:
     events = []
-    if bars:
-        events.append((session.kappa(bars[0]) - WARM_BEFORE, lambda: resync(runner, clock)))
     for i in bars:
         events.append((session.kappa(i) - WARM_BEFORE, dispatcher.warm))
         events.append(
@@ -220,7 +210,6 @@ def bar_events(
         def after(i=i):
             runner.finalize(i)
             flush()
-            resync(runner, clock)
 
         events.append((session.kappa(i) + FINALIZE_AFTER, after))
     return events
@@ -271,7 +260,7 @@ def earlier_volumes(paths: Paths, sessions: list[Session], symbols: Sequence[str
             for ts_ns, volume in rows:
                 i = (ts_ns - open_ns) // 60_000_000_000
                 if 0 <= i < 390:
-                    volumes[i] = float(volume)  # a feature input (C5)
+                    volumes[i] = float(int(volume))  # a feature input (C5)
             if volumes:  # "sessions with IEX data"
                 out[symbol].append(volumes)
     return out
@@ -384,6 +373,9 @@ def run_session(
             dispatcher.start_news(runner)
 
         def check_clock() -> None:
+            if hasattr(clock, "wall_offset"):
+                moved = clock.wall_offset() / timedelta(milliseconds=1)
+                runner.event("wall_minus_bot_clock_ms", f"{moved:.1f}")
             threading.Thread(
                 target=lambda: inbox.put("ntp", "bot", stream.sntp_offset_ms()), daemon=True
             ).start()
@@ -393,7 +385,7 @@ def run_session(
         if len(due) < len(bars):
             runner.event("snapshots_missed_before_start", str(len(bars) - len(due)))
         events, stop_streams = start_streams(inbox, runner)
-        events += bar_events(session, due, runner, dispatcher, flusher, clock)
+        events += bar_events(session, due, runner, dispatcher, flusher)
         end = end or session.close + timedelta(seconds=5)
         if not permit.smoke:
             at = now
@@ -410,7 +402,7 @@ def run_session(
             dispatcher.stop()
         if runner:
             runner.close()
-            process(runner, inbox.drain())
+            process(runner, inbox.drain(everything=True))
             runner.join_commits()
             for i in bars:
                 runner.finalize(i)
@@ -548,7 +540,7 @@ def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[
     for ts_ns, o, h, low, c, v, vw in store.read_columns(unit.path(paths), columns):
         message = {"T": "b", "S": symbol, "t": _rfc3339(ts_ns)}
         prices = map(Decimal, (o, h, low, c, vw))
-        message |= dict(zip(("o", "h", "l", "c", "vw"), prices, strict=True)) | {"v": v}
+        message |= dict(zip(("o", "h", "l", "c", "vw"), prices, strict=True)) | {"v": int(v)}
         received = _instant(ts_ns) + timedelta(seconds=60.2)
         if received <= session.kappa(bars[-1]):
             messages.append((received, "stocks", message))
@@ -563,7 +555,12 @@ def replay_messages(paths: Paths, session: Session, symbol: str, bars: Sequence[
     )
     for ts_ns, bid, ask, bid_size, ask_size in rows:
         message = {"T": "q", "S": symbol, "t": _rfc3339(ts_ns)}
-        message |= {"bp": Decimal(bid), "ap": Decimal(ask), "bs": bid_size, "as": ask_size}
+        message |= {
+            "bp": Decimal(bid),
+            "ap": Decimal(ask),
+            "bs": int(bid_size),
+            "as": int(ask_size),
+        }
         messages.append((_instant(ts_ns) + timedelta(milliseconds=50), "stocks", message))
     messages.append((session.news_connect, "news", {"T": "subscription"}))
     at = session.kappa(bars[0]) - timedelta(seconds=15)
@@ -711,7 +708,7 @@ def cmd_smoke(args) -> int:
     # Each smoke run starts afresh (open_paths has checked these are not links into the
     # evaluation data): otherwise headlines judged last time would not be sent again.
     for stale in (paths.shadow / "model_status.json", paths.log):
-        stale.unlink(missing_ok=True)
+        store.discard(permit, stale)
     runner = run_session(
         permit, session, calendar, earlier, key, clock, bars, symbols,
         replay_streams(messages), end=session.kappa(bars[-1]) + FINALIZE_AFTER + timedelta(
@@ -727,8 +724,15 @@ def default_data() -> Path:
     return Path(os.environ.get("TRADEBOT_DATA") or Path(__file__).parents[2] / "data")
 
 
+class _Parser(argparse.ArgumentParser):
+    """A parse error never repeats what was typed: it could be a key."""
+
+    def error(self, message: str):
+        self.exit(2, f"{self.prog}: invalid arguments (see --help)\n")
+
+
 def parser() -> argparse.ArgumentParser:
-    out = argparse.ArgumentParser(prog="shadow-session", description=__doc__)
+    out = _Parser(prog="shadow-session", description=__doc__, allow_abbrev=False)
     out.add_argument("--data", type=Path, default=default_data(), help="data directory")
     commands = out.add_subparsers(dest="command", required=True)
     commands.add_parser("run", help="record today's regular session in shadow mode")
@@ -753,11 +757,15 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
-    args.data = args.data.expanduser()
-    with redact.guard():  # everything printed or logged from here is scrubbed
+    argv = sys.argv[1:] if argv is None else argv
+    with redact.guard():  # everything printed or logged from here is scrubbed, parsing too
         logging.basicConfig(level=logging.WARNING, force=True, stream=sys.stderr)
         try:
+            if any(redact.scrub(a) != a for a in argv):
+                print("shadow-session: refused: never pass a key as an argument", file=sys.stderr)
+                return 2
+            args = parser().parse_args(argv)
+            args.data = args.data.expanduser()
             return _dispatch_command(args)
         finally:
             logging.basicConfig(force=True, stream=sys.__stderr__)

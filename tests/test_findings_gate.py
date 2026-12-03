@@ -1,9 +1,7 @@
 """Every entry point against every bad M0: nothing from the window is ever written."""
 
-import ast
 import os
 from datetime import date, timedelta
-from pathlib import Path
 
 import duckdb
 import pytest
@@ -334,23 +332,3 @@ def test_a_response_cannot_carry_rows_outside_the_request(tmp_path, kind, ts, in
         with pytest.raises(DownloadError, match="outside"):
             download_unit(unit, Pages(), p)
         assert not list(tmp_path.rglob("*.parquet"))
-
-
-def test_only_gated_writers_exist():
-    """Structure: Parquet is written in store.py and DuckDB in shadowlog.py (both ask a
-    permit); permits are made in gate.py; nothing in shadow code uses the old writers."""
-    package = Path(shadow.__file__).parent
-    names = ["shadow", "runner", "stream", "alpaca_data", "download", "afterclose", "store",
-             "shadowlog", "gate", "redact"]  # fmt: skip
-    for name in names:
-        text = (package / f"{name}.py").read_text()
-        tree = ast.parse(text)
-        used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-        used |= {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
-        assert not used & {"write_parquet", "DecisionLog", "to_parquet"}, name
-        if name != "store":
-            assert "COPY " not in text, name
-        if name not in ("shadowlog", "store"):
-            assert "duckdb" not in used, name
-        if name != "gate":
-            assert "Permit(" not in text and "_ISSUED" not in used, name

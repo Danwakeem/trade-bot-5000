@@ -17,6 +17,7 @@ from plan_helpers import (
     NEXT_SESSION,
     SESSION,
     World,
+    eligible,
     identity,
     ms,
     news_reply,
@@ -35,7 +36,7 @@ from tradebot.alpaca_data import (
     size_field,
 )
 from tradebot.clock import SteadyClock
-from tradebot.decision import classify, eligible
+from tradebot.decision import classify
 from tradebot.download import Unit, download, download_unit
 from tradebot.gate import authorize
 from tradebot.shadowlog import ShadowLog
@@ -178,19 +179,13 @@ def test_a_wall_clock_step_cannot_move_the_cutoff():
     mono = [0]
     clock = SteadyClock(lambda: wall[0], lambda: mono[0])
     start = clock.now()
-    mono[0] += 10_000_000  # 10 ms of real time
-    wall[0] = start - timedelta(milliseconds=10)  # the wall clock steps back
-    assert clock.now() == start + ms(10)
-    wall[0] = start + timedelta(hours=1)  # or forward
-    assert clock.now() == start + ms(10)
-    wall[0] = start - timedelta(seconds=5)
-    assert clock.resync() < -timedelta(seconds=4)
-    assert clock.now() >= start + ms(10)  # never backwards, even after taking it in
-    previous = clock.now()
-    for _ in range(3):
-        mono[0] += 1_000_000
-        assert clock.now() >= previous
-        previous = clock.now()
+    for step in (-timedelta(milliseconds=195), timedelta(hours=1), -timedelta(seconds=5)):
+        wall[0] = start + step  # the wall clock steps; real time has not passed
+        assert clock.now() == start
+        assert clock.wall_offset() == step
+    mono[0] += 1_001_000_000
+    assert clock.now() - start == ms(1001)  # exactly the real time, whatever the wall did
+    assert not hasattr(clock, "resync")
 
 
 # --- ordering, identity and C3 ---------------------------------------------------------
@@ -431,9 +426,11 @@ def test_a_committed_entry_survives_a_killed_process(tmp_path, die_before_entry)
 # --- C5: sizes by value; a bad one invalidates that record only -------------------------
 
 GOOD_SIZES = [("125", 125), ("125.0", 125), ("1.25e2", 125), ("0", 0), ("-0.0", 0),
-              ("9007199254740993", 2**53 + 1), ("9007199254740993.0", 2**53 + 1)]  # fmt: skip
+              ("9007199254740993", 2**53 + 1), ("9007199254740993.0", 2**53 + 1),
+              (str(2**63 - 1), 2**63 - 1), (str(2**63), 2**63), (str(2**64 + 1), 2**64 + 1),
+              (f"{2**70}.0", 2**70), ("1e30", 10**30)]  # fmt: skip
 BAD_SIZES = ["1.5", "-1", "1.0000000000000000000001", "NaN", "Infinity", '"100"', "true",
-             "null", "1e30", "1e999999999"]  # fmt: skip
+             "null", "1e999999999"]  # fmt: skip
 
 
 def size_frame(field, text):
@@ -474,7 +471,7 @@ def test_a_bad_size_in_history_drops_that_record_and_goes_on(tmp_path, text):
     arm = authorize(tmp_path, smoke=False)
     unit = Unit("quotes", "iex", "AAPL", date(2026, 10, 15))
     assert download([unit], Pages(), arm, report=str)["downloaded"] == 1
-    assert store.read_columns(unit.path(arm.paths), "bid_size, seq") == [(2, 1)]
+    assert store.read_columns(unit.path(arm.paths), "bid_size, seq") == [("2", 1)]
     assert json.loads(unit.sidecar(arm.paths).read_text())["invalid_records"] == 1
 
 
@@ -518,7 +515,7 @@ def test_a_price_call_is_sent_only_from_kappa_to_kappa_plus_100ms(tmp_path):
 # --- C5: exact decimals, from the API's text to disk ------------------------------------
 
 A, B_ = "100.123456789012345678", "100.123456789012345679"  # equal as float64
-SIZE = "9007199254740993"  # 2**53 + 1
+SIZE = str(2**63 + 1)  # beyond int64
 
 
 def test_historical_pages_keep_every_digit(tmp_path, monkeypatch):
@@ -545,7 +542,7 @@ def test_historical_pages_keep_every_digit(tmp_path, monkeypatch):
     unit = Unit("quotes", "iex", "AAPL", date(2026, 10, 15))
     assert download_unit(unit, source, arm) == 1
     stored = store.read_columns(unit.path(arm.paths), "bid, ask, bid_size, valid")
-    assert stored == [(A, B_, int(SIZE), True)]
+    assert stored == [(A, B_, SIZE, True)]
     assert Decimal(stored[0][0]) < Decimal(stored[0][1])
 
 
@@ -570,15 +567,15 @@ def test_live_frames_keep_every_digit_into_the_log_and_the_recording(tmp_path, b
     (quote,) = [
         r
         for path in (folder / "quotes").glob("*.parquet")
-        for r in store.read_columns(path, "bid, ask, bid_size, valid", f"bid_size = {SIZE}")
+        for r in store.read_columns(path, "bid, ask, bid_size, valid", f"bid_size = '{SIZE}'")
     ]
-    assert quote == (bid, ask, int(SIZE), valid)
+    assert quote == (bid, ask, SIZE, valid)
     bars = [
         r
         for path in (folder / "bars").glob("*.parquet")
-        for r in store.read_columns(path, "high, close, volume", f"volume = {SIZE}")
+        for r in store.read_columns(path, "high, close, volume", f"volume = '{SIZE}'")
     ]
-    assert bars == [(B_, B_, int(SIZE))]
+    assert bars == [(B_, B_, SIZE)]
     row = world.rows("snapshots")[0]
     if valid and Decimal(ask) > Decimal(bid):
         assert (row["bid"], row["ask"]) == (bid, ask)

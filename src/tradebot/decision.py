@@ -33,6 +33,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal, localcontext
 from typing import Protocol
 
 from tradebot.clock import Clock, elapsed_ms
@@ -384,7 +385,6 @@ class OpenRouterClient:
 
 # --- The edge test (edge-test plan §3.3, §3.4, §4.1 step 1, §8.4) --------------------
 
-SEND_WINDOW = timedelta(milliseconds=100)  # a price call must be sent by kappa + 100 ms
 KEY_PATH = "/api/v1/key"
 SESSION_ESTIMATE_USD = {"full": 0.33386, "half": 0.16538}  # plan §8.4
 
@@ -404,6 +404,8 @@ class Classified:
 
 
 def _number(value) -> bool:
+    if isinstance(value, Decimal):
+        return value.is_finite()
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
@@ -428,8 +430,11 @@ def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
         return None
     if not all(_probability(raw[k]) for k in options):
         return None
-    if abs(sum(raw.values()) - 1) > 0.01 + 1e-9:
-        return None
+    # Exact decimals from the text, so "1 +- 0.01" means exactly that.
+    with localcontext() as context:
+        context.prec = 100
+        if abs(sum(Decimal(raw[k]) for k in options) - 1) > Decimal("0.01"):
+            return None
     if not isinstance(choice, str) or choice not in raw or raw[choice] != max(raw.values()):
         return None
     return {k: float(raw[k]) for k in options}
@@ -461,11 +466,18 @@ def _usage(data: dict) -> dict:
     if not isinstance(usage, dict):
         return {}
     keys = ("input_tokens", "output_tokens", "cost")
-    return {k: usage[k] for k in keys if _number(usage.get(k))}
+    return {
+        k: float(usage[k]) if isinstance(usage[k], Decimal) else usage[k]
+        for k in keys
+        if _number(usage.get(k))
+    }
 
 
 # A body that says something went wrong is not a success, whatever else it holds.
 _ERROR_FIELDS = ("error", "errors", "refusal")
+# The documented response envelope (decisions-schema, and the keys seen in real replies).
+# The API is alpha: a field outside it means a shape we do not understand, so no answer.
+_ENVELOPE = {"id", "model", "provider", "answers", "annotations", "usage"}
 
 
 def classify(
@@ -485,8 +497,8 @@ def classify(
     if len(body) > MAX_BODY:
         return Classified("failure", "unparsable_body")
     try:
-        data = json.loads(body, object_pairs_hook=_unique_keys)
-    except (ValueError, RecursionError, _Unusable):
+        data = json.loads(body, object_pairs_hook=_unique_keys, parse_float=Decimal)
+    except (ValueError, ArithmeticError, RecursionError, _Unusable):
         return Classified("failure", "unparsable_body")
     if not isinstance(data, dict):
         return Classified("failure", "unparsable_body")
@@ -504,46 +516,13 @@ def classify(
         return Classified("mismatch", "identity_mismatch", **common)
     if any(name in data for name in _ERROR_FIELDS):
         return Classified("match", "error_in_body", **common)
+    if not set(data) <= _ENVELOPE:
+        return Classified("match", "unknown_field_in_body", **common)
     answers = data.get("answers")
     parse = _price_answer if kind == "price" else _news_answer
     answer = parse(answers) if isinstance(answers, dict) else None
     reason = None if answer is not None else "invalid_answer"
     return Classified("match", reason, answer=answer, **common)
-
-
-def eligible(
-    kappa: datetime | None,
-    sigma: datetime | None,
-    sent_at: datetime | None,
-    received_at: datetime | None,
-    computed: bool = True,
-    dispatched: bool = True,
-) -> tuple[bool, str | None]:
-    """Plan v1.1 §4.1 step 1.1. A price response needs its case's snapshot computed at
-    kappa, a dispatched call, `kappa <= e <= kappa + 100 ms`, `kappa < r <= sigma`, and
-    `e <= r <= e + 1,000 ms`. News calls pass `kappa=None, sigma=None`."""
-    price = kappa is not None
-    if price and not computed:
-        return False, "no_snapshot"
-    if price and not dispatched:
-        return False, "not_dispatched"
-    if sent_at is None:
-        return False, "unsent"
-    if price and sent_at < kappa:
-        return False, "sent_before_kappa"
-    if price and sent_at > kappa + SEND_WINDOW:
-        return False, "sent_late"
-    if received_at is None:
-        return False, "no_response"
-    if price and received_at <= kappa:
-        return False, "received_by_kappa"
-    if price and received_at > sigma:
-        return False, "after_sigma"
-    if received_at < sent_at:
-        return False, "received_before_sent"
-    if received_at - sent_at > timedelta(milliseconds=TIMEOUT_MS):
-        return False, "latency_over_1000ms"
-    return True, None
 
 
 def choose_pin(pairs: list[tuple[str, str]], model: str) -> tuple[str, str]:
@@ -656,13 +635,15 @@ class PersistentCaller:
         may_send: Callable[[datetime], str | None] | None = None,
         publish: Callable[["CallOutcome"], None] | None = None,
         lock: AbstractContextManager | None = None,
+        sending: AbstractContextManager | None = None,
     ) -> CallOutcome:
         """POST once.
 
         `may_send(e)` is asked at the send instant and returns why not to send, if not.
         The receipt time is read and the outcome published while holding `lock`, so that
         publication order is receipt order. A body not complete within 1,000 ms of `e` is
-        a timeout and is discarded unread (plan v1.1 C8.9).
+        a timeout and is discarded unread (plan v1.1 C8.9). `sending` is held from the check
+        until the request is written, so what the check saw cannot change in between.
         """
         lock = lock or nullcontext()
 
@@ -686,15 +667,17 @@ class PersistentCaller:
                 "Authorization": f"Bearer {self._key}",
                 "Content-Type": "application/json",
             }
-            now = self._clock.now()
-            refusal = may_send(now) if may_send else None
-            if refusal:
-                return unsent(refusal)
-            sent_at = now
             watchdog = threading.Timer((TIMEOUT_MS + 1) / 1000, _shutdown, [sock])
             watchdog.daemon = True
             watchdog.start()
-            self._connection.request("POST", PATH, body=body, headers=headers)
+            with sending or nullcontext():
+                now = self._clock.now()
+                refusal = may_send(now) if may_send else None
+                if not refusal:
+                    sent_at = now
+                    self._connection.request("POST", PATH, body=body, headers=headers)
+            if refusal:
+                return unsent(refusal)
             response = self._connection.getresponse()
             data = response.read(MAX_BODY + 1)
             if len(data) > MAX_BODY or not response.isclosed():

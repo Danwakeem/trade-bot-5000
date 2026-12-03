@@ -96,7 +96,7 @@ scripts/shadow-session smoke --smoke          # tiny live check on pre-window da
 
 - Every command runs through `scripts/with-keys`, and under `caffeinate` on macOS so the Mac does not idle-sleep. Keep it on power with the lid open. Nothing installs a schedule.
 - **The M0 gate.** `run` and `after-close` refuse to start without a valid `data/manifest/M0.json` (written by a later task; format in `src/tradebot/gate.py`). It must be a plain file there, not a link. `download` refuses any date from 2026-11-17 without it. Every writer asks the same gate.
-- Prices, sizes and volumes are exact decimals: parsed from the API's JSON text and stored as text, never through float.
+- Prices are exact decimals and sizes and volumes Python integers: parsed from the API's JSON text and stored as text, never through float.
 - `run` also refuses a day that is not a regular session, a session that has closed, and an OpenRouter key without enough of its limit left for the session.
 - `smoke` replays a pre-window day (default 2026-10-15) with assumed receipt times, calls the real models and checks the stream code against Alpaca's test stream. `--smoke` never unlocks window dates.
 

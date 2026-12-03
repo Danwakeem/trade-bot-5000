@@ -19,8 +19,8 @@ from plan_helpers import (
     price_reply,
 )
 
-from tradebot import decision, shadow, store, stream
 from tradebot import runner as runner_module
+from tradebot import shadow, simulator, store, stream
 from tradebot.alpaca_data import Session
 from tradebot.clock import SimulatedClock, SteadyClock
 from tradebot.decision import PINNED_MODELS, CallOutcome
@@ -92,7 +92,7 @@ def test_the_recording_stream_stamps_every_frame_and_the_closed_socket():
     run = Run()
     client._ws = Socket(run)
     asyncio.run(client._consume(run))
-    items = inbox.drain()
+    items = inbox.drain(everything=True)
     assert [(kind, payload) for _, kind, _, payload in items] == [
         ("frame", b"a"), ("frame", b"b"), ("lost", None),
     ]  # fmt: skip
@@ -117,16 +117,17 @@ def test_the_driver_processes_what_was_received_before_a_snapshot_time(tmp_path)
             seen.append(("data", detail))
 
     class Inbox(stream.Inbox):
-        def drain(self, wait_s=0):
+        def drain(self, wait_s=0, everything=False):
             clock.advance(wait_s * 1000)
-            return super().drain(0)
+            return super().drain(0, everything)
 
     inbox = Inbox(clock)
     when = SESSION.open + timedelta(seconds=1)
     inbox.put("ntp", "bot", "before", at=when)
     inbox.put("ntp", "bot", "after", at=when + ms(1))
-    shadow.drive([(when, lambda: seen.append(("action", clock.now())))], Runner(), inbox, clock)
-    assert [s[0] for s in seen] in (["data", "action", "data"], ["data", "data", "action"])
+    events = [(when, lambda: seen.append(("action", clock.now()))), (when + ms(10), lambda: None)]
+    shadow.drive(events, Runner(), inbox, clock)
+    assert [s[0] for s in seen] == ["data", "action", "data"]
     assert seen[0][1] == "before"
 
 
@@ -159,7 +160,7 @@ class FakeCaller:
     def close(self):
         pass
 
-    def call(self, body, may_send=None, publish=None, lock=None):
+    def call(self, body, may_send=None, publish=None, lock=None, sending=None):
         sent = self.clock.now()
         refusal = may_send(sent) if may_send else None
         if refusal:
@@ -179,8 +180,8 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     # This checks the wiring on shared CI machines, which can stall for over 100 ms. The
     # exact send window is swept on a simulated clock (test_findings), so it is widened.
     window = ms(600)
-    monkeypatch.setattr(runner_module, "SEND_WINDOW", window)
-    monkeypatch.setattr(decision, "SEND_WINDOW", window)
+    monkeypatch.setattr(runner_module, "SEND_LIMIT", 600_000_000)
+    monkeypatch.setattr(simulator, "SEND_LIMIT", 600_000_000)
     clock = SteadyClock()
     # a session placed so that the snapshot of bar 30 is 4 seconds from now
     kappa = clock.now() + timedelta(seconds=4)
@@ -250,13 +251,19 @@ def test_replayed_receipt_times_cut_at_the_last_snapshot(tmp_path):
 
 def test_one_failing_step_does_not_end_the_session(tmp_path, capsys):
     world = World(tmp_path)
-    inbox = stream.Inbox(world.clock)
+
+    class Inbox(stream.Inbox):
+        def drain(self, wait_s=0, everything=False):
+            world.clock.advance(wait_s * 1000)
+            return super().drain(0, everything)
+
     ran = []
 
     def broken():
         raise RuntimeError("secret text")
 
     now = world.clock.now()
+    inbox = Inbox(world.clock)
     shadow.drive([(now, broken), (now, lambda: ran.append(1))], world.runner, inbox, world.clock)
     assert ran == [1] and world.runner.counts["internal_error:RuntimeError"] == 1
     assert "secret text" not in capsys.readouterr().err

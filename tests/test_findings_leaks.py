@@ -135,7 +135,7 @@ def test_the_real_alpaca_stream_loop_never_prints_server_text(
         asyncio.run(run())
     captured = capfd.readouterr()
     clean(caplog.text + captured.out + captured.err)
-    items = inbox.drain()
+    items = inbox.drain(everything=True)
     clean(repr([i for i in items if i[1] != "frame"]))
     assert sockets
     # the key was only ever sent in the auth message

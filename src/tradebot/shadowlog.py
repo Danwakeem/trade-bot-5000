@@ -20,7 +20,7 @@ from decimal import Decimal
 import duckdb
 
 from tradebot import redact
-from tradebot.gate import Permit
+from tradebot.gate import GateError, Permit
 from tradebot.market import DUCKDB_CONFIG
 
 _T, _S, _I, _F, _B = "TIMESTAMP", "VARCHAR", "BIGINT", "DOUBLE", "BOOLEAN"
@@ -72,6 +72,8 @@ class ShadowLog:
     evaluation snapshot without M0."""
 
     def __init__(self, permit: Permit):
+        if not permit.smoke:
+            permit.require_m0()  # the evaluation log is not written without M0
         self._permit = permit
         permit.require_path(permit.paths.log)
         self._db = duckdb.connect(str(permit.paths.log), config=DUCKDB_CONFIG)
@@ -108,6 +110,10 @@ class ShadowLog:
         return other
 
     def rows(self, sql: str, parameters: list | None = None) -> list[dict]:
+        """Read only: one SELECT statement. Writes go through `add`, which asks the gate."""
+        statements = self._db.extract_statements(sql)
+        if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
+            raise GateError("rows() reads; it does not write")
         cursor = self._db.execute(sql, parameters or [])
         names = [d[0] for d in cursor.description]
         return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]

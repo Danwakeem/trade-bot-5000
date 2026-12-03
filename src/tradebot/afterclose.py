@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 
@@ -23,6 +23,7 @@ from tradebot.features import FRESH_NS
 from tradebot.gate import GateError, Paths, Permit
 from tradebot.news import SYMBOLS
 from tradebot.shadowlog import ShadowLog
+from tradebot.simulator import commit_outage
 
 SIP_DELAY = timedelta(minutes=16)  # the free plan withholds the latest 15 minutes of SIP
 MAX_RETRIES = 5
@@ -93,30 +94,44 @@ def completion_entries(log: ShadowLog, day: date) -> list[list]:
     ]
 
 
+def _parse_seal(raw: bytes, day: date) -> list[list]:
+    """The entries of a seal file, or SealError if it is not completely readable."""
+    try:
+        content = json.loads(raw)
+        entries = content["entries"]
+        shaped = isinstance(entries, list) and all(
+            isinstance(e, list)
+            and len(e) == 3
+            and isinstance(e[0], str)
+            and type(e[1]) is int
+            and (e[2] is None or isinstance(e[2], str))
+            for e in entries
+        )
+        if set(content) != {"session", "entries"} or content["session"] != day.isoformat():
+            raise SealError(f"the sealed log of {day} is not for that session")
+        if not shaped:
+            raise SealError(f"the sealed log of {day} is malformed")
+        return entries
+    except SealError:
+        raise
+    except Exception as error:
+        raise SealError(f"the sealed log of {day} is unreadable: {type(error).__name__}") from None
+
+
 def seal_completions(permit: Permit, log: ShadowLog, day: date) -> str:
-    """Write the seal file if there is none (never replace one) and return its hash."""
+    """Write the seal file if there is none (never replace one), read it back and return
+    its hash. A file that cannot be fully read is a failed seal."""
     permit.require_days([day])
     path = seal_path(permit.paths, day)
-    permit.require_path(path)
     try:
-        if not path.exists():
+        if not os.path.lexists(path):
             content = {"session": day.isoformat(), "entries": completion_entries(log, day)}
-            path.parent.mkdir(parents=True, exist_ok=True)
-            partial = path.with_name(path.name + ".partial")
-            with open(partial, "wb") as handle:
-                handle.write(json.dumps(content, separators=(",", ":")).encode())
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.link(partial, path)  # fails rather than overwrite
-            partial.unlink()
-            folder = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+            store.write_once(permit, path, json.dumps(content, separators=(",", ":")).encode())
+        raw = path.read_bytes()
     except Exception as error:
         raise SealError(f"cannot seal {day}: {type(error).__name__}") from None
+    _parse_seal(raw, day)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def sealed_completions(paths: Paths, day: date) -> list[list]:
@@ -124,16 +139,11 @@ def sealed_completions(paths: Paths, day: date) -> list[list]:
     try:
         wanted = json.loads(summary_path(paths, day).read_text())["completion_log_sha256"]
         raw = seal_path(paths, day).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != wanted:
-            raise SealError(f"the sealed log of {day} does not match its hash")
-        content = json.loads(raw)
-        if content["session"] != day.isoformat():
-            raise SealError(f"the sealed log of {day} is for another session")
-        return content["entries"]
-    except SealError:
-        raise
     except Exception as error:
         raise SealError(f"no readable sealed log for {day}: {type(error).__name__}") from None
+    if hashlib.sha256(raw).hexdigest() != wanted:
+        raise SealError(f"the sealed log of {day} does not match its hash")
+    return _parse_seal(raw, day)
 
 
 def _seal_matches(paths: Paths, day: date) -> bool:
@@ -144,36 +154,55 @@ def _seal_matches(paths: Paths, day: date) -> bool:
     return True
 
 
-def case_status(log: ShadowLog, day: date, entries: list[list]) -> list[dict]:
-    """THE outage rule. A case is an outage unless `entries` hold, for its record, a
-    readable commit-return stamp before sigma. One row per (symbol, i)."""
-    stamps: dict[tuple, list] = {}
-    for run_id, i, committed_at in entries:
-        stamps.setdefault((run_id, i), []).append(committed_at)
+def _stamp_ns(text) -> int | None:
+    """A sealed commit-return stamp (naive UTC) as nanoseconds, or None if unreadable."""
+    try:
+        return store.to_ns(datetime.fromisoformat(text).replace(tzinfo=UTC))
+    except (TypeError, ValueError):
+        return None
 
-    def returned(row: dict) -> bool:
-        for text in stamps.get((row["run_id"], row["i"]), ()):
-            try:
-                if datetime.fromisoformat(text) < row["tau"] + RECORD_BY:
-                    return True
-            except (TypeError, ValueError):
-                continue
-        return False
 
+def _cases(log: ShadowLog, day: date, entries: list[list]) -> dict[tuple, dict]:
+    stamps: dict[tuple, list[int]] = {}
+    for run_id, i, text in entries:
+        if (ns := _stamp_ns(text)) is not None:
+            stamps.setdefault((run_id, i), []).append(ns)
     cases: dict[tuple, dict] = {}
     for row in log.rows(
-        "SELECT run_id, symbol, i, tau, decidable, support FROM snapshots WHERE session = ?",
+        "SELECT run_id, symbol, i, tau, decidable, support FROM snapshots WHERE session = ? "
+        "ORDER BY tau, run_id",
         [day.isoformat()],
     ):
         case = cases.setdefault(
             (row["symbol"], row["i"]),
-            {"decidable": False, "support": False, "outage": True},
+            {"decidable": False, "support": False, "outage": True, "written_at": None},
         )
-        ok = returned(row)
+        sigma = store.to_ns(row["tau"].replace(tzinfo=UTC) + RECORD_BY)
+        written = min(stamps.get((row["run_id"], row["i"]), ()), default=None)
+        outage = commit_outage(written, sigma)  # the simulator's own rule
         case["decidable"] |= bool(row["decidable"])
-        case["support"] |= bool(row["support"]) and ok
-        case["outage"] &= not ok
-    return [{"symbol": s, "i": i} | c for (s, i), c in sorted(cases.items())]
+        case["support"] |= bool(row["support"]) and not outage
+        if written is not None and (case["written_at"] is None or written < case["written_at"]):
+            case["written_at"] = written
+        case["outage"] &= outage
+    return cases
+
+
+def case_status(log: ShadowLog, day: date, entries: list[list]) -> list[dict]:
+    """One row per (symbol, i). A case is an outage unless `entries` hold a readable
+    commit-return stamp before sigma for its record."""
+    return [
+        {"symbol": s, "i": i} | {k: c[k] for k in ("decidable", "support", "outage")}
+        for (s, i), c in sorted(_cases(log, day, entries).items())
+    ]
+
+
+def sealed_written_at(log: ShadowLog, paths: Paths, day: date) -> dict[tuple, int | None]:
+    """`simulator.Case.written_at` for each (symbol, i) with a snapshot record: the stamp
+    from the SEALED log only, in epoch nanoseconds, or None. Raises SealError if the
+    session has no seal that matches its hash."""
+    entries = sealed_completions(paths, day)
+    return {key: case["written_at"] for key, case in _cases(log, day, entries).items()}
 
 
 def log_counts(log: ShadowLog, session: Session, entries: list[list]) -> dict:
@@ -219,7 +248,7 @@ def summarize(
     eligible_cases = len(symbols) * len(session.eligible_bars())
     execution_ok = all(c["passes"] for c in coverage.values())
     support_ok = counts["cases"]["support"] * 2 >= eligible_cases
-    return {
+    summary = {
         "session": session.day.isoformat(),
         "exec_feed": exec_feed,
         "download_complete": all(u.done(paths) for u in session_units(session, symbols)),
@@ -228,9 +257,14 @@ def summarize(
         "execution_coverage": coverage,
         "execution_ok": execution_ok,
         "support_ok": support_ok,
-        "sample_day": entries is not None and execution_ok and support_ok,
+        "sample_day": False,  # set below: every condition must hold
         **counts,
     }
+    # Not decided as included before its download has resolved (§7.6).
+    summary["sample_day"] = (
+        summary["seal_ok"] and summary["download_complete"] and execution_ok and support_ok
+    )
+    return summary
 
 
 def summary_path(paths: Paths, day: date):
@@ -287,7 +321,7 @@ def after_close(
         except SealError as error:
             report(str(error))
         tally: Counter = Counter()
-        if sha is not None:  # no execution data for a session whose log was never sealed
+        if entries is not None:  # no execution data without a seal that was just read
             wanted = session_units(target, symbols)
             tally.update(download(wanted, source, permit, report=report))
         summary = summarize(paths, target, exec_feed, log, entries, symbols)

@@ -8,14 +8,13 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from plan_helpers import JEV, SESSION, identity, ms, news_reply, price_reply
+from plan_helpers import JEV, SESSION, eligible, identity, ms, news_reply, price_reply
 
 from tradebot.clock import SimulatedClock
 from tradebot.decision import (
     PINNED_MODELS,
     PersistentCaller,
     classify,
-    eligible,
     key_allows,
     pin_endpoint,
 )

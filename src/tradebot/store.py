@@ -1,5 +1,7 @@
 """Parquet files under the data directory (D-0010). Never committed (D-0016).
 
+This and `shadowlog` are the ONLY writers, and every write takes a gate `Permit`.
+
     market/bars/feed=<iex|sip>/date=<D>/<SYMBOL>.parquet     historical and final bars
     market/quotes/feed=<iex|sip>/date=<D>/<SYMBOL>.parquet   historical and execution quotes
     market/news/date=<D>/<SYMBOL>.parquet                    historical news
@@ -24,15 +26,16 @@ import numpy as np
 import pandas as pd
 
 from tradebot import redact
-from tradebot.gate import Permit
+from tradebot.gate import GateError, Permit
 from tradebot.market import DUCKDB_CONFIG
 
 # column -> "s" text, "d" Decimal kept as its exact text, "b" bool, "i" integer,
-# "t" UTC timestamp given as integer nanoseconds. Sizes and volumes are "i" (C5).
+# "t" UTC timestamp given as integer nanoseconds, "n" a Python int of any size kept as
+# its exact text (sizes and volumes, C5).
 BARS = {"symbol": "s", "ts": "t", "open": "d", "high": "d", "low": "d", "close": "d"}
-BARS |= {"volume": "i", "vwap": "d", "ts_ns": "i"}
+BARS |= {"volume": "n", "vwap": "d", "ts_ns": "i"}
 QUOTES = {"symbol": "s", "ts": "t", "bid": "d", "ask": "d", "ts_ns": "i", "seq": "i"}
-QUOTES |= {"bid_size": "i", "ask_size": "i", "valid": "b"}
+QUOTES |= {"bid_size": "n", "ask_size": "n", "valid": "b"}
 NEWS_HISTORY = {"news_id": "s", "symbol": "s", "created_at": "t", "updated_at": "t"}
 NEWS_HISTORY |= {"headline": "s", "summary": "s"}
 LIVE_BARS = BARS | {"received_at": "t"}
@@ -64,7 +67,7 @@ def parse_ns(text: str) -> int:
     return to_ns(instant) + int(digits.ljust(9, "0") or 0)
 
 
-_SQL = {"s": "VARCHAR", "d": "VARCHAR", "b": "BOOLEAN", "i": "BIGINT"}
+_SQL = {"s": "VARCHAR", "d": "VARCHAR", "n": "VARCHAR", "b": "BOOLEAN", "i": "BIGINT"}
 _SQL["t"] = "TIMESTAMP WITH TIME ZONE"
 
 
@@ -87,6 +90,10 @@ def _frame(columns: dict[str, str], rows: list[tuple]) -> pd.DataFrame:
             data[name] = pd.Series([clean[v] for v in values], dtype="str")
         elif kind == "d":
             data[name] = pd.Series([_decimal_text(v) for v in values], dtype="str")
+        elif kind == "n":
+            if any(type(v) is not int for v in values):
+                raise TypeError("integers only: sizes and volumes are never converted (C5)")
+            data[name] = pd.Series([str(v) for v in values], dtype="str")
         else:
             if kind == "i" and any(type(v) is not int for v in values):
                 raise TypeError("integers only: sizes and volumes are never converted (C5)")
@@ -150,6 +157,34 @@ def read_array(path: Path, column: str, where: str = "TRUE") -> np.ndarray:
     with duckdb.connect(config=DUCKDB_CONFIG) as db:
         query = f'SELECT "{column}" AS v FROM read_parquet(?) WHERE {where} ORDER BY v'
         return np.asarray(db.execute(query, [str(path)]).fetchnumpy()["v"], dtype=np.int64)
+
+
+def write_once(permit: Permit, path: Path, content: bytes) -> None:
+    """Create `path` durably, or fail: an existing file is never replaced."""
+    permit.require_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    try:
+        with open(partial, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(partial, path)  # fails rather than overwrite
+    finally:
+        partial.unlink(missing_ok=True)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def discard(permit: Permit, path: Path) -> None:
+    """Remove a smoke run's own stale file."""
+    if not permit.smoke:
+        raise GateError("evaluation files are never removed")
+    permit.require_path(path.parent)
+    path.unlink(missing_ok=True)
 
 
 def write_json(permit: Permit, path: Path, value) -> None:

@@ -11,6 +11,7 @@ from tradebot.decision import PINNED_MODELS, CallOutcome
 from tradebot.gate import ModelPin, authorize, manifest_hash
 from tradebot.runner import ModelStatus, SessionRunner
 from tradebot.shadowlog import ShadowLog
+from tradebot.simulator import ineligibility
 
 DAY = date(2026, 12, 7)
 SESSION = parse_calendar([{"date": DAY.isoformat(), "open": "09:30", "close": "16:00"}])[0]
@@ -35,19 +36,27 @@ def pins(**not_tested) -> dict[str, ModelPin]:
 def m0_body(news="yes", model_pins=None) -> dict:
     """A complete synthetic manifest whose pins and identities match `pins()`."""
     models = {}
-    for model, pin in (model_pins or pins()).items():
+    model_pins = model_pins or pins()
+    for model, pin in model_pins.items():
+        none = pin.not_tested == "no endpoint"
         listing = [{"tag": "other/fp8", "provider_name": "Other"},
                    {"tag": pin.tag, "provider_name": pin.provider_name}]  # fmt: skip
         served, provider = pin.identity
         models[model] = {
-            "endpoint_listing": listing,
-            "tag": pin.tag,
-            "provider_name": pin.provider_name,
+            "endpoint_listing": [] if none else listing,
+            "tag": None if none else pin.tag,
+            "provider_name": None if none else pin.provider_name,
             "identity": None if pin.not_tested else {"model": served, "provider": provider},
             "not_tested": pin.not_tested,
         }
-    threshold = {"theta": 0.5, "comparator": ">"}
-    names = [f"{m}|{v}" for m in PINNED_MODELS for v in ("no_news", "news")] + ["b3"]
+
+    def threshold(model=None, variant=None):
+        untested = model is not None and model_pins[model].not_tested
+        if untested or (variant == "news" and news == "no"):
+            return {"not_tested": "synthetic"}
+        return {"theta": 0.5, "comparator": ">"}
+
+    thresholds = {f"{m}|{v}": threshold(m, v) for m in PINNED_MODELS for v in ("no_news", "news")}
     return {
         "plan_commit": "0123456789abcdef" * 2 + "01234567",
         "exec_feed": "sip",
@@ -55,8 +64,8 @@ def m0_body(news="yes", model_pins=None) -> dict:
         "panel": list(PINNED_MODELS),
         "models": models,
         "news_entitlement": news,
-        "thresholds": {n: dict(threshold) for n in names},
-        "b4_no_news": {"C": 0.1, "coefficients_sha256": "ab" * 32, "threshold": dict(threshold)},
+        "thresholds": thresholds | {"b3": threshold()},
+        "b4_no_news": {"C": 0.1, "coefficients_sha256": "ab" * 32, "threshold": threshold()},
     }
 
 
@@ -73,6 +82,16 @@ def permit(root, news="yes", model_pins=None):
     """An evaluation permit on a synthetic M0 under `root`."""
     write_m0(root, m0_body(news, model_pins))
     return authorize(root, smoke=False)
+
+
+def eligible(kappa, sigma, sent, received, computed=True, dispatched=True):
+    """Datetimes in, the simulator's `ineligibility` out. News calls: kappa=sigma=None."""
+    ns = lambda t: None if t is None else store.to_ns(t)  # noqa: E731
+    why = ineligibility(
+        ns(sent), ns(received), is_price=kappa is not None, kappa=ns(kappa), sigma=ns(sigma),
+        computed=computed, dispatched=dispatched,
+    )  # fmt: skip
+    return why is None, why
 
 
 def D(value) -> Decimal:

@@ -23,9 +23,12 @@ M0 must be a regular file, not a link, at exactly `<data>/manifest/M0.json`:
 
     T = {"theta": <number>, "comparator": ">" | ">="} | {"not_tested": "<reason>"}
 
-The pin must follow plan §3.4 from the listing, and a tested model's first identity must
-name the pinned provider. A checksum cannot prove who wrote the file; these checks refuse
-a manifest that is incomplete or contradicts itself.
+Field sets are exact. The pin must follow plan §3.4 from the listing, and a tested model's
+first identity must name the pinned provider. A model with no endpoint is
+`not_tested: "no endpoint"` with `[]`, and null tag, provider and identity. An untested
+model, and every news strategy when entitlement is "no", has only `not_tested`
+thresholds. Thetas of models and B4 are in [0, 1]. A checksum cannot prove who wrote the
+file; these checks refuse a manifest that is incomplete or contradicts itself.
 
 `--smoke` never unlocks window dates. It only runs the pipeline without M0 on pre-window
 data, into `<data>/smoke/`, which can never be the evaluation data.
@@ -94,6 +97,7 @@ def _no_duplicates(pairs: list) -> dict:
 
 def _read_manifest(data_root: Path) -> bytes:
     """The bytes of the one file that may be M0: nothing on the way to it may be a link."""
+    _need(not Path(data_root).is_symlink(), "the data directory is a link")
     root = Path(data_root).resolve()
     folder, path = root / "manifest", root / "manifest" / "M0.json"
     if not os.path.lexists(path):
@@ -113,43 +117,63 @@ def _read_manifest(data_root: Path) -> bytes:
         os.close(descriptor)
 
 
-def _check_threshold(value, name: str) -> None:
+def _check_threshold(value, name: str, probability: bool, must_be_untested: bool) -> None:
     _need(isinstance(value, dict), name)
     if set(value) == {"not_tested"}:
         _need(_text(value["not_tested"]), name)
         return
+    _need(not must_be_untested, f"{name} is fitted for a strategy that cannot be tested")
     _need(set(value) == {"theta", "comparator"}, name)
     theta = value["theta"]
     _need(type(theta) in (int, float) and math.isfinite(theta), name)
+    _need(not probability or 0 <= theta <= 1, f"{name} is not a probability")
     _need(value["comparator"] in (">", ">="), name)
 
 
+def _identity(value, model: str) -> tuple[str, str]:
+    _need(isinstance(value, dict) and set(value) == {"model", "provider"}, f"identity of {model}")
+    _need(_text(value["model"]) and _text(value["provider"]), f"identity of {model}")
+    return value["model"], value["provider"]
+
+
 def _model_pin(model: str, entry: dict) -> ModelPin:
+    keys = {"endpoint_listing", "tag", "provider_name", "identity", "not_tested"}
+    _need(isinstance(entry, dict) and set(entry) == keys, f"entry of {model}")
     not_tested, identity = entry["not_tested"], entry["identity"]
-    if not_tested is not None:
-        _need(_text(not_tested), f"not_tested of {model}")
-        return ModelPin("", "", None, not_tested)
+    _need(not_tested is None or _text(not_tested), f"not_tested of {model}")
     listing = entry["endpoint_listing"]
-    _need(isinstance(listing, list) and bool(listing), f"endpoint listing of {model}")
+    _need(isinstance(listing, list), f"endpoint listing of {model}")
+    if not_tested == "no endpoint":
+        _need(listing == [] and identity is None, f"{model} has no endpoint but names one")
+        _need(entry["tag"] is None and entry["provider_name"] is None, f"pin of {model}")
+        return ModelPin("", "", None, not_tested)
+    _need(bool(listing), f"endpoint listing of {model}")
+    _need(
+        all(isinstance(e, dict) and set(e) == {"tag", "provider_name"} for e in listing),
+        f"endpoint listing of {model}",
+    )
     pairs = [(e["tag"], e["provider_name"]) for e in listing]
     _need(all(_text(t) and _text(p) for t, p in pairs), f"endpoint listing of {model}")
     pin = (entry["tag"], entry["provider_name"])
     _need(choose_pin(pairs, model) == pin, f"pin of {model} does not follow §3.4")
-    _need(
-        isinstance(identity, dict)
-        and _text(identity.get("model"))
-        and _text(identity.get("provider")),
-        f"identity of {model}",
-    )
-    _need(identity["provider"] == pin[1], f"identity of {model} is not the pinned provider")
-    return ModelPin(*pin, (identity["model"], identity["provider"]), None)
+    if not_tested is not None:
+        if identity is not None:
+            _identity(identity, model)
+        return ModelPin(*pin, None, not_tested)
+    pair = _identity(identity, model)
+    _need(pair[1] == pin[1], f"identity of {model} is not the pinned provider")
+    return ModelPin(*pin, pair, None)
 
 
 def load_m0(data_root: Path) -> M0:
     raw = _read_manifest(data_root)
     try:
         document = json.loads(raw, object_pairs_hook=_no_duplicates)
+        _need(set(document) == {"manifest", "sha256", "body"}, "unknown or missing fields")
         body = document["body"]
+        keys = {"plan_commit", "exec_feed", "probe_lines", "panel", "models",
+                "news_entitlement", "thresholds", "b4_no_news"}  # fmt: skip
+        _need(isinstance(body, dict) and set(body) == keys, "unknown or missing fields")
         _need(document["manifest"] == "M0", "manifest is not 'M0'")
         _need(document["sha256"] == manifest_hash(body), "hash does not match the body")
         commit = body["plan_commit"]
@@ -168,8 +192,11 @@ def load_m0(data_root: Path) -> M0:
         thresholds = body["thresholds"]
         names = {f"{m}|{v}" for m in PINNED_MODELS for v in ("no_news", "news")} | {"b3"}
         _need(isinstance(thresholds, dict) and set(thresholds) == names, "thresholds")
+        untested = {m for m, pin in models.items() if pin.not_tested}
         for name in names:
-            _check_threshold(thresholds[name], f"threshold {name}")
+            model, _, variant = name.partition("|")
+            cannot = model in untested or (variant == "news" and body["news_entitlement"] == "no")
+            _check_threshold(thresholds[name], f"threshold {name}", name != "b3", cannot)
         b4 = body["b4_no_news"]
         _need(isinstance(b4, dict), "b4_no_news")
         if set(b4) == {"not_computable"}:
@@ -179,7 +206,7 @@ def load_m0(data_root: Path) -> M0:
             _need(type(b4["C"]) in (int, float) and b4["C"] in (0.001, 0.01, 0.1, 1, 10), "b4 C")
             digest = b4["coefficients_sha256"]
             _need(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "b4 coefficient hash")
-            _check_threshold(b4["threshold"], "b4 threshold")
+            _check_threshold(b4["threshold"], "b4 threshold", True, False)
         return M0(document["sha256"], feed, body["news_entitlement"] == "yes", models)
     except GateError:
         raise
@@ -219,6 +246,8 @@ def _inside(path: Path, parent: Path) -> bool:
 def open_paths(root: Path, smoke: bool) -> Paths:
     """Create the directories, refusing any layout where smoke and evaluation could mix."""
     paths = Paths(Path(root), smoke)
+    if paths.root.is_symlink():
+        raise GateError("the data directory is a link")
     mine, other = (SMOKE_MARKER, EVALUATION_MARKER) if smoke else (EVALUATION_MARKER, SMOKE_MARKER)
     if smoke:
         real = Paths(Path(root), False)

@@ -8,6 +8,7 @@ Everything a snapshot uses is filtered here by receipt time (plan §0, receipt r
 Only `news_job` is called from other threads.
 """
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -23,11 +24,9 @@ from tradebot.alpaca_data import Session, next_scheduled_kappa
 from tradebot.clock import Clock
 from tradebot.decision import (
     PINNED_MODELS,
-    SEND_WINDOW,
     CallOutcome,
     Classified,
     classify,
-    eligible,
     error_class,
 )
 from tradebot.features import SnapshotQuote, snapshot_case, valid_quote
@@ -45,6 +44,7 @@ from tradebot.news import (
 )
 from tradebot.question import news_request, price_request
 from tradebot.shadowlog import ShadowLog
+from tradebot.simulator import SEND_LIMIT, ineligibility
 
 MINUTE_NS = 60_000_000_000
 # How far back from tau a quote's receipt is searched. A fresh quote is stamped within
@@ -208,6 +208,8 @@ class SessionRunner:
         self._noted: set[int] = set()
         self._dispatched: set[int] = set()  # seq of price calls dispatched by step 6
         self._answers: dict[tuple, tuple] = {}
+        # Held by a news send from its check to its write, and by any change of status.
+        self._send_locks = {m: threading.Lock() for m in PINNED_MODELS}
         self._closed = False
         self._retired: set[str] = set()
 
@@ -294,9 +296,24 @@ class SessionRunner:
 
     # --- freezes ------------------------------------------------------------------------
 
+    @contextlib.contextmanager
+    def _status_change(self):
+        for model in PINNED_MODELS:
+            self._send_locks[model].acquire()
+        try:
+            yield
+        finally:
+            for model in PINNED_MODELS:
+                self._send_locks[model].release()
+
+    def send_lock(self, job: Job):
+        return self._send_locks[job.model] if job.kind == "news" else None
+
     def settle(self, at: datetime) -> None:
         """Deferred freezes due by `at`, and drop what a stopped model still has queued."""
-        for model in self.status.settle(at):
+        with self._status_change():
+            frozen = self.status.settle(at)
+        for model in frozen:
             self.event("model_frozen", model, at)
         for model in PINNED_MODELS:
             if model not in self._retired and self.status.of(model) != "active":
@@ -466,7 +483,8 @@ class SessionRunner:
         if job.kind == "price":
             if at < job.kappa:
                 return "unsent_early"
-            return "unsent_late" if at > job.kappa + SEND_WINDOW else None
+            late = store.to_ns(at) > store.to_ns(job.kappa) + SEND_LIMIT
+            return "unsent_late" if late else None
         if self.status.of(job.model, at) != "active":
             return "unsent_model_stopped"  # C8.6
         if self._closed or at >= self.session.close:
@@ -497,14 +515,17 @@ class SessionRunner:
         model = job.model
         at = outcome.received_at or self._clock.now()
         self.settle(at)  # step 1: deferred freezes first
-        is_eligible, why_not = eligible(
-            job.kappa,
-            job.sigma,
-            outcome.sent_at,
-            outcome.received_at,
+        ns = lambda t: None if t is None else store.to_ns(t)  # noqa: E731
+        why_not = ineligibility(  # the simulator's own rule
+            ns(outcome.sent_at),
+            ns(outcome.received_at),
+            is_price=job.kind == "price",
+            kappa=ns(job.kappa),
+            sigma=ns(job.sigma),
             computed=job.i in self._cases,
             dispatched=job.seq in self._dispatched,
         )
+        is_eligible = why_not is None
         if outcome.body is None:
             result = Classified("failure", outcome.failure)
             is_eligible = False
@@ -518,7 +539,8 @@ class SessionRunner:
         self.cost_usd += cost or 0
         if result.kind == "mismatch":  # identity effects follow eligibility
             later = next_scheduled_kappa(self._calendar, at)
-            what = self.status.mismatch(model, at, is_eligible, later)
+            with self._status_change():
+                what = self.status.mismatch(model, at, is_eligible, later)
             if what:
                 self.event(f"model_{what}", model, at)
                 self.settle(at)
