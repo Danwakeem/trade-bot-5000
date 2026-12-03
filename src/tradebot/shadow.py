@@ -119,20 +119,34 @@ class Dispatcher:
             thread.join(5)
 
 
+def guarded(runner: SessionRunner, work: Callable[[], None]) -> None:
+    """One failed step must not end the session: it is counted and printed, and whatever
+    it would have recorded is simply missing (so it can never become a decision)."""
+    try:
+        work()
+    except Exception as error:
+        runner.counts[f"internal_error:{error_class(error)}"] += 1
+        print(f"internal error: {error_class(error)}", file=sys.stderr)
+
+
 def process(runner: SessionRunner, items: Sequence[tuple]) -> None:
-    for at, kind, source, payload in items:
-        if kind == "frame":
-            stream.feed(runner, source, payload, at)
-        elif kind == "result":
-            runner.on_result(*payload)
-        elif kind == "lost":
-            runner.event(f"{source}_closed", "", at)
-            if source == "news":
-                runner.on_news_connection(False, at)
-        elif kind == "dropped":
-            runner.pair_dropped(source, payload)
-        elif kind == "ntp":
-            runner.event("clock_offset_ms", str(payload), at)
+    for item in items:
+        guarded(runner, lambda item=item: _process_one(runner, *item))
+
+
+def _process_one(runner: SessionRunner, at, kind: str, source: str, payload) -> None:
+    if kind == "frame":
+        stream.feed(runner, source, payload, at)
+    elif kind == "result":
+        runner.on_result(*payload)
+    elif kind == "lost":
+        runner.event(f"{source}_closed", "", at)
+        if source == "news":
+            runner.on_news_connection(False, at)
+    elif kind == "dropped":
+        runner.pair_dropped(source, payload)
+    elif kind == "ntp":
+        runner.event("clock_offset_ms", str(payload), at)
 
 
 def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock: Clock) -> None:
@@ -147,7 +161,7 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
             continue
         items = inbox.drain()
         process(runner, [x for x in items if x[0] <= when])
-        action()
+        guarded(runner, action)
         process(runner, [x for x in items if x[0] > when])
         pending.popleft()
 
@@ -229,6 +243,8 @@ def fetch_history(
     sessions = history_sessions(calendar, day)
     wanted = units(["bars"], ["iex"], symbols, [s.day for s in sessions])
     counts = download(wanted, source, paths, report=lambda line: None)
+    if counts["failed"]:  # one more pass: a missing day would refuse the whole session
+        counts = download(wanted, source, paths, report=print)
     print(f"warm-up history: {counts}")
     return earlier_volumes(paths, sessions, symbols)
 

@@ -22,7 +22,7 @@ from tradebot.alpaca_data import Session
 from tradebot.clock import Clock
 from tradebot.decision import PINNED_MODELS, CallOutcome, Classified, classify, eligible
 from tradebot.features import SnapshotQuote, snapshot_case, valid_quote
-from tradebot.gate import ModelPin
+from tradebot.gate import GateError, ModelPin
 from tradebot.market import Bar
 from tradebot.news import (
     SYMBOLS,
@@ -71,7 +71,7 @@ class ModelStatus:
         if path.exists():
             self.state = json.loads(path.read_text())
             if self.state["m0"] != m0_sha256:
-                raise ValueError("model status was written under a different M0")
+                raise GateError(f"{path} was written under a different M0")
         else:
             self.state = {"m0": m0_sha256, "first_snapshot": None, "models": {}}
             for model, pin in models.items():

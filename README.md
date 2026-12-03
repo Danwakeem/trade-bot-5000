@@ -2,7 +2,7 @@
 
 A day-trading research bot on [Alpaca](https://docs.alpaca.markets/us/) **paper trading**. It asks fast decision models, reached through [OpenRouter's Decisions API](https://openrouter.ai/docs/guides/features/decisions), whether a stock is likely to rise over the next few minutes. Ordinary code decides whether to trade and enforces the risk limits.
 
-**Status:** an offline replay harness exists (fake model, fake broker, synthetic data). Nothing calls Alpaca or OpenRouter yet, and there are no risk limits or kill switch. The first job is to test whether decision models have any edge at all.
+**Status:** an offline replay harness exists (fake model, fake broker, synthetic data), and a shadow recorder can record live sessions and ask the panel models, placing **no orders**. There is no order path, no risk limits and no kill switch. The first job is to test whether decision models have any edge at all.
 
 ## The question
 
@@ -21,7 +21,7 @@ after spread and fees, on data newer than the model? The test plan is written be
 | --- | --- |
 | Market | SPY, QQQ, AAPL, MSFT, NVDA, AMZN, META, GOOGL, TSLA, AMD, regular hours |
 | Speed | one decision per 1-minute bar; order out within 1,500 ms or skip |
-| Models | `typesafe/jev-1.14`, `cloudflare/clef-flash`, `liquid/d1.2`, `perplexity/pplx-decider-v1.3:free`, pinned, no fallback |
+| Models | `typesafe/jev-1.14`, `cloudflare/clef-flash`, `liquid/d1.2`, `perplexity/pplx-decider-v1.2`, pinned, no fallback |
 | Risk | 2% per position, 5 positions, 10% total exposure, 1% daily loss halts trading, long only, kill switch |
 | Spend | OpenRouter key capped at $15/month |
 | Stack | Python 3.13 + uv; dashboard in Vite + React + shadcn/ui on UI SDK |
@@ -63,13 +63,48 @@ With `use_news = true`, a failed, refused or unknown headline judgment means no 
 | Module in `src/tradebot/` | What it holds |
 | --- | --- |
 | `engine.py` | the decision loop, the 1,500 ms budget and the 5 s staleness check |
-| `decision.py` | fail-closed OpenRouter Decisions client; assumptions about the alpha API are marked there |
-| `features.py`, `news.py`, `question.py` | features and question wording (placeholders until the test plan) |
+| `features.py`, `news.py`, `question.py`, `decision.py` | the pre-registered features, news rules, requests and response rules; the harness's older placeholders sit above them until the engine moves over |
 | `broker.py` | fake broker and its fill rules |
 | `market.py`, `datasource.py` | Parquet schemas (`bars`, `quotes`, `news`) and the replay data source |
 | `declog.py` | DuckDB decision log |
 
-Recorded data goes in `data/` as `bars.parquet`, `quotes.parquet` and `news.parquet`; there is no recorder yet. The threshold, stop-loss and take-profit values in `tests/fixtures/replay.toml` are placeholders, not decisions. Regenerate the fixtures with `uv run python tests/fixtures/make_fixtures.py`.
+The replay reads `bars.parquet`, `quotes.parquet` and `news.parquet` from one directory; recorded data uses the layout under "Shadow sessions". The threshold, stop-loss and take-profit values in `tests/fixtures/replay.toml` are placeholders, not decisions. Regenerate the fixtures with `uv run python tests/fixtures/make_fixtures.py`.
+
+## Shadow sessions (no orders)
+
+The edge test's primary sample ([plan](docs/research/edge-test-plan.md)) is recorded live. Nothing here can place an order: the only trading-API request is the paper calendar.
+
+```bash
+scripts/shadow-session                        # today's session: start before 08:55 ET; exits at the close
+scripts/shadow-session after-close            # at least 16 minutes after the close
+scripts/shadow-session after-close --date 2026-12-07
+scripts/shadow-session download --start 2026-10-01 --end 2026-10-15
+scripts/shadow-session smoke --smoke          # tiny live check on pre-window data, about 5 minutes
+```
+
+- Every command runs through `scripts/with-keys`, and under `caffeinate` on macOS so the Mac does not idle-sleep. Keep it on power with the lid open. Nothing installs a schedule.
+- **The M0 gate.** `run` and `after-close` refuse to start without a valid `data/manifest/M0.json` (written by a later task; format in `src/tradebot/gate.py`). `download` refuses any date from 2026-11-17 without it.
+- `run` also refuses a day that is not a regular session, a session that has closed, and an OpenRouter key without enough of its limit left for the session.
+- `smoke` replays a pre-window day (default 2026-10-15) with assumed receipt times, calls the real models and checks the stream code against Alpaca's test stream. `--smoke` never unlocks window dates.
+
+Data lands under `data/` (gitignored, never commit it; `--data DIR` before the command, or `TRADEBOT_DATA`, moves it). Run it from the checkout whose `data/` you want to keep.
+
+| Path under `data/` | What it holds |
+| --- | --- |
+| `market/{bars,quotes}/feed=*/date=*/SYM.parquet` | historical, final and execution (SIP, IEX) bars and quotes; a `.json` beside each marks it complete |
+| `market/news/date=*/SYM.parquet` | historical headlines |
+| `shadow/decisions.duckdb` | tables `runs`, `snapshots`, `calls`, `decisions`, `judgments`, `events` |
+| `shadow/recorded/date=*/` | bars, quotes and headlines as the live streams delivered them, with receipt times |
+| `shadow/coverage/DATE.json` | counts and coverage after the close; no prices, no P&L |
+| `shadow/model_status.json` | which models are active, frozen or not tested, kept across sessions |
+| `smoke/` | everything a smoke run writes; never part of the evaluation |
+
+| Module in `src/tradebot/` | What it holds |
+| --- | --- |
+| `gate.py` | the M0 gate and the smoke/evaluation separation |
+| `shadow.py`, `runner.py` | the commands and the live session (plan §4.1 steps 1 and 6) |
+| `stream.py`, `alpaca_data.py`, `download.py`, `store.py` | Alpaca streams and REST, Parquet files |
+| `afterclose.py`, `shadowlog.py` | execution coverage and the decision log |
 
 ## Keys (never committed)
 

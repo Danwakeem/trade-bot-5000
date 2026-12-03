@@ -7,6 +7,7 @@ from datetime import UTC, timedelta
 from pathlib import Path
 
 import msgpack
+import pytest
 from plan_helpers import SESSION, World, earlier, identity, ms, news_reply, pins, price_reply
 
 from tradebot import shadow, store, stream
@@ -14,8 +15,9 @@ from tradebot.alpaca_data import Session
 from tradebot.clock import SimulatedClock, SystemClock
 from tradebot.decision import PINNED_MODELS, CallOutcome
 from tradebot.download import Unit
-from tradebot.gate import open_paths
+from tradebot.gate import GateError, open_paths
 from tradebot.market import ET
+from tradebot.runner import ModelStatus
 from tradebot.shadowlog import ShadowLog
 
 
@@ -218,3 +220,23 @@ def test_replayed_receipt_times_cut_at_the_last_snapshot(tmp_path):
     kinds = [m[2]["T"] for m in messages]
     assert kinds.count("b") == 31 and kinds.count("q") == 1
     assert all(at <= session.kappa(30) for at, _, _ in messages)
+
+
+def test_one_failing_step_does_not_end_the_session(tmp_path, capsys):
+    world = World(tmp_path)
+    inbox = stream.Inbox(world.clock)
+    ran = []
+
+    def broken():
+        raise RuntimeError("secret text")
+
+    now = world.clock.now()
+    shadow.drive([(now, broken), (now, lambda: ran.append(1))], world.runner, inbox, world.clock)
+    assert ran == [1] and world.runner.counts["internal_error:RuntimeError"] == 1
+    assert "secret text" not in capsys.readouterr().err
+
+
+def test_a_status_from_another_m0_is_refused(tmp_path):
+    ModelStatus(tmp_path / "s.json", "one", pins())
+    with pytest.raises(GateError):
+        ModelStatus(tmp_path / "s.json", "two", pins())

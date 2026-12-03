@@ -13,6 +13,7 @@ nanoseconds; `ts_ns` keeps the exact value. Column names of bars, quotes and new
 
 import json
 import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -96,8 +97,8 @@ def write_json(path: Path, value) -> None:
 
 
 class Recorder:
-    """Buffers live stream rows; `flush` writes them as new part files. Thread-safe enough:
-    `add` and the buffer swap in `flush` are single operations under the GIL."""
+    """Buffers live stream rows; `flush`, which may run on another thread, writes them as
+    new part files."""
 
     COLUMNS = {"bars": LIVE_BARS, "quotes": LIVE_QUOTES, "news": LIVE_NEWS}
 
@@ -105,16 +106,19 @@ class Recorder:
         self._directory, self._run_id = directory, run_id
         self._buffers: dict[str, list] = {name: [] for name in self.COLUMNS}
         self._part = 0
+        self._lock = threading.Lock()
         self.counts = {name: 0 for name in self.COLUMNS}
 
     def add(self, name: str, row: tuple) -> None:
-        self._buffers[name].append(row)
+        with self._lock:
+            self._buffers[name].append(row)
         self.counts[name] += 1
 
     def flush(self) -> None:
         self._part += 1
         for name, columns in self.COLUMNS.items():
-            rows, self._buffers[name] = self._buffers[name], []
+            with self._lock:
+                rows, self._buffers[name] = self._buffers[name], []
             if rows:
                 part = f"{self._run_id}-{self._part:05d}.parquet"
                 write_table(self._directory / name / part, columns, rows)
