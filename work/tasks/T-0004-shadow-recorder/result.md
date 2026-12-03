@@ -10,8 +10,8 @@ Shadow mode is built: a historical downloader, a live shadow runner, an after-se
 evaluation window was downloaded and no shadow snapshot was taken. The live IEX and news streams
 have therefore **not** been exercised on real symbols by this code (see Limitations).
 
-Four review rounds failed it. "Round 5" below is current, then "Round 4" and "Round 3"; where
-older sections differ, the newer governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
+Five review rounds failed it. "Round 6" below is current, then "Round 5" back to "Round 3";
+where older sections differ, the newer governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
 
 Files, all under `src/tradebot/` unless noted:
 
@@ -28,6 +28,28 @@ Files, all under `src/tradebot/` unless noted:
 shared modules are kept above the new code because `engine.py` (T-0003's) still imports them.
 T-0003 also changes the panel line, `pyproject.toml`, `uv.lock` and `README.md`, so whichever PR
 merges second has small conflicts.
+
+## Round 6: fix for the fifth verdict (head-of-line)
+
+Classifying one expensive reply delayed another past σ. The cause was the interpreter lock: one
+long big-integer operation on the main thread stopped other network threads from reading and
+stamping. A thread pool would not have helped.
+
+- **Stamp.** The network thread takes the receipt stamp as soon as the body is read, before any
+  parsing (and before closing a finished connection). Eligibility uses only that and the send stamp.
+- **Classification** runs in 4 worker processes (`shadow.Classifier`, spawned before the session
+  starts; the OpenRouter key is not sent to them). A reply counts by its stamp even if its class
+  arrives after σ.
+- **Order.** The loop keeps receipt order: while a reply is still being classified, later items wait
+  but nothing blocks; only a scheduled action that is already due waits for it (§4.1 step order).
+  So a very expensive reply received just before a κ can still delay that snapshot's dispatch.
+- If a worker dies, the reply is classified on the main thread and `classifier_failed` is logged.
+- Tests: 25 runs of an expensive reply plus an ordinary one ready 35 ms before σ, real caller,
+  threads and processes (always eligible; the same test fails with classification on the main
+  thread); order kept while a classification is pending.
+
+Smoke on this code: 32 calls, 30 scored, 2 price calls timed out (earlier runs had 0 to 2), no
+classifier errors, sent 9-18 ms after κ, $0.00036; total reported spend $0.0029.
 
 ## Round 5: fix for the fourth verdict
 
@@ -157,7 +179,7 @@ they differ (C8.5, C8.6 completion, C5 sizes):
 
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 1,356 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 1,359 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

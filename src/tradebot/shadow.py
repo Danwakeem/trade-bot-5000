@@ -5,15 +5,19 @@ Shadow mode places NO ORDERS: there is no broker, order type or trading request 
 
 import argparse
 import logging
+import multiprocessing
 import os
 import queue
 import signal
 import statistics
 import sys
 import threading
+import time
 import uuid
 from collections import Counter, deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import wait as wait_for
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -34,6 +38,7 @@ from tradebot.decision import (
     SESSION_ESTIMATE_USD,
     PersistentCaller,
     api_get,
+    classify,
     endpoints_path,
     error_class,
     key_allows,
@@ -53,6 +58,34 @@ HISTORY_SESSIONS = 25  # at least the 20 earlier full sessions rel_volume_5m nee
 SMOKE_BUDGET_USD = 0.05
 
 
+CLASSIFIER_PROCESSES = 4
+
+
+class Classifier:
+    """§3.3 classification in other PROCESSES. A thread would not do: exact arithmetic on
+    an odd but valid reply is one long big-integer operation that holds the interpreter
+    lock, and every thread that reads and stamps other replies would wait for it."""
+
+    def __init__(self, processes: int = CLASSIFIER_PROCESSES):
+        self._pool = ProcessPoolExecutor(processes, mp_context=multiprocessing.get_context("spawn"))
+        # Start every process now, so that no reply ever waits for one to start.
+        wait_for([self._pool.submit(time.sleep, 0.2) for _ in range(processes)])
+
+    def submit(self, runner, job, outcome) -> Future | None:
+        """None means "classify where it is handled": no body, or the pool has failed."""
+        if outcome.body is None:
+            return None
+        identity = runner.identities.get(job.model)
+        try:  # the key is not sent to the worker
+            return self._pool.submit(classify, job.kind, outcome.status, outcome.body, identity)
+        except Exception as error:
+            print(f"classifier unavailable: {error_class(error)}", file=sys.stderr)
+            return None
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True, cancel_futures=True)
+
+
 class Dispatcher:
     """One thread and connection per concurrent price call, and one news worker per model."""
 
@@ -62,8 +95,10 @@ class Dispatcher:
         inbox: stream.Inbox,
         clock: Clock,
         workers: int = PRICE_WORKERS,
+        classifier: Classifier | None = None,
     ):
         self._make_caller, self._inbox, self._clock = make_caller, inbox, clock
+        self._classifier = classifier
         self._queues = [queue.SimpleQueue() for _ in range(workers)]
         self._threads = [
             threading.Thread(target=self._price_worker, args=(q,), daemon=True)
@@ -92,12 +127,14 @@ class Dispatcher:
         caller.call(
             job.body,
             may_send=lambda at: runner.may_send(job, at),
-            publish=lambda outcome: self._inbox.put(
-                "result", job.kind, (job, outcome), at=outcome.received_at
-            ),
+            publish=lambda outcome: self._publish(runner, job, outcome),
             lock=self._inbox.lock,
             sending=runner.send_lock(job),
         )
+
+    def _publish(self, runner, job, outcome) -> None:
+        pending = self._classifier.submit(runner, job, outcome) if self._classifier else None
+        self._inbox.put("result", job.kind, (job, outcome, pending), at=outcome.received_at)
 
     def warm(self) -> None:
         for jobs in self._queues:
@@ -146,22 +183,43 @@ def guarded(runner: SessionRunner, work: Callable[[], None]) -> None:
         print(f"internal error: {error_class(error)}", file=sys.stderr)
 
 
-def process(runner: SessionRunner, items: Sequence[tuple]) -> None:
-    """In receipt order; replies received at the same instant in dispatch order (step 1)."""
+def _classifying(item: tuple) -> bool:
+    _, kind, _, payload = item
+    return (
+        kind == "result" and len(payload) > 2 and payload[2] is not None and (not payload[2].done())
+    )
+
+
+def process(runner: SessionRunner, items: Sequence[tuple], block: bool = True) -> list[tuple]:
+    """In receipt order; replies received at the same instant in dispatch order (step 1).
+
+    Without `block`, stop at the first reply still being classified and return it and what
+    follows, to be handled later in the same order."""
 
     def order(item: tuple) -> tuple:
         at, kind, _, payload = item
         return (at, 0, payload[0].seq) if kind == "result" else (at, 1, 0)
 
-    for item in sorted(items, key=order):
+    ordered = sorted(items, key=order)
+    for n, item in enumerate(ordered):
+        if not block and _classifying(item):
+            return ordered[n:]
         guarded(runner, lambda item=item: _process_one(runner, *item))
+    return []
 
 
 def _process_one(runner: SessionRunner, at, kind: str, source: str, payload) -> None:
     if kind == "frame":
         stream.feed(runner, source, payload, at)
     elif kind == "result":
-        runner.on_result(*payload)
+        job, outcome, *pending = payload
+        classified = None
+        if pending and pending[0] is not None:
+            try:
+                classified = pending[0].result()
+            except Exception as error:  # a dead worker: classify here instead
+                runner.event("classifier_failed", error_class(error), at)
+        runner.on_result(job, outcome, classified)
     elif kind == "lost":
         runner.event(f"{source}_closed", "", at)
         if source == "news":
@@ -187,10 +245,14 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
         now = clock.now()  # read before draining: if over, the drain has all of `when`
         wait = (when - now).total_seconds()
         timeout = 0 if wait < 0 else min(max(wait, 0.001), 0.2)
-        held += inbox.drain(0 if held and wait < 0 else timeout)
+        if held:  # something may be waiting only for its classification
+            timeout = min(timeout, 0.005)
+        held += inbox.drain(timeout)
         due = [x for x in held if x[0] <= when]
-        held = [x for x in held if x[0] > when]
-        process(runner, due)
+        later = [x for x in held if x[0] > when]
+        # Step order: what was received by `when` is handled before its action, so once the
+        # action is due this waits for any classification still running.
+        held = process(runner, due, block=wait < 0) + later
         if wait < 0:  # `when` is over
             guarded(runner, action)
             pending.popleft()
@@ -343,6 +405,7 @@ def run_session(
     log = ShadowLog(permit)
     inbox = stream.Inbox(clock)
     dispatcher = None
+    classifier = None
     flusher = None
     stop_streams = None
     runner = None
@@ -372,8 +435,13 @@ def run_session(
             },
         )
         flusher = _Flusher(recorder)
+        classifier = Classifier()
         dispatcher = Dispatcher(
-            make_caller or (lambda: PersistentCaller(key, clock)), inbox, clock, workers
+            make_caller or (lambda: PersistentCaller(key, clock)),
+            inbox,
+            clock,
+            workers,
+            classifier,
         )
         if entitled:
             dispatcher.start_news(runner)
@@ -412,6 +480,8 @@ def run_session(
             runner.join_commits()
             for i in bars:
                 runner.finalize(i)
+        if classifier:
+            classifier.close()
         if flusher:
             flusher.close()
         log.close()

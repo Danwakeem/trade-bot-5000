@@ -26,6 +26,7 @@ from tradebot.decision import (
     PINNED_MODELS,
     CallOutcome,
     Classified,
+    against,
     classify,
     error_class,
 )
@@ -510,8 +511,12 @@ class SessionRunner:
 
     # --- results (step 1) -------------------------------------------------------------
 
-    def on_result(self, job: Job, outcome: CallOutcome) -> None:
-        """Responses must arrive here in receipt order, then dispatch order."""
+    def on_result(
+        self, job: Job, outcome: CallOutcome, classified: Classified | None = None
+    ) -> None:
+        """Responses must arrive here in receipt order, then dispatch order. `classified`
+        is the §3.3 result if a worker already computed it. However long that took, the
+        response counts by its receipt stamp alone."""
         model = job.model
         at = outcome.received_at or self._clock.now()
         self.settle(at)  # step 1: deferred freezes first
@@ -530,9 +535,11 @@ class SessionRunner:
             result = Classified("failure", outcome.failure)
             is_eligible = False
         else:
-            result = classify(
-                job.kind, outcome.status, outcome.body, self.identities.get(model), self._key
-            )
+            identity = self.identities.get(model)
+            if classified is None:
+                result = classify(job.kind, outcome.status, outcome.body, identity, self._key)
+            else:
+                result = against(classified, identity, self._key)
             if self.identities.get(model) is None and result.kind == "match":
                 self.identities[model] = result.identity  # smoke only: first response
         cost = result.usage.get("cost")

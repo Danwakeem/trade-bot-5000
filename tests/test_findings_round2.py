@@ -6,6 +6,8 @@ import itertools
 import json
 import threading
 import time
+from concurrent.futures import Future
+from dataclasses import replace
 from datetime import UTC, date, timedelta
 from decimal import Decimal, localcontext
 from pathlib import Path
@@ -36,7 +38,7 @@ from tradebot.afterclose import (
     summary_path,
 )
 from tradebot.alpaca_data import parse_calendar, parse_json, size_field
-from tradebot.clock import SimulatedClock
+from tradebot.clock import SimulatedClock, SteadyClock
 from tradebot.decision import PINNED_MODELS, PersistentCaller, classify
 from tradebot.gate import GateError, authorize, load_m0
 from tradebot.sessions import Session as SimSession
@@ -859,3 +861,125 @@ def test_written_at_comes_from_the_sealed_log_only(tmp_path):
     assert session.sigma(BAR) == store.to_ns(SESSION.sigma(BAR).astimezone(UTC))
     assert commit_outage(session.sigma(BAR), session.sigma(BAR))
     assert not commit_outage(session.sigma(BAR) - 1, session.sigma(BAR))
+
+
+# --- 6. an expensive reply must not delay another's receipt stamp -----------------------------
+
+# Valid JSON, valid fields, and one long big-integer operation to sum exactly.
+EXPENSIVE = with_up("3e-262144", "7e-262143", "9e-131072")
+
+
+class SlowConnection:
+    """A reply whose body is ready at a set instant on the real clock."""
+
+    def __init__(self, clock, ready_at, body):
+        self.clock, self.ready_at, self.body, self.sock = clock, ready_at, body, None
+
+    def connect(self):
+        self.sock = object()
+
+    def close(self):
+        self.sock = None
+
+    def request(self, *args, **kwargs):
+        pass
+
+    def getresponse(self):
+        time.sleep(max(0, (self.ready_at - self.clock.now()).total_seconds()))
+        body = self.body
+
+        class Response:
+            status = 200
+
+            def read(self, limit):
+                return body
+
+            def isclosed(self):
+                return True
+
+        return Response()
+
+
+@pytest.fixture(scope="module")
+def classifier():
+    pool = shadow.Classifier()
+    yield pool
+    pool.close()
+
+
+def test_the_expensive_reply_really_is_expensive():
+    started = time.perf_counter()
+    assert classify("price", 200, EXPENSIVE, identity(JEV)).reason == "invalid_answer"
+    assert time.perf_counter() - started > 0.05
+
+
+def test_an_ordinary_reply_ready_35ms_before_sigma_is_always_eligible(tmp_path, classifier):
+    """Real threads, the real caller and clock. The expensive reply arrives first and is
+    still being classified when the ordinary one is ready, 35 ms before its deadline."""
+    world = World(tmp_path, symbols=("AAPL", "MSFT"))
+    world.market(BAR)
+    first, second = [j for j in world.snapshot(BAR) if j.model == JEV][:2]
+    clock = SteadyClock()
+    runner = world.runner
+    late = []
+    for run in range(25):
+        kappa = clock.now()
+        sigma = kappa + ms(150)
+        jobs = [replace(j, kappa=kappa, sigma=sigma) for j in (first, second)]
+        inbox = stream.Inbox(clock)
+        dispatcher = shadow.Dispatcher(None, inbox, clock, workers=0, classifier=classifier)
+        replies = [(kappa + ms(50), EXPENSIVE), (sigma - ms(35), price_reply())]
+        threads, outcomes = [], {}
+        for job, (ready, body) in zip(jobs, replies, strict=True):
+            caller = PersistentCaller(
+                "k" * 20, clock, connect=lambda r=ready, b=body: SlowConnection(clock, r, b)
+            )
+            caller._dead = lambda caller=caller: caller._connection is None
+
+            def call(job, caller, outcomes, dispatcher, inbox):
+                def publish(outcome):
+                    outcomes[job.seq] = outcome
+                    dispatcher._publish(runner, job, outcome)
+
+                caller.call(b"{}", publish=publish, lock=inbox.lock)
+
+            args = (job, caller, outcomes, dispatcher, inbox)
+            threads.append(threading.Thread(target=call, args=args))
+        for thread in threads:
+            thread.start()
+        held, seen = [], 0
+        while seen < 2:  # the event loop: drain, handle what is classified, never wait
+            held += inbox.drain(0.002)
+            before = len(held)
+            held = shadow.process(runner, held, block=False)
+            seen += before - len(held)
+        for thread in threads:
+            thread.join()
+        ordinary = outcomes[second.seq]
+        verdict = eligible(kappa, sigma, ordinary.sent_at, ordinary.received_at)
+        if verdict != (True, None):
+            late.append((run, verdict, (ordinary.received_at - sigma) / ms(1)))
+    assert late == []
+    assert runner.counts["price:used"] == 25  # the ordinary reply, every run
+    assert runner.counts["price:invalid_answer"] == 25  # the expensive one
+
+
+def test_the_loop_keeps_the_order_while_a_classification_is_running(tmp_path):
+    """A later reply is not handled ahead of an earlier one that is still being classified,
+    and it still counts by its own stamp."""
+    world = World(tmp_path, symbols=("AAPL", "MSFT"))
+    world.market(BAR)
+    first, second = [j for j in world.snapshot(BAR) if j.model == JEV][:2]
+    pending = Future()
+    items = [
+        (KAPPA + ms(200), "result", "price", (second, outcome(second, price_reply()), None)),
+        (KAPPA + ms(100), "result", "price", (first, outcome(first, price_reply()), pending)),
+    ]
+    left = shadow.process(world.runner, items, block=False)
+    assert len(left) == 2 and world.rows("calls") == []
+    pending.set_result(classify("price", 200, price_reply(), identity(JEV)))
+    world.clock.set(SIGMA + timedelta(seconds=5))  # classification finished long after sigma
+    assert shadow.process(world.runner, left, block=False) == []
+    calls = world.rows("calls")
+    assert [c["seq"] for c in calls] == [first.seq, second.seq]
+    assert [c["outcome"] for c in calls] == ["score", "score"]

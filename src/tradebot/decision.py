@@ -31,7 +31,7 @@ import socket
 import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -536,6 +536,20 @@ def classify(
     return Classified("match", reason, answer=answer, **common)
 
 
+def against(result: Classified, identity: tuple[str, str] | None, key: str) -> Classified:
+    """Finish a classification made in a worker process, which is never given the key and
+    may have been started before I_m was known (smoke runs only)."""
+    safe = key or "\0" * _KEY_FRAGMENT
+    result = replace(
+        result,
+        served_model=None if result.served_model is None else _safe_name(result.served_model, safe),
+        provider=None if result.provider is None else _safe_name(result.provider, safe),
+    )
+    if identity is None or result.identity is None or result.identity == identity:
+        return result
+    return replace(result, kind="mismatch", reason="identity_mismatch", answer=None)
+
+
 def choose_pin(pairs: list[tuple[str, str]], model: str) -> tuple[str, str]:
     """Plan §3.4: the first entry tagged with the model's author, else the first entry."""
     author = model.split("/")[0]
@@ -691,10 +705,12 @@ class PersistentCaller:
                 return unsent(refusal)
             response = self._connection.getresponse()
             data = response.read(MAX_BODY + 1)
-            if len(data) > MAX_BODY or not response.isclosed():
-                self.close()
             with lock:
+                # THE receipt stamp: taken once the body is read, before anything looks at
+                # it. Eligibility uses only this and `sent_at`.
                 received_at = self._clock.now()
+                if len(data) > MAX_BODY or not response.isclosed():
+                    self.close()
                 if received_at - sent_at > timedelta(milliseconds=TIMEOUT_MS):
                     self.close()
                     return finish(CallOutcome(sent_at, None, None, None, None, "timeout"))
