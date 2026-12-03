@@ -223,6 +223,21 @@ lint_scripts() {
   shellcheck scripts/*
 }
 
+# Tests use fakes only; uv may download the locked packages beforehand.
+python_checks() {
+  command -v uv >/dev/null 2>&1 || {
+    echo "uv not found on PATH (install: brew install uv, or pipx install uv)"
+    return 1
+  }
+  [ -f pyproject.toml ] || {
+    echo "Python code without a pyproject.toml"
+    return 1
+  }
+  uv run --locked ruff check src tests &&
+    uv run --locked ruff format --check src tests &&
+    uv run --locked pytest
+}
+
 contract_guard() {
   # The repository's first commit has no earlier contracts it could have changed.
   if [ -z "$base_sha" ] && [ "$(git rev-list --parents -n 1 HEAD)" = "$(sha HEAD)" ]; then
@@ -247,6 +262,13 @@ else
 fi
 step "4 shellcheck" lint_scripts
 step "5 contract-diff" contract_guard
+if [ -f pyproject.toml ] || [ -d src ] || [ -d tests ]; then
+  step "6 python (ruff, pytest)" python_checks
+else
+  echo
+  echo "step 6 is not applicable: no Python project in this tree"
+  record N/A "6 python (ruff, pytest)"
+fi
 
 echo
 echo "== summary (head $head) =="

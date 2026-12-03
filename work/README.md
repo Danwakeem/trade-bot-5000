@@ -37,7 +37,7 @@ The `status` field in `contract.md` frontmatter is the source of truth.
 
 ## Delivery: one task, one branch, one PR
 
-The assignee owns its PR from opening to merge, responds to review and CI feedback, and merges when everything is green, except PRs that D-0015 reserves for the founder (`reviewer: founder`), which the founder merges. Nobody pushes to `main`.
+The assignee owns its PR from opening to merge, responds to review and CI feedback, and merges when everything is green, including governance and risk-sensitive PRs (D-0024). Nobody pushes to `main`.
 
 Agents act on GitHub as `trade-bot-5000-agents[bot]`, never as the founder:
 
@@ -51,9 +51,9 @@ Both fail rather than fall back to another identity. The founder's own `git` and
 2. **Assignee** (worker or architect) works only inside `.worktrees/T-NNNN/`. It commits with the task ID in the message, writes `result.md`, sets `status: in-review`, pushes (`scripts/agent-git push -u origin t-nnnn-slug`) and opens a PR (`scripts/agent-gh pr create`). The PR body links the contract and summarizes the result.
 3. **Reviewer** verifies in the same worktree and writes `verification.md` there without committing. It also posts a summary with `scripts/agent-gh pr comment`.
 4. **Assignee** handles feedback. On `fail` or a failed CI run (`scripts/agent-gh pr checks`, `scripts/agent-gh run view --log-failed`) it fixes, commits, pushes and asks for re-verification. After `pass` or `pass-with-notes`, it commits `verification.md` unchanged, sets `status: done`, and pushes.
-5. **Merge** when CI is green and the verdict passes. With `reviewer: reviewer` or `none`, the assignee merges: `scripts/agent-gh pr merge N --squash --delete-branch --repo Danwakeem/trade-bot-5000` (`--repo` makes `gh` skip local git). With `reviewer: founder`, the assignee reports "ready for founder merge" and the founder merges. The executive then removes the worktree (`git worktree remove .worktrees/T-NNNN`) and updates `work/LOG.md`.
+5. **Merge** when CI is green and the verdict passes. The assignee merges: `scripts/agent-gh pr merge N --squash --delete-branch --repo Danwakeem/trade-bot-5000` (`--repo` makes `gh` skip local git). The executive then removes the worktree (`git worktree remove .worktrees/T-NNNN`) and updates `work/LOG.md`.
 
-Record-only changes by the executive (`work/LOG.md`, `work/HANDOFF.md`) go on a `records/YYYY-MM-DD` branch; the executive merges that PR once CI is green. New decision files are merged by the founder.
+Record-only changes by the executive (`work/LOG.md`, `work/HANDOFF.md`) go on a `records/YYYY-MM-DD` branch; the executive merges that PR once CI is green. Decision files record what the founder decided; the executive merges them once CI is green (D-0024).
 
 ### Founder actions
 
@@ -124,7 +124,8 @@ The test suite's final count is a number of checks (assertions), not of test cas
 3. Lint and tests under `/bin/bash` 3.x: opt-in with `CI_LOCAL_BASH32=1` (macOS only), otherwise reported as N/A.
 4. `shellcheck scripts/*` (a missing shellcheck is a failure).
 5. `work-check contract-diff` against the base. With `--no-merge` the base follows the context: `HEAD^1` for `pull_request` and for `main` (the previous `main`); the merge-base with `origin/main` for any other branch (CI checks out full history for this). The context comes from `GITHUB_EVENT_NAME` and `GITHUB_REF_NAME`, else the checked-out branch; `--context pull_request|main|branch` overrides it.
+6. When the tree has Python: `ruff check`, `ruff format --check` and `pytest`, through `uv run --locked` (a missing `uv`, a missing `pyproject.toml` or an outdated `uv.lock` is a failure). On GitHub, the workflow has to install a pinned `uv` before running `ci-local`.
 
 Without `--no-merge`, it merges `HEAD` into `--base` (default `origin/main`) in a temporary worktree and runs the same steps there. It tests committed changes only and does not fetch. The temporary checkout is removed on success, failure and interrupt; if it cannot be removed, the run fails.
 
-When product code arrives (Python, dashboard), its checks are added to `scripts/ci-local` so CI and local runs stay identical.
+As more product code arrives (for example the dashboard), its checks are added to `scripts/ci-local` so CI and local runs stay identical.
