@@ -58,7 +58,7 @@ that is not a decision.
 
 ## Acceptance criteria
 
-1. **Tests and CI.** `uv run pytest`: `345 passed, 1 skipped, 2 xfailed`. `scripts/ci-local`
+1. **Tests and CI.** `uv run pytest`: `348 passed, 1 skipped, 2 xfailed`. `scripts/ci-local`
    passes locally; the GitHub check is on the PR.
 2. **Fixtures and examples. Met except as listed.**
    - Fixtures 1–24 are `test_fixture_NN_*`. Fixtures 12–14 test the `support.py` functions (plus
@@ -104,9 +104,9 @@ none
 - `support.snapshot_quote`, `decidable` and `news_covered` may duplicate logic in T-0004's
   runner. They should be reconciled after both merge.
 - A2 needs a test against T-0004's news features once merged.
-- Reviewer suggestion, not done: §1.5 replay runs only no-news strategies, but
-  `replay=True` with `model_copy` and a news threshold still runs the news strategy. Callers
-  must pass `None` for it until the replay path is wired.
+- Replay (§1.5) fails closed: `Simulator(replay=True)` raises on any news strategy, with or
+  without a threshold. Replay callers build copies with `replay_copy`
+  (`test_sim_boundaries.py`).
 - §3.4 "mismatch before the first shadow snapshot means not tested" is left to the caller
   (pass `models={m: "not tested"}`); the simulator itself freezes at the mismatch.
 - §6.1's 1,000-valid-score minimum is not in `choose_threshold` (calibration, T-0005).

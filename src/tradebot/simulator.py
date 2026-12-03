@@ -206,6 +206,11 @@ def model_copy(
     return Copy(model, model, strategies)
 
 
+def replay_copy(model: str, no_news: Threshold | None, momentum: Threshold | None) -> Copy:
+    """A copy for replay, which has no news and so no news strategy (§1.5)."""
+    return Copy(model, model, (ModelStrategy(model, False, no_news), Momentum(momentum)))
+
+
 @dataclass
 class Result:
     accounts: dict[tuple[str, str, date], Account] = field(repr=False)
@@ -267,6 +272,8 @@ class Simulator:
         self.sessions = sorted(sessions, key=lambda s: s.date)
         self._by_date = {s.date: s for s in self.sessions}
         self.copies = tuple(copies)
+        if replay and any(getattr(s, "news", False) for c in self.copies for s in c.strategies):
+            raise ValueError("replay runs no news strategy (§1.5): use `replay_copy`")
         self.costs = costs
         self.readings = readings
         self.replay = replay

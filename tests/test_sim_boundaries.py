@@ -24,7 +24,16 @@ from sim_helpers import (
 
 from tradebot.costs import Costs, ceil_cent
 from tradebot.sessions import MS
-from tradebot.simulator import CLOSED, MATCH, MISMATCH, OPEN, Answer, OpenReadings
+from tradebot.simulator import (
+    CLOSED,
+    MATCH,
+    MISMATCH,
+    OPEN,
+    Answer,
+    OpenReadings,
+    model_copy,
+    replay_copy,
+)
 from tradebot.strategies import Threshold, choose_threshold, shares_for
 from tradebot.support import Tick
 
@@ -249,6 +258,24 @@ def test_an_answer_for_a_case_with_no_snapshot_record_is_never_eligible():
     assert result.decisions == {} and result.telemetry[0][3] is False
     result = simulator(cases=[], answers=[answer(case())]).run()
     assert result.decisions == {} and result.telemetry[0][3] is False
+
+
+# --- replay has no news (§1.5) ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("threshold", [Threshold(0.5, True), None])
+def test_replay_refuses_a_news_strategy_even_without_a_threshold(threshold):
+    given = model_copy(M1, Threshold(0.5, True), threshold, None)
+    with pytest.raises(ValueError, match="no news strategy"):
+        simulator(cases=[case()], copies=[given], replay=True)
+    simulator(cases=[case()], copies=[given])  # shadow runs it
+
+
+def test_a_replay_copy_runs_only_the_strategies_without_news():
+    copy = replay_copy(M1, Threshold(0.5, True), Threshold(0.5, True))
+    assert [s.name for s in copy.strategies] == [name(), "B3"]
+    result = simulator(cases=[case()], copies=[copy], replay=True).run()
+    assert len(positions(result)) == 1
 
 
 # --- the readings the plan leaves open --------------------------------------------------
