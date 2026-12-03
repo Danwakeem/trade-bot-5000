@@ -17,7 +17,7 @@ die() {
 [ $# -ge 1 ] || die "usage: with-keys COMMAND [ARG...]"
 env_file=${TRADE_BOT_ENV:-${HOME:?}/.config/trade-bot-5000/bot.env}
 [ -r "$env_file" ] || die "cannot read $env_file"
-case $(stat -f '%Lp' "$env_file" 2>/dev/null || stat -c '%a' "$env_file") in
+case $(stat -c '%a' "$env_file" 2>/dev/null || stat -f '%Lp' "$env_file") in
   600 | 400) ;;
   *) die "$env_file must be owner-only (chmod 600)" ;;
 esac
