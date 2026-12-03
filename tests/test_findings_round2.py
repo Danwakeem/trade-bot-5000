@@ -6,7 +6,7 @@ import itertools
 import json
 import threading
 from datetime import UTC, date, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 import pytest
@@ -18,6 +18,7 @@ from plan_helpers import (
     identity,
     m0_body,
     ms,
+    news_reply,
     outcome,
     pins,
     price_reply,
@@ -33,7 +34,7 @@ from tradebot.afterclose import (
     sealed_written_at,
     summary_path,
 )
-from tradebot.alpaca_data import parse_calendar
+from tradebot.alpaca_data import parse_calendar, parse_json, size_field
 from tradebot.clock import SimulatedClock
 from tradebot.decision import PINNED_MODELS, PersistentCaller, classify
 from tradebot.gate import GateError, authorize, load_m0
@@ -415,19 +416,214 @@ def test_the_probability_total_is_compared_exactly(total, scores):
         assert type(result.answer["score"]) is float
 
 
-@pytest.mark.parametrize("name", ["status", "message", "warnings", "choices", "output", "x"])
-def test_an_unknown_envelope_field_is_no_answer(name):
-    data = json.loads(price_reply())
-    data[name] = "anything"
-    result = classify("price", 200, json.dumps(data).encode(), identity(JEV))
-    assert (result.kind, result.answer, result.reason) == ("match", None, "unknown_field_in_body")
+@pytest.mark.parametrize(
+    "name", ["processing_ms", "status", "message", "warnings", "choices", "output", "x"]
+)
+@pytest.mark.parametrize("kind", ["price", "news"])
+def test_an_unknown_top_level_field_is_ignored(kind, name):
+    data = json.loads(price_reply() if kind == "price" else news_reply())
+    plain = classify(kind, 200, json.dumps(data).encode(), identity(JEV))
+    data[name] = 3
+    result = classify(kind, 200, json.dumps(data).encode(), identity(JEV))
+    assert result.answer is not None and result == plain
 
 
-def test_the_documented_envelope_is_accepted():
+@pytest.mark.parametrize("name", ["processing_ms", "status", "x"])
+@pytest.mark.parametrize(
+    "kind,question", [("price", "direction_5m"), ("news", "material"), ("news", "tone")]
+)
+def test_an_unknown_answer_field_is_no_score(kind, question, name):
+    data = json.loads(price_reply() if kind == "price" else news_reply())
+    data["answers"][question][name] = 3
+    result = classify(kind, 200, json.dumps(data).encode(), identity(JEV))
+    assert (result.kind, result.answer, result.reason) == ("match", None, "invalid_answer")
+
+
+def with_up(up: str, down="0.2", flat="0.2") -> bytes:
+    """The probabilities as the exact literals given."""
     data = json.loads(price_reply())
-    data |= {"id": "gen-dec-1", "annotations": []}
-    data["usage"] |= {"is_byok": False, "cost_details": {"upstream_inference_cost": 0}}
-    assert classify("price", 200, json.dumps(data).encode(), identity(JEV)).answer
+    data["answers"]["direction_5m"]["probabilities"] = {"up": "U", "down": "D", "flat": "F"}
+    text = json.dumps(data)
+    for mark, literal in (("U", up), ("D", down), ("F", flat)):
+        text = text.replace(f'"{mark}"', literal)
+    return text.encode()
+
+
+def around(value: str, places: int, step: int) -> str:
+    """`value` moved by `step` units in its `places`-th decimal place, as a literal."""
+    with localcontext() as context:
+        context.prec = places + 10
+        return f"{Decimal(value) + step * Decimal(1).scaleb(-places):f}"
+
+
+@pytest.mark.parametrize("places", [2, 17, 28, 99, 101, 121, 1000, 20000])
+@pytest.mark.parametrize("bound,outward", [("0.61", 1), ("0.59", -1)])  # totals 1.01, 0.99
+def test_the_sum_bound_is_exact_to_the_last_place(places, bound, outward):
+    def scores(up):
+        return classify("price", 200, with_up(up), identity(JEV)).answer is not None
+
+    assert scores(bound)
+    assert scores(around(bound, places, -outward))
+    assert not scores(around(bound, places, outward))
+
+
+def test_an_absurd_exponent_is_refused_without_hanging():
+    body = with_up("0.61", "0.2", "1e-999999999999")
+    assert classify("price", 200, body, identity(JEV)).answer is None
+    assert classify("price", 200, with_up("0.6", "0.2", "2e-1"), identity(JEV)).answer
+
+
+# --- 2b. overdue actions and later replies, in timestamp order ------------------------------
+
+
+class LateInbox(stream.Inbox):
+    def __init__(self, clock):
+        super().__init__(clock)
+        self.waiting = clock
+
+    def drain(self, wait_s=0, everything=False):
+        self.waiting.advance(wait_s * 1000)
+        return super().drain(0, everything)
+
+
+@pytest.mark.parametrize("late_us", [1, 500, 1_000, 90_000])
+@pytest.mark.parametrize("reply_us", [1, 500, 999])
+def test_a_reply_after_kappa_cannot_get_ahead_of_an_overdue_snapshot(tmp_path, late_us, reply_us):
+    """Warm (kappa - 100 ms) and the snapshot are both overdue; an identity mismatch is
+    received just after kappa. The snapshot runs and dispatches first; then the freeze."""
+    world = World(tmp_path)
+    world.connect_news()
+    world.headline(KAPPA - timedelta(seconds=2))
+    job, _ = world.runner.news_job(JEV, KAPPA - timedelta(seconds=2))
+    world.market(BAR)
+    received = KAPPA + reply_us * US
+    reply = outcome(
+        job, news_reply(provider="Other"), sent=timedelta(), latency=300,
+        at=received - ms(300),
+    )  # fmt: skip
+    inbox = LateInbox(world.clock)
+    inbox.put("result", "news", (job, reply), at=received)
+    world.clock.set(max(KAPPA + late_us * US, received + US))
+    dispatched = []
+    events = [
+        (KAPPA - ms(100), lambda: None),
+        (KAPPA, lambda: dispatched.extend(world.runner.snapshot(BAR))),
+    ]
+    shadow.drive(events, world.runner, inbox, world.clock)
+    world.runner.join_commits()
+    assert JEV in {j.model for j in dispatched}
+    entry = world.status.state["models"][JEV]
+    assert (entry["status"], entry["phi"]) == ("frozen", received.isoformat())
+
+
+def test_a_reply_at_kappa_still_precedes_the_snapshot(tmp_path):
+    world = World(tmp_path)
+    world.market(BAR)
+    inbox = LateInbox(world.clock)
+    order = []
+    inbox.put("ntp", "bot", "at", at=KAPPA)
+    inbox.put("ntp", "bot", "after", at=KAPPA + US)
+    inbox.put("ntp", "bot", "before", at=KAPPA - US)
+    world.runner.event = lambda name, detail="", at=None: order.append(detail)
+    world.clock.set(KAPPA + ms(5))
+    events = [(KAPPA - ms(100), lambda: order.append("warm")),
+              (KAPPA, lambda: order.append("snapshot")),
+              (KAPPA + ms(2), lambda: order.append("later"))]  # fmt: skip
+    shadow.drive(events, world.runner, inbox, world.clock)
+    assert order == ["warm", "before", "at", "snapshot", "after", "later"]
+
+
+# --- 3b. sizes: the same by value in every notation -------------------------------------------
+
+
+def spellings(digits: int) -> list[str]:
+    """10**(digits-1) written out, with a fraction of zero, and with an exponent."""
+    plain = "1" + "0" * (digits - 1)
+    return [plain, plain + ".0", f"1e{digits - 1}", f"10E{digits - 2}"]
+
+
+def read_size(text: str):
+    try:
+        return size_field(parse_json(f"[{text}]")[0])
+    except ValueError:
+        return "document refused"
+
+
+@pytest.mark.parametrize("digits", [3, 19, 20, 999, 1000, 1001, 4299, 4300])
+def test_a_large_size_is_accepted_in_every_notation(digits):
+    assert [read_size(t) for t in spellings(digits)] == [10 ** (digits - 1)] * 4
+
+
+@pytest.mark.parametrize("digits", [4301, 5000, 100_000])
+def test_a_number_beyond_the_parser_limit_is_refused_in_every_notation(digits):
+    assert [read_size(t) for t in spellings(digits)] == ["document refused"] * 4
+    assert read_size("1e999999999") == "document refused"
+
+
+def test_125_is_125_however_it_is_written():
+    assert [read_size(t) for t in ("125", "125.0", "1.25e2", "12500e-2")] == [125] * 4
+
+
+# --- 4b. a recorded seal that becomes unreadable before the download completed -----------------
+
+
+@pytest.mark.parametrize("damage", ["truncate", "edit", "delete", "directory"])
+def test_a_recorded_seal_gone_bad_before_the_download_ends_unsealable(tmp_path, damage):
+    """The reviewer's case: the hash is recorded, the job dies before downloading."""
+    world = World(tmp_path)
+
+    class Dies:
+        def pages(self, *_):
+            raise KeyboardInterrupt
+
+    calendar = sessions(7)
+    with pytest.raises(KeyboardInterrupt):
+        run_job(world, SESSION, Dies(), calendar)
+    record = json.loads(summary_path(world.permit.paths, SESSION.day).read_text())
+    assert record["completion_log_sha256"]
+    path = seal_path(world.permit.paths, SESSION.day)
+    raw = path.read_bytes()
+    path.unlink()
+    if damage == "truncate":
+        path.write_bytes(raw[:7])
+    elif damage == "edit":
+        path.write_bytes(raw.replace(b"2026", b"2025"))
+    elif damage == "directory":
+        path.mkdir()
+
+    class Later:
+        def pages(self, kind, params):
+            assert not params["start"].startswith(SESSION.day.isoformat())
+            yield []
+
+    first = run_job(world, SESSION, Never(), calendar)
+    assert (first["seal_ok"], first["unsealable"]) == (False, False)
+    for n, target in enumerate(calendar[1:6], start=1):
+        summary = run_job(world, target, Later(), calendar)
+        assert (len(summary["retried_after"]), summary["unsealable"]) == (n, n == 5)
+        assert summary["sample_day"] is False
+    assert run_job(world, calendar[6], Later(), calendar) is None  # never tried again
+    if damage in ("truncate", "edit"):
+        path.write_bytes(raw)  # even a restored file does not revive it
+    with pytest.raises(SealError, match="unsealable"):
+        sealed_completions(world.permit.paths, SESSION.day)
+
+
+def test_a_completed_session_whose_seal_later_breaks_is_not_unsealable(tmp_path):
+    world = World(tmp_path)
+
+    class Empty:
+        def pages(self, *_):
+            yield []
+
+    calendar = sessions(6)
+    assert run_job(world, SESSION, Empty(), calendar)["completed"]
+    seal_path(world.permit.paths, SESSION.day).write_bytes(b"{")
+    for target in calendar[1:]:
+        summary = run_job(world, target, Empty(), calendar)
+    assert (summary["seal_ok"], summary["completed"], summary["unsealable"]) == (
+        False, True, False,
+    )  # fmt: skip
 
 
 class Connection:

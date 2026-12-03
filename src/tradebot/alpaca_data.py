@@ -99,10 +99,30 @@ def next_scheduled_kappa(calendar: list[Session], after: datetime) -> datetime |
     return None
 
 
+# A parser resource limit, NOT a rule about records: Python itself refuses an integer
+# literal of more than this many digits, and `int("1e999999999")` would exhaust memory.
+# A number that large, however it is written, makes the whole document unreadable (a
+# failed page or a bad frame, reported), and never silently drops one quote.
+MAX_NUMBER_DIGITS = 4300
+
+
+def _bounded_float(text: str) -> Decimal:
+    value = Decimal(text)
+    if value and value.adjusted() >= MAX_NUMBER_DIGITS:
+        raise ValueError("a number is too large to read")
+    return value
+
+
+def _bounded_int(text: str) -> int:
+    if len(text.lstrip("-")) > MAX_NUMBER_DIGITS:
+        raise ValueError("a number is too large to read")
+    return int(text)
+
+
 def parse_json(text: str | bytes):
     """Non-integer numbers become exact Decimals straight from the text, integers stay
     `int` (plan v1.1 C5). The one parser for historical pages and live frames."""
-    return json.loads(text, parse_float=Decimal)
+    return json.loads(text, parse_float=_bounded_float, parse_int=_bounded_int)
 
 
 def decimal_field(value) -> Decimal:
@@ -114,20 +134,16 @@ def decimal_field(value) -> Decimal:
     raise ValueError("not an exact finite decimal")
 
 
-MAX_SIZE_DIGITS = 1000  # a resource guard only: int("1e999999999") would exhaust memory
-
-
 def size_field(value) -> int | None:
     """A quote size or bar volume, by VALUE: a finite integer >= 0 (`125`, `125.0`,
-    `1.25e2`) becomes a Python int, however large. Anything else returns None, which
-    invalidates that record only (plan §0). THE ONE PLACE for this rule."""
+    `1.25e2`) becomes a Python int, however large (C5: no digit limit). Anything else
+    returns None, which invalidates that record only (plan §0). THE ONE PLACE for this
+    rule."""
     if type(value) is int:
         return value if value >= 0 else None
     if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         return None
-    if value.adjusted() >= MAX_SIZE_DIGITS or value != value.to_integral_value():
-        return None
-    return int(value)
+    return int(value) if value == value.to_integral_value() else None
 
 
 def _exact_json(response, **_) -> None:

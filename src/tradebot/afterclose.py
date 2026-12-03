@@ -5,7 +5,8 @@ other than "was there a fresh quote"; there is no P&L, return or statistic.
 
 A session whose seal or download is incomplete is retried once after each of the next 5
 sessions (plan §7.6, rule 3). A seal still missing after the fifth retry is recorded as
-"unsealable": terminal, excluded, and never tried again.
+"unsealable": terminal, excluded, and never tried again. "No seal" includes one whose hash
+was recorded but can no longer be read before the download ever completed.
 """
 
 import hashlib
@@ -137,8 +138,13 @@ def seal_completions(permit: Permit, log: ShadowLog, day: date) -> str:
 def sealed_completions(paths: Paths, day: date) -> list[list]:
     """The entries of the sealed log named by the coverage record, or SealError."""
     try:
-        wanted = json.loads(summary_path(paths, day).read_text())["completion_log_sha256"]
+        record = json.loads(summary_path(paths, day).read_text())
+        if record.get("unsealable"):
+            raise SealError(f"{day} is unsealable (terminal)")
+        wanted = record["completion_log_sha256"]
         raw = seal_path(paths, day).read_bytes()
+    except SealError:
+        raise
     except Exception as error:
         raise SealError(f"no readable sealed log for {day}: {type(error).__name__}") from None
     if hashlib.sha256(raw).hexdigest() != wanted:
@@ -329,8 +335,13 @@ def after_close(
         summary["retried_after"] = retried
         done = summary["download_complete"] and summary["seal_ok"]
         summary["resolved"] = done or len(retried) >= MAX_RETRIES
-        # Terminal (§1.7): no seal and no retries left. Excluded, still counts toward D60.
-        summary["unsealable"] = sha is None and len(retried) >= MAX_RETRIES
+        # A session that once had both its seal and its full download is "completed"; a
+        # seal that goes bad AFTER that is the readiness and run checks' matter (§7.6).
+        summary["completed"] = bool(record.get("completed")) or done
+        # Terminal (§1.7): no usable seal, never completed, and no retries left.
+        summary["unsealable"] = (
+            entries is None and not summary["completed"] and len(retried) >= MAX_RETRIES
+        )
         summary["download_units"] = dict(tally)
         store.write_json(permit, path, summary)
         results.append(summary)

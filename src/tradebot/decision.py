@@ -33,7 +33,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from decimal import Decimal, localcontext
+from decimal import MAX_EMAX, MIN_EMIN, Decimal, Inexact, localcontext
 from typing import Protocol
 
 from tradebot.clock import Clock, elapsed_ms
@@ -422,6 +422,25 @@ def _answer_of(answer, kind: str) -> bool:
     return "confidence" not in answer or _probability(answer["confidence"])
 
 
+# Plan §3.3: the sum is 1 +- 0.01, compared exactly.
+_SUM_LOW, _SUM_HIGH = Decimal("0.99"), Decimal("1.01")
+# Values are already in [0, 1] and a body is at most MAX_BODY bytes, so an exact sum needs
+# no more digits than this unless an exponent is absurd; then the answer is refused.
+_SUM_DIGITS = 4 * MAX_BODY
+
+
+def _sums_to_one(values: list[Decimal]) -> bool:
+    """Exact: the context traps any rounding instead of performing it."""
+    with localcontext() as context:
+        context.prec = _SUM_DIGITS
+        context.Emin, context.Emax = MIN_EMIN, MAX_EMAX
+        context.traps[Inexact] = True
+        try:
+            return _SUM_LOW <= sum(values) <= _SUM_HIGH
+        except (Inexact, MemoryError):
+            return False
+
+
 def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
     if not _answer_of(answer, "choice"):
         return None
@@ -430,11 +449,8 @@ def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
         return None
     if not all(_probability(raw[k]) for k in options):
         return None
-    # Exact decimals from the text, so "1 +- 0.01" means exactly that.
-    with localcontext() as context:
-        context.prec = 100
-        if abs(sum(Decimal(raw[k]) for k in options) - 1) > Decimal("0.01"):
-            return None
+    if not _sums_to_one([Decimal(raw[k]) for k in options]):
+        return None
     if not isinstance(choice, str) or choice not in raw or raw[choice] != max(raw.values()):
         return None
     return {k: float(raw[k]) for k in options}
@@ -473,11 +489,9 @@ def _usage(data: dict) -> dict:
     }
 
 
-# A body that says something went wrong is not a success, whatever else it holds.
+# A body that says something went wrong is not a success, whatever else it holds. Any
+# other top-level field is metadata, and ignored: §3.3 narrows the checks to the answer.
 _ERROR_FIELDS = ("error", "errors", "refusal")
-# The documented response envelope (decisions-schema, and the keys seen in real replies).
-# The API is alpha: a field outside it means a shape we do not understand, so no answer.
-_ENVELOPE = {"id", "model", "provider", "answers", "annotations", "usage"}
 
 
 def classify(
@@ -516,8 +530,6 @@ def classify(
         return Classified("mismatch", "identity_mismatch", **common)
     if any(name in data for name in _ERROR_FIELDS):
         return Classified("match", "error_in_body", **common)
-    if not set(data) <= _ENVELOPE:
-        return Classified("match", "unknown_field_in_body", **common)
     answers = data.get("answers")
     parse = _price_answer if kind == "price" else _news_answer
     answer = parse(answers) if isinstance(answers, dict) else None

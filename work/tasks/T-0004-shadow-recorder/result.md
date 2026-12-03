@@ -10,8 +10,8 @@ Shadow mode is built: a historical downloader, a live shadow runner, an after-se
 evaluation window was downloaded and no shadow snapshot was taken. The live IEX and news streams
 have therefore **not** been exercised on real symbols by this code (see Limitations).
 
-Two review rounds failed it. "Round 3" below is current; where older sections differ from it,
-it governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
+Three review rounds failed it. "Round 4" below is current, then "Round 3"; where older sections
+differ, the newer governs. `origin/main` (plan v1.1 and the T-0003 simulator, `4f8139e`) is merged.
 
 Files, all under `src/tradebot/` unless noted:
 
@@ -28,6 +28,24 @@ Files, all under `src/tradebot/` unless noted:
 shared modules are kept above the new code because `engine.py` (T-0003's) still imports them.
 T-0003 also changes the panel line, `pyproject.toml`, `uv.lock` and `README.md`, so whichever PR
 merges second has small conflicts.
+
+## Round 4: fixes for the third verdict
+
+| Blocker | Fix | Tests (`test_findings_round2.py`) |
+| --- | --- | --- |
+| 1. Classification | The envelope allowlist is gone: unknown top-level fields are ignored. The answer object stays strict, and an `error`, `errors` or `refusal` field still means no answer. The probability sum is exact: Decimals from the JSON text, in a context that traps `Inexact`. | unknown top-level field still scores (price and news); unknown answer field does not; totals one unit inside and outside 0.99 and 1.01 at 2 to 20,000 places |
+| 2. Ordering | `drive` merges receipts and scheduled actions by timestamp: nothing received after the next action's time is handled before that action; items received at it come first. | overdue warm and snapshot with an identity mismatch at κ+1 µs to κ+999 µs: the snapshot dispatches, then the freeze |
+| 3. Sizes | The 1,000-digit guard is gone. | `125` = `125.0` = `1.25e2`; large values the same as integer, `.0` and exponent literals |
+| 4. Seals | Any unreadable seal of a session that never completed (seal and full download) is a failed attempt, with or without a recorded hash, and is terminally `unsealable` after the fifth retry. A completed session whose seal breaks later is left to the readiness and run checks. | interrupted before download, then truncated, edited, deleted or replaced by a directory; completed-then-broken |
+
+**One parser limit remains, to decide if you disagree.** A raw length limit alone cannot stop
+`1e999999999` (short text, 400 MB integer). So `parse_json` refuses a number of 10^4300 or more in
+any notation, which is Python's own limit for integer literals and for turning an int back into
+text. The whole document fails (a reported bad frame or failed download unit); no single quote is
+silently dropped.
+
+Smoke on this code: 32 of 32 calls scored, price calls sent 6-14 ms after κ, $0.00038. Total
+reported spend $0.0025. Tests: 1,338 passed, none skipped.
 
 ## Round 3: fixes for the second verdict
 
@@ -49,11 +67,6 @@ epoch ns | None}` from the sealed log only, and raises `SealError` without a mat
 
 §3.3 has no second implementation to import: main's simulator takes already-classified answers.
 `decision.classify` is the only one, and calibration and replay should call it.
-
-**The envelope allowlist** (`id`, `model`, `provider`, `answers`, `annotations`, `usage`) comes from
-OpenRouter's schema page and the keys seen in real replies on 2026-12-03. If OpenRouter adds a
-field, every answer becomes `unknown_field_in_body` (no scores, visible in the counts) until
-the list is updated.
 
 Smoke on this code: 32 of 32 calls scored, price calls sent 4-13 ms after κ, $0.00038. A key-name
 probe cost $0.000087. Total reported spend: $0.0021. Tests: 1,277 passed, none skipped.
@@ -133,7 +146,7 @@ they differ (C8.5, C8.6 completion, C5 sizes):
 
 ## Acceptance criteria
 
-1. **Tests and CI, no network or keys.** `uv run pytest`: 1,277 passed. `tests/conftest.py` blocks
+1. **Tests and CI, no network or keys.** `uv run pytest`: 1,338 passed. `tests/conftest.py` blocks
    sockets and removes keys. `scripts/ci-local` and the GitHub check: see the PR.
 2. **M0 gate and smoke separation:** `test_findings_gate.py`, `test_gate_download.py`.
 3. **Snapshot cutoff, eligibility, identity, news:** `test_runner.py`,

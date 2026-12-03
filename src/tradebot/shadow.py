@@ -175,20 +175,26 @@ def _process_one(runner: SessionRunner, at, kind: str, source: str, payload) -> 
 
 
 def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock: Clock) -> None:
-    """Run `(when, action)` events in order. Everything received at or before `when` is
-    processed before the action, so answers precede snapshots at the same time (§4.1)."""
+    """Run `(when, action)` events and what arrives, merged in timestamp order (§4.1).
+
+    Nothing received after the next action's time is handled before that action, however
+    late the driver is: an overdue snapshot runs before any later reply. Items received AT
+    its time come first (step 1 before step 6)."""
     pending = deque(sorted(events, key=lambda e: e[0]))
+    held: list[tuple] = []  # received, not yet due
     while pending:
         when, action = pending[0]
-        wait = (when - clock.now()).total_seconds()
-        if wait >= 0:  # `when` itself must be over before the action
-            process(runner, inbox.drain(min(max(wait, 0.001), 0.2)))
-            continue
-        items = inbox.drain()
-        process(runner, [x for x in items if x[0] <= when])
-        guarded(runner, action)
-        process(runner, [x for x in items if x[0] > when])
-        pending.popleft()
+        now = clock.now()  # read before draining: if over, the drain has all of `when`
+        wait = (when - now).total_seconds()
+        timeout = 0 if wait < 0 else min(max(wait, 0.001), 0.2)
+        held += inbox.drain(0 if held and wait < 0 else timeout)
+        due = [x for x in held if x[0] <= when]
+        held = [x for x in held if x[0] > when]
+        process(runner, due)
+        if wait < 0:  # `when` is over
+            guarded(runner, action)
+            pending.popleft()
+    process(runner, held)
 
 
 def bar_events(

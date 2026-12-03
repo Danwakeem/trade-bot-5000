@@ -428,9 +428,9 @@ def test_a_committed_entry_survives_a_killed_process(tmp_path, die_before_entry)
 GOOD_SIZES = [("125", 125), ("125.0", 125), ("1.25e2", 125), ("0", 0), ("-0.0", 0),
               ("9007199254740993", 2**53 + 1), ("9007199254740993.0", 2**53 + 1),
               (str(2**63 - 1), 2**63 - 1), (str(2**63), 2**63), (str(2**64 + 1), 2**64 + 1),
-              (f"{2**70}.0", 2**70), ("1e30", 10**30)]  # fmt: skip
+              (f"{2**70}.0", 2**70), ("1e30", 10**30), ("1e1000", 10**1000)]  # fmt: skip
 BAD_SIZES = ["1.5", "-1", "1.0000000000000000000001", "NaN", "Infinity", '"100"', "true",
-             "null", "1e999999999"]  # fmt: skip
+             "null"]  # fmt: skip
 
 
 def size_frame(field, text):
