@@ -21,7 +21,7 @@ from tradebot.market import ET, Bar
 from tradebot.support import QuoteBook, Tick
 
 KEY = "sk-or-test-0123456789abcdef"
-COMMIT = "017d96c" + "ab" * 16 + "c"
+COMMIT = "80ec42a" + "ab" * 16 + "c"
 LINES = [
     "feed=iex result=pass pages=1",
     "feed=sip result=pass pages=1",

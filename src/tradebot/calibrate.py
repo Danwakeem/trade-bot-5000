@@ -60,7 +60,7 @@ PIN_RULE = (
 )
 ROOT = Path(__file__).parents[2]
 PLAN = "docs/research/edge-test-plan.md"
-PLAN_COMMIT = "017d96c"  # v1.1, as pre-registered
+PLAN_COMMIT = "80ec42a"  # v1.2, the plan in force
 
 
 class Stop(Exception):
@@ -287,10 +287,8 @@ class ModelRun:
         self.call(news_key(pair), "news", body, {"symbol": pair.symbol})
 
     def run(self, cases: Sequence[data.Case], pairs: Sequence[Pair]) -> None:
-        # OPEN QUESTION (result.md): §3.4 lists "no-news, then with-news" before the
-        # headline pairs, but a with-news request needs the judgments of those pairs. So:
-        # no-news in case order, headlines in queue order, with-news in case order. The
-        # first call, which sets I_m, is the same under any reading.
+        # §3.4 phases: A, every no-news call in case order; B, the headline pairs in queue
+        # order; C, every with-news call in case order. I_m spans the whole sequence.
         for case in cases:
             self.price(case, "no_news", None)
         for pair in pairs:
