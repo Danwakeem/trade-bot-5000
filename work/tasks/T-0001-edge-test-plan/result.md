@@ -5,7 +5,12 @@ author: architect
 
 ## Summary
 
-`docs/research/edge-test-plan.md` (version 1, revision 5) is the pre-registered plan for the net-edge test. It implements the founder decisions of 2026-12-02: D-0021 (panel: four paid models, with `perplexity/pplx-decider-v1.2` replacing the free model), D-0022 (quote fills, submit at bar close + 1.5 s) and D-0023 (execution-feed rule). D-0022 supersedes the contract's bar-fill wording.
+`docs/research/edge-test-plan.md` (version 1, revision 6) is the pre-registered plan for the net-edge test. It implements the founder decisions of 2026-12-02: D-0021 (panel: four paid models, with `perplexity/pplx-decider-v1.2` replacing the free model), D-0022 (quote fills, submit at bar close + 1.5 s) and D-0023 (execution-feed rule). D-0022 supersedes the contract's bar-fill wording.
+
+**Revision 6** closes the two round-5 blockers:
+
+- **Monotonic freezes.** §4.1 now has a single freeze rule: `Φ_m` = the minimum over the effective times of all freeze events, whatever their source. A later or deferred freeze never overwrites or moves an earlier one that has already taken effect. A deferred freeze is discarded if the model is already frozen when its time arrives. Copy cutoffs and the random baseline's (B2) candidate set depend only on `Φ_m`. Fixture 22 covers this.
+- **Acyclic manifest.** §6.2 states the dependency order `M0 → M2 → readiness evaluations → S*`. M2 records only M0's hash and never waits on M1. M1 depends only on M0, and its deadline seal is calendar-based (the close of session 60), with no readiness evaluation, download or M2 needed. So it applies even when an earlier trigger session already fixed the sample. Fixtures 23 and 24 cover M2 before M1, and a sample fixed at session 40 with M1 still pending at session 60.
 
 §4.1 (the event procedure) remains the single normative source. Revision 5 fixes round-4 findings R4-1 to R4-3 inside §4.1 and extends its generated-fixture list (items 14–21) instead of adding separate prose rules.
 

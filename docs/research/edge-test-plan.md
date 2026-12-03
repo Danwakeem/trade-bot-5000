@@ -1,6 +1,6 @@
 # Edge-test plan (pre-registered), version 1
 
-Status: **proposed** (T-0001), revision 4. The founder's merge of this file is the act of pre-registration (D-0001).
+Status: **proposed** (T-0001), revision 6. The founder's merge of this file is the act of pre-registration (D-0001).
 
 Written 2026-12-02 by the architect agent. No market data, prices or news from any date were looked at while writing it. None from the evaluation window, which starts with the 2026-11-17 session (§1.3), exists in the repository.
 
@@ -330,6 +330,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 - **Cases:** for each case, the snapshot record (features, decidable and news-covered flags, and the **snapshot quote `Q_i`**: its `t`, receipt time, bid and ask), and for each model and variant the decision (`score` or `none`). `Q_i` is the only quote used for the case's limit price, size, spread and distance `D`.
 - **Simulation copies.** Strategies run in independent simulation copies, one per comparison sample.
   - A copy belonging to comparisons of model `m` has cutoff `C = Φ_m` if `m` freezes, otherwise `C = ∞`.
+  - **Freeze rule (monotonic).** `Φ_m = min` over the effective times of **all** freeze events for `m`, whatever their source: eligible mismatches take effect at receipt, ineligible ones at the next snapshot (step 1). Once a freeze has taken effect, a later or deferred freeze event for `m` changes nothing. A deferred freeze whose time is after an already effective `Φ_m` is discarded, and it never moves `Φ_m`. `status_m`, every copy's `C` and B2's candidate set (§5.3) all depend only on this single value `Φ_m`.
   - Each baseline is simulated separately in each copy, so B3 and B4 may be simulated more than once.
   - Each copy holds, per strategy, these position records:
 
@@ -349,8 +350,8 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
    1. **Eligibility first.** The response is **eligible** if its call was sent by `κ + 100 ms` of its case (news calls: always sent on time by definition), it was received at or before `σ` of its case (news calls: no `σ` limit), and its latency is at most 1,000 ms. Eligibility is decided before anything else and is never changed by classification.
    2. **Classification** (§3.3) is applied to every received response, eligible or not, and logged as identity telemetry.
    3. **Identity side effect:**
-      - eligible and an identity mismatch, with `status_m = active`: freeze **now**, `Φ_m = x`. In every copy with `C = Φ_m`, cancel all `PENDING` records (reason `freeze`).
-      - ineligible and an identity mismatch, with `status_m = active`: **deferred freeze** at `Φ_m` = the first snapshot time `κ_j` strictly after `x`. It is applied at step 1 of that timestamp, before that timestamp's dispatch (step 6). So it affects only cases from the next snapshot onward.
+      - eligible and an identity mismatch, with `status_m = active`: freeze **now**, `Φ_m = x` (the freeze rule above; any pending deferred freeze for `m` is discarded). In every copy with `C = Φ_m`, cancel all `PENDING` records (reason `freeze`).
+      - ineligible and an identity mismatch, with `status_m = active`: schedule a **deferred freeze** at the first snapshot time `κ_j` strictly after `x`. At step 1 of `κ_j`, it takes effect (`Φ_m = κ_j`) only if `status_m` is still `active`; otherwise it is discarded. It is applied before that timestamp's dispatch (step 6), so it affects only cases from the next snapshot onward.
    4. **Decision:** recorded only if the response is eligible, in class 3 with all checks passing, and `status_m` is `active` at the moment it is processed. Otherwise the decision is `none`. An ineligible response never trades.
 
    A mismatch processed earlier at the same `x` therefore blocks decisions processed after it.
@@ -436,7 +437,10 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 18. M2 missing for several sessions, then arriving: queued evaluations run in order and give the same counts as on-time evaluations;
 19. `D60` falling on a non-shadow session and on an outage session;
 20. a shadow session whose download stays incomplete for 5 more sessions (excluded) and one that completes on a retry (included);
-21. M1 sealed by completion, by the deadline, and at M0 when news entitlement is `no`.
+21. M1 sealed by completion, by the deadline, and at M0 when news entitlement is `no`;
+22. an eligible mismatch freezes at time `A`; an ineligible mismatch received before `A` then defers to snapshot `B > A`: `Φ_m` stays `A`, the deferred event is discarded, and B2's candidate set uses `C = A`;
+23. M2 recorded before M1: readiness evaluations run, and M1 is sealed later by its own rule;
+24. the sample fixed by `S*` = session 40 while M1 is still pending: M1 is sealed "not computable" at the close of `D60`, the run then proceeds on the session-40 sample, and no readiness evaluation after session 40 is needed.
 
 ### 4.2 Distances **[founder choice]**
 
@@ -506,7 +510,7 @@ B1 has no loss halt. It may hold all ten symbols at once, at small amounts.
 
 B2 is matched to `Z` within the same copy. It applies the position, slot and exposure limits of D-0006, but not the halt **[founder choice]**.
 
-**Candidates** for `Z`'s trade `n` (symbol `s`, session `d`, duration `h_n`): the `σ_j` of in-support cases of `s` on `d` with `σ_j < C` and `σ_j + h_n ≤ F`, sorted ascending.
+**Candidates** for `Z`'s trade `n` (symbol `s`, session `d`, duration `h_n`): the `σ_j` of in-support cases of `s` on `d` with `σ_j < C` (`C = Φ_m`, the single value given by the §4.1 freeze rule, or `∞`) and `σ_j + h_n ≤ F`, sorted ascending.
 
 A candidate is **accepted** if all of these hold:
 
@@ -582,8 +586,10 @@ The manifest is append-only. Each part is hashed, and each later part records th
 | Part | Contents | Must exist before | If missing |
 | --- | --- | --- | --- |
 | **M0** pre-shadow | plan commit; `EXEC_FEED` outcome and probe lines (D-0023); panel; endpoint listings and pinned tags; `I_m`; news entitlement (`yes` or `no`, from founder probes 1–2; inconclusive means not done); thresholds and comparators of the 8 decision strategies and B3; B4-no-news fit (`C`, coefficient hash) and threshold | any evaluation-window data download (replay included) and the first shadow snapshot | Shadow mode and replay do not start. |
-| **M1** B4-news | per model: training-headline judgments hash, B4-news-m fit, threshold and comparator, **or a terminal "not computable (reason)" record** | the run | M1 is **sealed** at the earliest of: (a) all four entries are fits or terminal records; (b) the deadline evaluation (§7.6), at which each missing entry becomes "not computable (not fitted by the deadline)"; (c) M0, if news entitlement is `no`, when all four are terminal at once. Once sealed, M1 never changes. |
-| **M2** fee lock | CAT per-share rate | **any readiness evaluation** (§7.6) | Readiness evaluations do not run; they queue in session order (§7.6). The run cannot happen. M2 records the hash of M0, and of M1 if M1 is already sealed. |
+| **M1** B4-news | per model: training-headline judgments hash, B4-news-m fit, threshold and comparator, **or a terminal "not computable (reason)" record**; records the hash of M0 only | the run | M1 is **sealed** at the earliest of: (a) all four entries are fits or terminal records; (b) the **calendar close** of `D60` (16:00 ET, or 13:00 on a half session), at which each missing entry becomes "not computable (not fitted by the deadline)"; (c) M0, if news entitlement is `no`, when all four are terminal at once. Rule (b) depends only on the calendar. It needs no readiness evaluation, download or M2, so it applies even when an earlier `S*` already fixed the sample. Once sealed, M1 never changes. |
+| **M2** fee lock | CAT per-share rate; records the hash of M0 only | **any readiness evaluation** (§7.6) | Readiness evaluations do not run; they queue in session order (§7.6). The run cannot happen. M2 never waits on M1. |
+
+**Dependency order (acyclic):** `M0 → M2 → readiness evaluations (in session order) → S*`. M1 depends only on M0 and is sealed by its own rule; nothing that seals M1 waits on M1, M2 or any evaluation. The run needs all four: M0, M2, `S*` and a sealed M1.
 
 **Order of work:**
 
@@ -654,9 +660,9 @@ Each evaluation runs the simulator from scratch over all sessions up to `s_k` an
 - **frozen-final:** at the evaluation of the freeze session, ready if its cut sample meets both minimums, otherwise "not tested (insufficient sample after freeze)".
 - **not tested:** calibration failed, degenerate scores, no endpoint, identity before the window, or no news data (news variants only, when news entitlement is "no" in M0).
 
-**Trigger session `S*`:** the first `s_k` whose evaluation finds every decision strategy ready, frozen-final or not tested. **Run:** as soon as `S*` is found **and** M1 is sealed. The sample is all sample days up to and including `S*`, fixed by `S*` and not by when M1 arrives.
+**Trigger session `S*`:** the first `s_k` whose evaluation finds every decision strategy ready, frozen-final or not tested. **Run:** as soon as `S*` is found **and** M1 is sealed. The sample is all sample days up to and including `S*`, fixed by `S*` and not by when M1 arrives. Once `S*` is found, no further readiness evaluations are needed; a still-pending M1 is sealed at the calendar close of `D60` at the latest (§6.2).
 
-**Deadline [founder choice]:** `D60` is the 60th regular session from 2026-11-17 on Alpaca's calendar, whether it is a shadow session, an outage or a non-shadow session. If no `S*` is found by the evaluation of `D60`, then `S* = D60`: the sample is all sample days up to and including `D60`, strategies not ready are "not tested (insufficient sample)", and M1 is sealed at that evaluation (§6.2). Shadow sessions up to `D60` whose downloads are unresolved block the evaluation of `D60` only until they resolve under rule 3 above.
+**Deadline [founder choice]:** `D60` is the 60th regular session from 2026-11-17 on Alpaca's calendar, whether it is a shadow session, an outage or a non-shadow session. If no `S*` is found by the evaluation of `D60`, then `S* = D60`: the sample is all sample days up to and including `D60`, and strategies not ready are "not tested (insufficient sample)". M1 is sealed by the calendar rule in §6.2, not by this evaluation. Shadow sessions up to `D60` whose downloads are unresolved block the evaluation of `D60` only until they resolve under rule 3 above.
 
 The stopping time depends on fills, so it is not fully independent of prices. No P&L is read before the run.
 
