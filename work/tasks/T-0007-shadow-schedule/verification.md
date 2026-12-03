@@ -1,8 +1,27 @@
 ---
 task: T-0007
 reviewer: reviewer
-verdict: fail
+verdict: pass-with-notes
 ---
+
+## Round 3 — removal blocker resolved
+
+Reviewed the staged round-3 script and test changes in the designated worktree. `scripts/agent-git fetch origin` and `git merge --ff-only origin/t-0007-shadow-schedule` left the branch at `5b91ad8` with the fix staged locally. The verdict covers that staged implementation, not the older pushed head. The GitHub checks listed below are round-2 evidence; require green checks for the new PR head once pushed.
+
+`bash scripts/shadow-schedule.test.sh`: **30 passed, 0 failed**; `shellcheck scripts/shadow-schedule scripts/shadow-schedule.test.sh` and `git diff --cached --check`: exit 0. No real launchd commands were run during this review. The exit-113 interpretation is specific to the target Mac's reported behavior; the independent fake supplied that exit status.
+
+| Independent fake `launchctl` probe | Observed |
+| --- | --- |
+| `bootout` exit 5, `print` exit 1; then a missing `launchctl` executable | Both returned 1, reported uncertainty on stderr, printed no success, and retained both plists byte-for-byte. Both round-2 failures are resolved. |
+| `bootout` exit 5 and `print` exit 0 (still loaded) | Exit 1; both plists retained. |
+| `bootout` exit 3 and `print` exit 113 (already absent) | Exit 0, `removed`, both stale plists deleted. |
+| `bootout` exit 0 | Exit 0, `removed`, both plists deleted; no unnecessary `print` calls. |
+| Mixed success/absence and lookup errors 77 or 78 | Exit 1; only the plist whose service could not be confirmed unloaded was retained. |
+| `bootout` exit 113 but `print` exit 1 | Exit 1, both plists retained; the absence status counts only from `print`. |
+
+`scripts/shadow-schedule:109–130` now distinguishes successful unload, confirmed absence, and an unknown result. No blockers remain in the staged changes. Round 2's XML, schedule, and safety findings are unchanged.
+
+## Round 2 evidence (historical)
 
 ## Criteria
 
@@ -21,9 +40,9 @@ verdict: fail
 - The task confines itself to local Mac jobs (D-0009), an agent-operated install (D-0026), and local logs. The separate D-0028 coverage check remains out of scope (`contract.md:35–38`); no third-party alerting was added. Both runner entry points still require M0 (`src/tradebot/shadow.py:520–532,552–561`); real installation is deferred until the contract's T-0006 dependency is met.
 - The plist arguments are static `run`/`after-close` calls (`scripts/shadow-schedule:84–89`); no input from news or models becomes shell code. `scripts/shadow-session:49–51` invokes the unchanged runner through `scripts/with-keys`, which requires a paper URL and a paper key (`scripts/with-keys:18–36`). The runner uses data clients and a paper calendar (`src/tradebot/alpaca_data.py:154–190`); `git grep -nEi 'submit_order|cancel_order|replace_order|TradingClient|/v2/orders|close_position' -- src scripts` found no hits. The schedule adds no live endpoint, order path, credential, or tunnel URL.
 
-## Blocking issues
+## Round 2 blocking issue (resolved in round 3)
 
-1. **Still open: failed lookup is mistaken for confirmed absence.** `scripts/shadow-schedule:109–124` suppresses the `bootout` result and treats every nonzero `print` status as proof that the job is gone. The injected lookup and missing-command failures above reproduce criterion 3's false success. Distinguish verified absence or successful unload from an unknown state; when neither can be established, retain the plist and report failure. The round-1 XML blocker is resolved.
+1. **Failed lookup was mistaken for confirmed absence.** Round 2 suppressed the `bootout` result and treated every nonzero `print` status as proof that the job was gone. The injected lookup and missing-command failures above reproduced criterion 3's false success. Round 3 fixes this as verified above; the round-1 XML blocker was already resolved.
 
 ## Suggestions
 

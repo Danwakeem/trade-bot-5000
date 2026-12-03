@@ -1,7 +1,7 @@
 ---
 id: T-0007
 title: Schedule shadow sessions and the after-close job
-status: in-review
+status: done
 objective: INIT-001
 assignee: executive
 reviewer: reviewer
