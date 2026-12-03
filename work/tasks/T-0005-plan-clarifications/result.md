@@ -20,7 +20,7 @@ Rule per item:
 ### Round 2 (after the first review failed)
 
 1. **C7, calibration of news strategies:** a news strategy's score is defined only where news features exist. On a news bar it is the valid with-news `P(up)`, otherwise there is no score. On a non-news bar it is the same model's no-news `P(up)`, and that is the strategy's definition, not a stand-in. Calibration builds news features from §2.2's history judgments and applies the same rule. If entitlement is `no`, the news strategies are not tested. Replay has no news strategies.
-2. **C5, types:** these are `Decimal`: every API price, size and volume, plus `N`, `L`, `P_e`, exposure, `D`, `S`, `T`, P&L, fees, B1 and B2. These are float64: features, scores, `θ` and statistics. Prices and sizes are parsed from JSON text straight into `Decimal` and stored losslessly (text or `DECIMAL`); a float path is a defect. Inexact `+ − ×` fails closed. §0 is updated to match. T-0004 needs a code change here, because its `download.py`, `stream.py` and `store.py` use floats.
+2. **C5, types:** these are `Decimal`: every API price, size and volume, plus `N`, `L`, `P_e`, exposure, `D`, `S`, `T`, P&L, fees, B1 and B2. These are float64: features, scores, `θ` and statistics. Prices and sizes are parsed from JSON text straight into `Decimal` and stored losslessly (text or `DECIMAL`); a float path is a defect. Inexact `+ − ×` fails closed. §0 is updated to match.
 3. **§9 vs C3:** §9 now says an eligible mismatch freezes at receipt and an ineligible one at the next scheduled eligible `κ`. Every other mention already agreed.
 4. **Fixture 25:** now a full trace from the session start: B's earlier trade, per-second quotes at 49.99/50.00, fills at `σ = 15:46:01.500`, and `vol_1m_bps = 357.7`, giving `D = 5.99881…`, `S = 44.00` and `T = 56.00`. The checks at 15:47–15:50 give A −2.00 and B −1.59997088, so neither halts. The update at 15:50:58 has no check, and only the 15:51:00 check can halt.
 5. **Step 1.1 causality:** a price response is eligible only if all of these hold:
@@ -32,7 +32,7 @@ Rule per item:
 
    Step 1 runs before step 6, so a receipt at exactly `κ` is ineligible. It also runs before step 7, so a receipt at exactly `σ` counts. Headline responses keep only the latency bound. Ineligible responses are still classified and keep their identity side effect. This matches the T-0003 code. Fixture 32 covers it.
 
-### T-0004 rows (C8); every rule adopts the recorder's current behavior, so no code change is needed
+### T-0004 rows (C8)
 
 1. `news_minutes_since_material` with no material judgment is 60.
 2. Symbol order is ascending code points (alphabetical).
@@ -44,12 +44,30 @@ Rule per item:
    - collapse with `" ".join(split())`;
    - keep the first 300 code points.
 4. `updatedBars` is not subscribed; the first received version of a bar is the one used.
-5. A snapshot record counts as "at κ" if completed strictly before `σ`. Otherwise it is an outage.
+5. Support is decided at `κ` (round 3). The record's commit must return before `σ`, or the case is an outage for everyone.
 6. A frozen model gets no more shadow headline calls, and its queue is dropped. The January training calls are unaffected.
 7. A headline pair still unsent at exactly `r + 10 min` is dropped.
 8. Duplicate JSON keys make a body unparsable, so it is class 1.
 9. The client aborts a call after 1,000 ms. A body received at ≤ 1,000 ms is processed; a slower one is a timeout with no telemetry.
 10. Smoke runs use pre-window dates only, even with M0.
+
+
+### Round 3 (after the second review failed)
+
+1. **C5 arithmetic:** prices, money, `L`, `P_e`, `D`, `S`, `T`, fees and P&L are Decimal at precision 50, and share counts, sizes and volumes are `int`.
+   - `D`'s volatility term is float64, `1.5 * (math.sqrt(5.0) * v / 10000.0) * float(P_e)`. It is converted once with `Decimal(repr(vt))`.
+   - `N = int(Decimal("2000") // L)` is exact integer division and never exceeds the limit.
+   - Any other inexact Decimal result is a defect and stops the run. The exceptions are the listed rounding points: the cent quantizes of `S` and `T`, the daily fee ceiling, the B1 and B2 divisions and `float()` for statistics.
+   - Prices and sizes with more than 20 significant digits or more than 10 decimal places are invalid. This bound keeps all `+ − ×` exact.
+   - I re-ran both fixtures with `decimal.Inexact` trapped outside the rounding points:
+     - Fixture 28: `repr(vt) = "0.2500000025156"`, `P_e ∓ D = 41.3899999974844 / 41.8900000025156`, so `S = 41.38` and `T = 41.90`.
+     - Fixture 25: `repr(vt) = "5.99881136663756"`, so `S = 44.00` and `T = 56.00`, with `N = 40` and `45`. B's fees are 0.049970880 and realized P&L is +0.400029120. The 15:47–15:50 checks give A −2.00 and B −1.599970880. At 15:51:00 A is −1000.00 and halts, and B is −999.999970880 and does not halt. No trap fired.
+2. **Support timing (C8.5, §1.7):** support is (a) decidable and (c) news-covered, decided once at `κ_i` from data received by `κ_i`.
+   - The snapshot write is a separate outage condition. It is fixed at `σ_i` before step 1. "Written" means the log commit returned, with the completion time stamped after the commit.
+   - An outage case is excluded for everyone. "In support" for trading and counting means in support and not an outage.
+   - Step 6 computes the snapshot, decides support, starts the write and dispatches without waiting for it. Step 7 skips outages.
+   - §1.6, §1.7, step 1.1(a), C8.5, fixture 32 (a new late-commit bullet) and A10 agree.
+3. **Code-status claims:** removed from the plan (C8's closing sentence) and from this file. Recorder alignment is tracked in T-0004.
 
 ## Acceptance criteria
 
