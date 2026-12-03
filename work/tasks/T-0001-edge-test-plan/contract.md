@@ -1,7 +1,7 @@
 ---
 id: T-0001
 title: Write the pre-registered edge-test plan
-status: in-review
+status: done
 objective: INIT-001
 assignee: architect
 reviewer: founder

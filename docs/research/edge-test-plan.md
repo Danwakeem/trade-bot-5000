@@ -438,7 +438,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 19. `D60` falling on a non-shadow session and on an outage session;
 20. a shadow session whose download stays incomplete for 5 more sessions (excluded) and one that completes on a retry (included);
 21. M1 sealed by completion, by the deadline, and at M0 when news entitlement is `no`;
-22. an eligible mismatch freezes at time `A`; an ineligible mismatch received before `A` then defers to snapshot `B > A`: `Φ_m` stays `A`, the deferred event is discarded, and B2's candidate set uses `C = A`;
+22. an ineligible mismatch is received first and schedules a deferred freeze at snapshot `B`; then, at time `A < B`, an eligible mismatch freezes the model (`Φ_m = A`); at `B` the deferred event is discarded, `Φ_m` stays `A`, and B2's candidate set uses `C = A`;
 23. M2 recorded before M1: readiness evaluations run, and M1 is sealed later by its own rule;
 24. the sample fixed by `S*` = session 40 while M1 is still pending: M1 is sealed "not computable" at the close of `D60`, the run then proceeds on the session-40 sample, and no readiness evaluation after session 40 is needed.
 
@@ -579,7 +579,7 @@ The method uses no outcomes, so it does not guarantee a trade rate. Realized rat
 
 ### 6.2 Freeze manifest (ordered)
 
-The manifest is append-only. Each part is hashed, and each later part records the hash of the earlier ones.
+The manifest is append-only. Each part is hashed. M1 and M2 each record only M0's hash; they are independent branches (see the dependency order below the table).
 
 **Internal P&L vs exposure.** The simulator must compute P&L internally (the daily-loss check, §4.1 step 4) to know which trades happen. That internal value is never **exposed** before the run: before the run, the harness writes, logs and displays only counts, statuses and coverage results, never P&L, returns, test statistics or p-values.
 
@@ -591,14 +591,14 @@ The manifest is append-only. Each part is hashed, and each later part records th
 
 **Dependency order (acyclic):** `M0 → M2 → readiness evaluations (in session order) → S*`. M1 depends only on M0 and is sealed by its own rule; nothing that seals M1 waits on M1, M2 or any evaluation. The run needs all four: M0, M2, `S*` and a sealed M1.
 
-**Order of work:**
+**Expected order of work** (an example schedule; the dependency order above governs):
 
 1. calibration calls (December), then M0;
 2. replay and shadow;
-3. B4-news training-headline judgments on 2027-01-01 to 2027-01-04, then the fits, then M1;
-4. CAT rate, then M2;
-5. readiness evaluations in session order, once M2 exists (counts only);
-6. the run.
+3. two independent branches, in either order:
+   - **M1 branch:** B4-news training-headline judgments on 2027-01-01 to 2027-01-04, then the fits, then M1;
+   - **M2 branch:** CAT rate, then M2, then readiness evaluations in session order (counts only);
+4. the run, once M0, M2, `S*` and a sealed M1 all exist.
 
 ## 7. The test
 

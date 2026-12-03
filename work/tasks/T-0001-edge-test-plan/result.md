@@ -36,6 +36,8 @@ author: architect
 
 Confidence: high that each event, reply and sequencing state now has one outcome under §4.1, §6.2 and §7.6. Medium on the volume, timeline and cost assumptions.
 
+**Founder acceptance (2026-12-03).** The founder accepted all 18 defaults under Proposals unchanged, recorded as D-0025 (PR #6). The decisions this plan depends on are therefore D-0021 (panel), D-0022 (quote fills), D-0023 (execution-feed rule) and D-0025 (the 18 defaults), in addition to the decisions quoted in the contract. The review closed with pass-with-notes in round 6; both editorial notes are applied.
+
 ## Acceptance criteria
 
 1. **Complete and reproducible.** Met. §4.1 is normative, with 21 required generated fixtures, and Appendix A steps through it with step numbers.
