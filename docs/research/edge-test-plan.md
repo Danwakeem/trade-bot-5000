@@ -1,6 +1,6 @@
-# Edge-test plan (pre-registered), version 1
+# Edge-test plan (pre-registered), version 1.1
 
-Status: **proposed** (T-0001), revision 6. The founder's merge of this file is the act of pre-registration (D-0001).
+Status: version 1.0 was pre-registered when PR #4 merged (D-0001, D-0025). Version 1.1 (T-0005) adds clarifications and example corrections only; it changes no founder-set value. See the version history at the end.
 
 Written 2026-12-02 by the architect agent. No market data, prices or news from any date were looked at while writing it. None from the evaluation window, which starts with the 2026-11-17 session (§1.3), exists in the repository.
 
@@ -52,7 +52,7 @@ Parameters marked **[founder choice]** have a written default. Merging unchanged
   - 2026-12-25, 2027-01-01, 2027-01-18 and 2027-02-15 closed.
 - A **bar** is an Alpaca 1-minute bar. Its timestamp `t` is the start of its minute ([Market Data FAQ](https://docs.alpaca.markets/us/docs/market-data-faq)). Bar `i = 0` starts at 09:30. **Decision time** `τ_i = t_i + 60 s`.
 - **Snapshot time** `κ_i = τ_i + 0.5 s`. **Submission time** `σ_i = τ_i + 1.5 s`.
-- `ln` is the natural log; bps = 1/10,000; arithmetic is float64.
+- `ln` is the natural log; bps = 1/10,000. Features, scores and statistics use float64; money uses exact decimal arithmetic and the rounding points of §4.1 rule C5.
 - Random draws use NumPy `default_rng` with the stated seeds.
 
 ### Time convention
@@ -64,6 +64,7 @@ Parameters marked **[founder choice]** have a written default. Merging unchanged
 - `q_F(x)` is **fresh** if `x − t ≤ 5 s`.
 - `X` denotes the execution feed (`EXEC_FEED`).
 - **Receipt rule (shadow features only):** a bar or quote counts for the snapshot at `κ_i` if its `t ≤ τ_i` **and** it was received at or before `κ_i`.
+- **Execution quotes use exchange time only** (§4.1 rule C6): every use of `q_X` (§4.1 steps 2–4 and 7, B1, B2, coverage) orders and ages quotes by `t` alone, with no receipt condition, in shadow and replay alike. The receipt rule above applies only to snapshot features and `Q_i`.
 
 ### Accounts
 
@@ -105,7 +106,7 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 **Replay (sensitivity only).** Window sessions before shadow starts, 2026-11-17 to the day before the first shadow session. Replay is a reported sensitivity that decides nothing. It differs from shadow as follows:
 
 - **Inputs:** Alpaca's historical IEX bars and quotes, with `t ≤ τ_i`. Historical bars are final versions and may include late corrections the live bot would not have had ([Real-time Stock Data](https://docs.alpaca.markets/us/docs/real-time-stock-pricing-data)). That is the reason replay cannot be primary.
-- **No news:** replay runs only the 4 no-news strategies and the no-news baselines.
+- **No news:** replay runs only the 4 no-news strategies and the no-news baselines (B1 and B2 matched to the no-news strategies, B3, B4-no-news). **The 4 news strategies and B4-news-m do not exist in replay** (§4.1 rule C7): they are not simulated, and no replay strategy may be built from no-news scores under a news label, because replay has no news bars and no normal bars, only no news.
 - **Simulated clock:**
   - calls are made one at a time, in case order (session, `τ`, panel order, symbol);
   - each call's simulated dispatch time is `κ_i` and its simulated receipt time is `κ_i +` measured latency;
@@ -313,7 +314,7 @@ Whether the Decisions endpoint honors `provider.only` is **not verified**. The i
 
 `I_m` is the `(model, provider)` pair of the first response in class 2 or 3 of §3.3. If its `provider` differs from the expected provider of the pinned endpoint, the model is "not tested (identity)". Any later mismatch during calibration has the same result.
 
-**Mismatch timing.** Defined only in §4.1 step 1: an eligible mismatching response freezes at its receipt time; an ineligible one freezes at the next snapshot time. This applies to price calls, news calls and the January B4-news training-headline calls (which have no `σ`, so they are eligible when their latency is at most 1,000 ms). A mismatch received before the first shadow snapshot makes `m` "not tested (identity changed before the window)". Replay mismatches use the simulated receipt time and affect only the replay sensitivity.
+**Mismatch timing.** Defined only in §4.1 step 1: an eligible mismatching response freezes at its receipt time; an ineligible one freezes at the next scheduled eligible snapshot time (§4.1 rule C3). This applies to price calls, news calls and the January B4-news training-headline calls (which have no `σ`, so they are eligible when their latency is at most 1,000 ms). A mismatch received before the first shadow snapshot makes `m` "not tested (identity changed before the window)". Replay mismatches use the simulated receipt time and affect only the replay sensitivity.
 
 **Limitation:** `model` and `provider` are identifiers, not build fingerprints. A change that keeps both strings cannot be detected.
 
@@ -330,7 +331,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 - **Cases:** for each case, the snapshot record (features, decidable and news-covered flags, and the **snapshot quote `Q_i`**: its `t`, receipt time, bid and ask), and for each model and variant the decision (`score` or `none`). `Q_i` is the only quote used for the case's limit price, size, spread and distance `D`.
 - **Simulation copies.** Strategies run in independent simulation copies, one per comparison sample.
   - A copy belonging to comparisons of model `m` has cutoff `C = Φ_m` if `m` freezes, otherwise `C = ∞`.
-  - **Freeze rule (monotonic).** `Φ_m = min` over the effective times of **all** freeze events for `m`, whatever their source: eligible mismatches take effect at receipt, ineligible ones at the next snapshot (step 1). Once a freeze has taken effect, a later or deferred freeze event for `m` changes nothing. A deferred freeze whose time is after an already effective `Φ_m` is discarded, and it never moves `Φ_m`. `status_m`, every copy's `C` and B2's candidate set (§5.3) all depend only on this single value `Φ_m`.
+  - **Freeze rule (monotonic).** `Φ_m = min` over the effective times of **all** freeze events for `m`, whatever their source: eligible mismatches take effect at receipt, ineligible ones at the next scheduled eligible snapshot time (step 1, rule C3). Once a freeze has taken effect, a later or deferred freeze event for `m` changes nothing. A deferred freeze whose time is after an already effective `Φ_m` is discarded, and it never moves `Φ_m`. `status_m`, every copy's `C` and B2's candidate set (§5.3) all depend only on this single value `Φ_m`.
   - Each baseline is simulated separately in each copy, so B3 and B4 may be simulated more than once.
   - Each copy holds, per strategy, these position records:
 
@@ -351,7 +352,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
    2. **Classification** (§3.3) is applied to every received response, eligible or not, and logged as identity telemetry.
    3. **Identity side effect:**
       - eligible and an identity mismatch, with `status_m = active`: freeze **now**, `Φ_m = x` (the freeze rule above; any pending deferred freeze for `m` is discarded). In every copy with `C = Φ_m`, cancel all `PENDING` records (reason `freeze`).
-      - ineligible and an identity mismatch, with `status_m = active`: schedule a **deferred freeze** at the first snapshot time `κ_j` strictly after `x`. At step 1 of `κ_j`, it takes effect (`Φ_m = κ_j`) only if `status_m` is still `active`; otherwise it is discarded. It is applied before that timestamp's dispatch (step 6), so it affects only cases from the next snapshot onward.
+      - ineligible and an identity mismatch, with `status_m = active`: schedule a **deferred freeze** at the first **scheduled eligible** snapshot time `κ_j` strictly after `x` (rule C3: an eligible bar `j` of a regular session, whether or not a snapshot record is written at `κ_j`). At step 1 of `κ_j`, it takes effect (`Φ_m = κ_j`) only if `status_m` is still `active`; otherwise it is discarded. It is applied before that timestamp's dispatch (step 6), so it affects only cases from the next snapshot onward.
    4. **Decision:** recorded only if the response is eligible, in class 3 with all checks passing, and `status_m` is `active` at the moment it is processed. Otherwise the decision is `none`. An ineligible response never trades.
 
    A mismatch processed earlier at the same `x` therefore blocks decisions processed after it.
@@ -371,14 +372,15 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
    - In 3c, every remaining `PENDING` record is `CANCELLED`. Every remaining `OPEN` or `CLOSING` position is closed with an **imputed close valuation**:
      - the candidate set is the position's **fill quote** (always present, even if its `t < f`) plus every valid `X` update for that symbol with `f < t ≤ x`;
      - valuation price = the lowest bid in that set; exit-reference quote = the quote that bid came from (the earliest such quote if tied);
-     - exit time = `x`; reason = the original reason plus `imputed`.
+     - exit time = `x`; reason = the original reason plus `imputed`;
+     - sell-side fees (§4.3) are charged as for a sale of `N` shares at the valuation price (rule C4).
 
      This is **not a fill**. The lowest bid was quoted at some time, but not necessarily in force at the close, and the bot could not have traded on it. It is a conservative valuation used only to close the simulated books. The trade counts as a qualifying trade, flagged `imputed` and reported separately (§10).
 
-4. **Daily-loss check**, in each copy, for each strategy not halted, if `x` is some `τ_i` or any exit happened at `x` in steps 2–3.
-   - Day P&L = realized − accrued fees (unrounded) + for each `OPEN` or `CLOSING` position, `N ×` (mark − `P_e`).
-   - The mark is the bid of `q_X(x)` if fresh, else `min(S, bid of the last valid quote)`.
-   - If day P&L ≤ −$1,000: set halted; cancel `PENDING` records (reason `halt`); make each `OPEN` position `CLOSING` with reason `halt` and `g = x`; and exit any `CLOSING` position at the bid of `q_X(x)` if it is fresh.
+4. **Daily-loss check** (rule C2), per account: in each copy, for each strategy not halted, if `x` is the decision time `τ_i` of **any** bar `i` of the session (every bar, eligible or not, with or without a snapshot record or data), or if an exit of **that strategy in that copy** happened at `x` in steps 2–3.
+   - Day P&L = realized − accrued fees (exact, unrounded) + for each `OPEN` or `CLOSING` position, `N ×` (mark − `P_e`).
+   - The mark is the bid of `q_X(x)` (after step 2 at `x`) if fresh, else `min(S, bid of q_X(x))`; `q_X(x)` always exists because the fill quote is valid.
+   - If day P&L ≤ −$1,000.00, compared exactly with no tolerance: set halted; cancel `PENDING` records (reason `halt`); make each `OPEN` position `CLOSING` with reason `halt` and `g = x`; and exit any `CLOSING` position at the bid of `q_X(x)` if it is fresh.
 
 5. **Entry-window ends:** `PENDING` records whose window end `= x` → `CANCELLED` (reason `unfilled`).
 
@@ -400,7 +402,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 - exits only at quoted prices: bids of real updates, `T` against a quote with `bid ≥ T`; the close valuation (step 3c) is a quoted bid but explicitly not a fill;
 - simulation runs over **every** session in order, before and regardless of exclusions: §1.7 exclusions only remove days from the statistics (§7), never from the event sequence;
 - late or unsent calls are always model-local; an ineligible response never trades (step 1);
-- a freeze from an eligible response takes effect at its receipt time; one from an ineligible response takes effect at the next snapshot. Neither changes the active set of an earlier case: dispatch in step 6 used the status at that time, and decisions recorded before `Φ_m` keep their recorded status. Submissions at or after `C = Φ_m` are blocked in the affected copies (step 7).
+- a freeze from an eligible response takes effect at its receipt time; one from an ineligible response takes effect at the next scheduled eligible snapshot time (rule C3). Neither changes the active set of an earlier case: dispatch in step 6 used the status at that time, and decisions recorded before `Φ_m` keep their recorded status. Submissions at or after `C = Φ_m` are blocked in the affected copies (step 7).
 
 **State transitions** (summary of the steps above):
 
@@ -440,7 +442,34 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 21. M1 sealed by completion, by the deadline, and at M0 when news entitlement is `no`;
 22. an ineligible mismatch is received first and schedules a deferred freeze at snapshot `B`; then, at time `A < B`, an eligible mismatch freezes the model (`Φ_m = A`); at `B` the deferred event is discarded, `Φ_m` stays `A`, and B2's candidate set uses `C = A`;
 23. M2 recorded before M1: readiness evaluations run, and M1 is sealed later by its own rule;
-24. the sample fixed by `S*` = session 40 while M1 is still pending: M1 is sealed "not computable" at the close of `D60`, the run then proceeds on the session-40 sample, and no readiness evaluation after session 40 is needed.
+24. the sample fixed by `S*` = session 40 while M1 is still pending: M1 is sealed "not computable" at the close of `D60`, the run then proceeds on the session-40 sample, and no readiness evaluation after session 40 is needed;
+25. **halt scope and boundary (C2, C5).** CAT rate assumed 0. One copy, `C = ∞`, strategies `A` and `B`. Each holds 5 `OPEN` positions of 40 shares at `P_e = 50.00` (exposure exactly $10,000, admitted because it does not exceed 10% of `E`), filled at `f = 15:46:01.500`, `S = 44.00` (invented extreme `D`), time exit at 15:51:01.500. At 15:50:58.000 each symbol gets a valid update; no exit occurs, so there is no check at that time. `A`'s five bids are 45.00. `B`'s are 45.00 four times and 44.99 once, and `B` closed one earlier trade today: 45 shares bought at 44.43, sold at 44.44 (time exit), gross +$0.45, fees `1,999.80 × 0.0000206 + 45 × 0.000195 = 0.04119588 + 0.008775 = 0.04997088`. At `x = 15:51:00.000`, the `τ` of bar 380, which has no snapshot, step 4 runs for both:
+    - `A`: `5 × 40 × (45.00 − 50.00) = −1,000.00`, which is `≤ −1,000.00`: **halt**. All five positions become `CLOSING` (halt) and exit at the fresh 45.00 bids at 15:51:00.000.
+    - `B`: `0.45 − 0.04997088 − 1,000.40 = −999.99997088`: **no halt**; its positions stay `OPEN`. (Rounding the fees up to $0.05 before the check would give −1,000.00 and halt, which is wrong.)
+    - `A`'s halt does not change `B`, nor any strategy in another copy;
+26. **deferred freeze at a scheduled snapshot (C3).** Model 2's response for the 10:15 case, an identity mismatch, is received at 10:15:01.550 (`σ + 50 ms`, ineligible). The bot is offline from 10:15:30 to 10:20:00, so no snapshot records are written at 10:16:00.500 through 10:19:00.500. The deferred freeze takes effect at **10:16:00.500** (the next scheduled eligible `κ`), not 10:20:00.500: `Φ_2 = 10:16:00.500`, model-2 copies have `C = 10:16:00.500` and B2 candidates need `σ_j < 10:16:00.500`. Variant: the same response received at 15:49:01.550 freezes at 10:01:00.500 of the next regular session;
+27. **imputed close fees (C4).** A6 as corrected: 40 shares filled at 50.00, imputed valuation 49.97, CAT assumed 0, no other trade that day. Gross `40 × (−0.03) = −1.20`; SEC `40 × 49.97 × 0.0000206 = 1,998.80 × 0.0000206 = 0.04117528`; TAF `40 × 0.000195 = 0.0078`; fees `0.04897528`, rounded up to **$0.05**; day P&L **−$1.25**;
+28. **bracket rounding (C5).** `P_e = 41.64`, `vol_1m_bps = 17.9`, `Q_i` spread 0.04. Volatility term `1.5 × (sqrt(5) × 17.9 / 10,000) × 41.64 = 0.2500000025155999…`, spread term 0.08, so `D = 0.2500000025155999…`, **`S = 41.38`, `T = 41.90`**. A later bid of 41.89 is not a target and a bid of 41.39 is not a stop. (Rounding `D` to six decimals before the directed rounding would give 41.39 and 41.89, which is wrong.);
+29. **daily fee rounding (C5).** One sale of 46 shares at 43.30, CAT assumed 0: SEC `1,991.80 × 0.0000206 = 0.04103108`, TAF `46 × 0.000195 = 0.00897`, total `0.05000108`, rounded up to **$0.06**;
+30. **comparator selection (C5).** `q = 0.01`, `n = 16,249` scores: 7,448 at 0.1, 8,798 at 0.5 and 3 at 0.9. `θ = 0.5` (sorted index `ceil(16,248 × 0.99) = 16,086`); `#≥ = 8,801`, `#> = 3`. With `x = 8,801/(16,249 q) = 880,100/16,249` and `y = 300/16,249`, compare `max(x, 1/x) = 880,100/16,249` with `max(y, 1/y) = 16,249/300`: `880,100 × 300 = 264,030,000 < 16,249² = 264,030,001`, so `≥` is strictly closer and **the comparator is `≥`**, though the two distances differ by about 4e-9. Exact-tie version: `n = 10,000`, 9,000 at 0.2, 990 at 0.5, 10 at 0.8: `θ = 0.5`, `x = 10`, `y = 0.1`, an exact tie, so **`>`**;
+31. **replay composition (C7).** A replay run's strategy set is exactly the 4 no-news strategies, their B1 and B2, B3 and B4-no-news. Asking for a news strategy or B4-news-m in replay fails closed (an error, no trades), including on cases with no news input.
+
+**Clarifications (version 1.1, normative).** Each rule below closes one implementation choice. They are part of this procedure.
+
+- **C1. B2 replicate numbering (§5.3).** Replicates are numbered `r = 1, 2, …, 10,000`; there is no replicate 0. Replicate `r` uses `default_rng(20261202 + r)`, so seeds run from 20261203 to 20271202 and none equals the bootstrap seed 20261202 of §7.3. Replicates are tried in increasing `r`; a discarded replicate still uses up its `r`. Trying stops after the replicate that brings the accepted count to 1,000, or after `r = 10,000`, whichever comes first. Appendix A7's "Replicate 1" is the first replicate tried.
+- **C2. Daily-loss check scope and timing (step 4).** Each strategy in each copy is a separate account and is checked, halted and unhalted only by its own state. The check runs at the decision time `τ_i` of every bar `i = 0…` last bar of the session (full: 09:31:00 to 16:00:00; half: 09:31:00 to 13:00:00), whether or not the bar is eligible, a snapshot record was written or any data exists, and at any other `x` at which that account had an exit in steps 2–3. Day P&L uses exact realized P&L, exact unrounded accrued fees, and the mark of step 4. The condition is `day P&L ≤ −1,000.00`, evaluated exactly (C5).
+- **C3. Deferred freeze timing (step 1).** A deferred freeze takes effect at the first **scheduled eligible** snapshot time strictly after the receipt: the earliest `κ_j = τ_j + 0.5 s` with `30 ≤ j ≤ i_last`, over all regular sessions on Alpaca's calendar, that is strictly after the receipt time, whether or not a snapshot record is written at `κ_j`. A receipt after the session's last eligible `κ` (or on a non-session day) therefore freezes at 10:01:00.500 of the next regular session. The time therefore depends only on the calendar and the receipt time, never on bot uptime or data.
+- **C4. Fees on an imputed close (step 3c, §4.3).** An imputed close valuation is charged the sell-side fees of a sale of `N` shares at the valuation price: SEC on proceeds `N ×` valuation price, TAF on `N` shares (with its cap) and CAT on `N` shares. They join that day's fee sum before daily rounding and count in the "fees" cost part. Reason: every closed position must eventually be sold, and leaving these fees out would make imputed closes cheaper than real exits, favoring strategies with more of them.
+- **C5. Numeric conventions.**
+  - **Money in exact decimal.** Prices, sizes, exposure, `D`, `S`, `T`, P&L, fees, B1 and B2 values use Python `decimal.Decimal` with context precision 50 and `ROUND_HALF_EVEN` for any inexact intermediate (square roots and divisions only). Prices are parsed from the API's JSON text directly into `Decimal` (for example `json.loads(…, parse_float=Decimal)`), never through float arithmetic. A price stored as float64 is recovered as `Decimal(repr(value))`, which returns the original decimal text for any price of at most 15 significant digits. Constants are the decimal literals written in this plan: `E = 100000`, SEC `0.0000206` (or a newly published rate as written), TAF `0.000195`, TAF cap `9.79`, the CAT rate exactly as recorded in M2.
+  - **Distance.** `vol_1m_bps` enters as `Decimal(repr(v))` of its rounded float (for example `"17.9"`). `σ_5 = Decimal(5).sqrt() × v / 10000`, volatility term `= 1.5 × σ_5 × P_e`, spread term `= 2 × (ask − bid)` of `Q_i`, `D = max(volatility term, spread term, 0.02)`.
+  - **Rounding happens only at these points:** `S = max(P_e − D, 0.01)` rounded toward −∞ to the cent and `T = P_e + D` rounded toward +∞ to the cent, both from the full-precision value with no earlier rounding; each account's daily fee sum rounded toward +∞ to the cent once, at the end of the session (for B2, per replicate, before the mean over replicates); and the §2 feature rounding. Per-trade fees, step 4's day P&L, B1's `A_{s,d}` and the B2 mean are never rounded.
+  - **Comparisons are exact, with no tolerance:** `ask ≤ L`, `bid ≤ S`, `bid ≥ T`, day P&L `≤ −1,000.00`, `N = floor(2000 / L)`, exposure "exceeds 10% of `E`" meaning `> 10,000` and record count `> 5`. Freshness `x − t ≤ 5 s` compares integer nanoseconds.
+  - **Scores** are float64, as parsed from the response. `θ` is one of the calibration scores (`method="higher"`), and a score signals if it is `> θ` or `≥ θ` compared exactly in float64. In §6.1 steps 3–5, with `n` valid calibration scores, `a = #{score ≥ θ}`, `b = #{score > θ}` and `q` as an exact fraction (`Fraction("0.01")`): degenerate if `b = 0` and `a > 10 q n`; otherwise, if `b > 0`, compare `|ln(share/q)|` exactly as `max(x, 1/x)` with `x = a/(q n)` against `max(y, 1/y)` with `y = b/(q n)`, using `fractions.Fraction`; the smaller wins, and only exact equality is a tie (`>`). Step 7 takes cases in decreasing score compared exactly, ties by symbol in ascending code-point order.
+  - **Statistics.** §7 converts each daily P&L to float64 with `float()` (correctly rounded) and works in float64 from there.
+  - Adding any tolerance that can change a trade, fee, halt or comparator is a founder decision and must be pre-registered before data.
+- **C6. Execution-quote timestamps.** Every use of `q_X` orders, ages and applies quotes by Alpaca's exchange timestamp `t` only, in shadow and replay alike. Execution data is downloaded after the session, and its receipt time is neither recorded nor used. So the quote in force at `σ` may have `t < σ` and still fill if fresh (fixture 16), and an update is processed at its `t`. The receipt rule of §0 applies only to snapshot features and `Q_i` (fixture 14); an execution quote never enters features, and a snapshot quote never fills an order.
+- **C7. Replay composition (§1.5, §5.1).** In replay only the 4 no-news strategies, their B1 and B2, B3 and B4-no-news are simulated. The news variants and B4-news-m are absent, not approximated: in particular, a replay news strategy must never be formed by using the no-news score on a bar, since replay has no news features from which "not a news bar" could be established.
 
 ### 4.2 Distances **[founder choice]**
 
@@ -488,7 +517,7 @@ Each model has two variants:
 - **no-news:** score = `P(up)` from the no-news answer;
 - **news:** `P(up)` from the with-news answer on news bars, and the no-news answer elsewhere.
 
-That makes 8 decision strategies.
+That makes 8 decision strategies. The "no-news answer elsewhere" fallback applies **only in shadow**, to cases with `news_any_60m = 0` (§2.2). In replay the news variant is not run at all (§1.5, §4.1 rule C7).
 
 **Trade duration** `h_n` of a completed trade `n` = (exit time − `f`) for stop, target and normal closing exits. For a trade closed by **imputed valuation**, `h_n = g − f`, the time from fill to the trigger that started closing (every position is `CLOSING` by `F` at the latest, so `g` always exists). B1 and B2 use `h_n`.
 
@@ -522,7 +551,7 @@ The trade buys `N_j` at the ask of `q_X(σ_j)` and sells at the bid of `q_X(σ_j
 
 **Replicates:**
 
-- Replicate `r` uses `default_rng(20261202 + r)` and goes through `Z`'s trades in `(session, f, symbol)` order.
+- Replicates are numbered `r = 1, 2, …` (no replicate 0; §4.1 rule C1). Replicate `r` uses `default_rng(20261202 + r)` and goes through `Z`'s trades in `(session, f, symbol)` order.
 - For each trade it takes `rng.permutation(len(candidates))` and the first acceptable candidate.
 - A trade with no acceptable candidate discards the whole replicate.
 - Replicates continue until 1,000 are accepted or 10,000 tried. B2's daily P&L is the mean over accepted replicates.
@@ -565,7 +594,7 @@ For each thresholded strategy (8 decision strategies, B3, B4-no-news, 4 × B4-ne
 2. Compute `share_≥` and `share_>` on the calibration scores.
 3. **Degenerate:** if `share_> = 0` and `share_≥ > 10q`.
 4. Otherwise, if `share_> = 0`, use `≥`.
-5. Otherwise use the comparator with the smaller `|ln(share/q)|`; on a tie, `>`.
+5. Otherwise use the comparator with the smaller `|ln(share/q)|`; on a tie, `>`. Steps 3–5 are evaluated exactly in rational arithmetic (§4.1 rule C5); a tie means exact equality.
 
 **Calibration set:** calibration-session decidable cases with `i ≡ 0 (mod 3)`, 10 symbols, `21 × 10 × 117 = 24,570` cases. Models are called as in §3; B scores are computed locally.
 
@@ -849,10 +878,12 @@ Either way there is exactly one fill outcome (on `k = 1`).
 
 **A6. Imputed close valuation** (a state-transition example; see the last line for its sample status).
 
-- A `FAKE` position filled at 15:47:10.000 at 50.00 (`S = 49.90`). At 15:52:10.000, step 3a makes it `CLOSING` (time, `g = 15:52:10.000`); `q_X` was last updated at 15:52:03.000 (7 s old, not fresh), so there is no exit.
+- A `PENDING` `FAKE` order (`L = 50.00`, `N = floor(2000/50.00) = 40`) fills at 15:47:10.000 at 50.00 on the update bid 49.98 / ask 50.00 (valid, `ask ≤ L`; step 2d). `S = 49.90`, `T = 50.10`.
+- Two valid updates follow: 15:49:30.000 bid 49.97 / ask 49.99, and 15:52:03.000 bid 50.01 / ask 50.03. Neither bid is `≤ S` or `≥ T` (step 2c).
+- At 15:52:10.000, step 3a makes it `CLOSING` (time, `g = 15:52:10.000`); `q_X` was last updated at 15:52:03.000 (7 s old, not fresh), so there is no exit.
 - No valid update arrives before the close. At 15:55:00, step 3b: already `CLOSING`, so it keeps reason `time`.
-- At 16:00:00, step 3c: the candidate set is the fill quote (bid 50.02) plus the valid updates after the fill (bids 49.97 and 50.01). The **imputed close valuation is 49.97**: flagged `imputed`, not a fill, with `h = g − f = 300 s`.
-- Costs (§4.3): with the exit-reference quote at bid 49.97 / ask 49.99, the exit spread part is `49.98 − 49.97 = 0.01`. The imputation gap is the mid of `q_X(16:00)` minus 49.98.
+- At 16:00:00, step 3c: the candidate set is the fill quote (bid 49.98) plus the valid updates after the fill (bids 49.97 and 50.01). The **imputed close valuation is 49.97** (exit-reference quote 15:49:30.000): flagged `imputed`, not a fill, with `h = g − f = 300 s`.
+- Costs (§4.3): entry spread part `50.00 − 49.99 = 0.01`; exit spread part `49.98 − 49.97 = 0.01` (mid of the exit-reference quote minus the valuation). The imputation gap is the mid of `q_X(16:00)` (the 15:52:03.000 quote, mid 50.02) minus 49.98, that is +0.04. Fees (rule C4, CAT assumed 0): SEC `1,998.80 × 0.0000206 = 0.04117528`, TAF `0.0078`; if this is the day's only trade, fees round up to $0.05 and day P&L is `−1.20 − 0.05 = −$1.25` (fixture 27).
 - Sample status: `q_X(F)` is not fresh, so this session fails execution coverage (§1.7) and is excluded from the statistics. The example exercises the state transition only; the simulation still runs, because exclusions apply after simulation (§4.1).
 
 **A7. B2 exact duration** (matching A4, `h = 300 s`). Replicate 1's permutation offers:
@@ -875,6 +906,17 @@ Either way there is exactly one fill outcome (on `k = 1`).
 - **10:02:01.500, step 7:** in model-2 copies, `x ≥ C`, so there are no submissions, for any strategy in those copies. Other copies proceed.
 - **Late answer:** a model-1 answer received at 10:02:01.550 (`σ + 50 ms`) gets decision `none` at step 1.
 
-**A10. Excluded session.** The bot is offline 10:01–13:30: there are no snapshot records, so 1,340 of 3,490 cases (38%) are in support. The session is excluded for all strategies, does not count toward the 20 days, and counts toward the deadline.
+**A10. Excluded session.** A full session, 10 symbols, 349 eligible minutes each: 3,490 eligible cases, so a sample day needs at least `0.5 × 3,490 = 1,745` in support. Assumptions: every case is decidable; news entitlement is `no` in M0, so §1.7 (c) is dropped; the bot is offline from before 10:01:00.500 until after 13:29:00.500 and writes its first snapshot record at 13:30:00.500.
+
+- Cases without a snapshot record: decision minutes 10:01 to 13:29, `209 × 10 = 2,090`.
+- In support: decision minutes 13:30 to 15:49 inclusive, `140 × 10 = 1,400` of 3,490 (40.1%). If the 13:30 snapshot is also missed, `139 × 10 = 1,390`.
+- **Variant with news entitlement `yes`:** the news stream also drops and its `subscription` acknowledgement is received again at 13:30:00.000. Condition (c) needs the stream connected throughout `[τ − 60 min, τ]`, which first holds at `τ = 14:30:00`, so `80 × 10 = 800` cases (22.9%) are in support.
+
+All are below 1,745, so the session is excluded for all strategies, does not count toward the 20 days, and counts toward the deadline.
 
 **A11. Comparison.** `Δ = Z − B3` on three days: `−4.37, 2.10, 6.00`, so `T = 1.2433`. A bootstrap draw of days `(2, 2, 3)` has mean `3.40`, so `T* = 2.1567 ≥ T`, and it counts as an exceedance.
+
+## Version history
+
+- **1.0** (T-0001, PR #4): pre-registered; defaults accepted by the founder (D-0025).
+- **1.1** (T-0005, 2026-12-03): clarifications found while implementing the simulator (T-0003 review). Added §4.1 rules C1–C7 and fixtures 25–31: B2 replicate numbering starts at `r = 1` (C1); the daily-loss check is per account, runs at every bar's `τ` and uses an exact `≤ −1,000.00` (C2); a deferred freeze takes effect at the next scheduled eligible `κ`, whether or not a snapshot is written (C3); an imputed close pays sell-side fees on the valuation proceeds (C4); exact decimal money, the only rounding points, exact comparisons and exact comparator selection (C5); execution quotes use exchange time only, separately from the feature receipt rule (C6); replay has no news strategies (C7). Corrected Appendix A6 (its fill quote was crossed: bid 50.02 above ask 50.00) and A10 (1,400 cases in support, not 1,340, with its assumptions stated). §0, §1.5, §5.1, §5.3 and §6.1 now point to these rules. No founder-set value changed. **No evaluation-window data, shadow snapshot, model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.

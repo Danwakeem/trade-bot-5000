@@ -1,7 +1,7 @@
 ---
 id: T-0005
 title: Clarify the edge-test plan before any evaluation data (version 1.1)
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: architect
 reviewer: reviewer
