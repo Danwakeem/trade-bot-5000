@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# The one entry point for shadow mode (T-0004). NO ORDERS are ever placed.
+# Runs through scripts/with-keys (paper only, D-0026) and, where caffeinate exists,
+# keeps the Mac awake until the command ends. It installs no schedule.
+#
+#   scripts/shadow-session                       record today's session; exits at the close
+#   scripts/shadow-session after-close [--date D] run at least 16 minutes after the close
+#   scripts/shadow-session download --start D --end D [--smoke]
+#   scripts/shadow-session smoke --smoke          tiny live check on pre-window data
+set -euo pipefail
+
+usage() {
+  sed -n '2,10s/^# \{0,1\}//p' "$0"
+}
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+data=()
+if [ "${1-}" = --data ]; then
+  [ $# -ge 2 ] || {
+    usage >&2
+    exit 2
+  }
+  data=(--data "$2")
+  shift 2
+fi
+command=run
+case ${1-} in
+  run | after-close | download | smoke)
+    command=$1
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  '') ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac
+
+awake=()
+# -i no idle sleep, -m no disk sleep, -s no system sleep on AC power
+if command -v caffeinate >/dev/null 2>&1; then
+  awake=(caffeinate -i -m -s)
+fi
+
+exec "$repo/scripts/with-keys" ${awake[@]+"${awake[@]}"} \
+  uv run --project "$repo" --locked python -m tradebot.shadow \
+  ${data[@]+"${data[@]}"} "$command" "$@"

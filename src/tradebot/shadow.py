@@ -340,13 +340,14 @@ def run_session(
                 at += timedelta(minutes=30)
         events.append((session.close, runner.close))
         events.append((end, lambda: None))
-        drive([e for e in events if e[0] <= max(end, session.close)], runner, inbox, clock)
+        drive([e for e in events if e[0] <= end], runner, inbox, clock)
     finally:
         if stop_streams:
             stop_streams()
         if dispatcher:
             dispatcher.stop()
         if runner:
+            runner.close()
             process(runner, inbox.drain())
             for i in bars:
                 runner.finalize(i)
