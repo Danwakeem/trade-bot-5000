@@ -124,7 +124,8 @@ The test suite's final count is a number of checks (assertions), not of test cas
 3. Lint and tests under `/bin/bash` 3.x: opt-in with `CI_LOCAL_BASH32=1` (macOS only), otherwise reported as N/A.
 4. `shellcheck scripts/*` (a missing shellcheck is a failure).
 5. `work-check contract-diff` against the base. With `--no-merge` the base follows the context: `HEAD^1` for `pull_request` and for `main` (the previous `main`); the merge-base with `origin/main` for any other branch (CI checks out full history for this). The context comes from `GITHUB_EVENT_NAME` and `GITHUB_REF_NAME`, else the checked-out branch; `--context pull_request|main|branch` overrides it.
+6. When the tree has Python: `ruff check`, `ruff format --check` and `pytest`, through `uv run --locked` (a missing `uv`, a missing `pyproject.toml` or an outdated `uv.lock` is a failure). On GitHub, the workflow has to install a pinned `uv` before running `ci-local`.
 
 Without `--no-merge`, it merges `HEAD` into `--base` (default `origin/main`) in a temporary worktree and runs the same steps there. It tests committed changes only and does not fetch. The temporary checkout is removed on success, failure and interrupt; if it cannot be removed, the run fails.
 
-When product code arrives (Python, dashboard), its checks are added to `scripts/ci-local` so CI and local runs stay identical.
+As more product code arrives (for example the dashboard), its checks are added to `scripts/ci-local` so CI and local runs stay identical.

@@ -15,3 +15,8 @@
 /scripts/gh-agent-token @Danwakeem
 /scripts/ci-local   @Danwakeem
 /.gitignore         @Danwakeem
+# Bot code that handles the OpenRouter key, places orders or sets order rules (D-0015)
+/src/tradebot/decision.py @Danwakeem
+/src/tradebot/broker.py   @Danwakeem
+/src/tradebot/engine.py   @Danwakeem
+/src/tradebot/config.py   @Danwakeem
