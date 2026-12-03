@@ -17,9 +17,43 @@ Rule per item:
 6. **Editorial (C6, A6, A10):** execution quotes use exchange `t` only, and the receipt rule applies only to features and `Q_i`. A6's fill quote is now bid 49.98 / ask 50.00 (it was crossed). A10 now reads 1,400 of 3,490, or 1,390 if the 13:30 snapshot is also missed. With news entitlement `yes` and the stream back at 13:30 it reads 800. Its assumptions are now stated.
 7. **Replay composition (C7):** replay simulates only the 4 no-news strategies, their B1 and B2, B3 and B4-no-news. News strategies are absent; they are not approximated with no-news scores. Asking for one fails closed (fixture 31).
 
+### Round 2 (after the first review failed)
+
+1. **C7, calibration of news strategies:** a news strategy's score is defined only where news features exist. On a news bar it is the valid with-news `P(up)`, otherwise there is no score. On a non-news bar it is the same model's no-news `P(up)`, and that is the strategy's definition, not a stand-in. Calibration builds news features from §2.2's history judgments and applies the same rule. If entitlement is `no`, the news strategies are not tested. Replay has no news strategies.
+2. **C5, types:** these are `Decimal`: every API price, size and volume, plus `N`, `L`, `P_e`, exposure, `D`, `S`, `T`, P&L, fees, B1 and B2. These are float64: features, scores, `θ` and statistics. Prices and sizes are parsed from JSON text straight into `Decimal` and stored losslessly (text or `DECIMAL`); a float path is a defect. Inexact `+ − ×` fails closed. §0 is updated to match. T-0004 needs a code change here, because its `download.py`, `stream.py` and `store.py` use floats.
+3. **§9 vs C3:** §9 now says an eligible mismatch freezes at receipt and an ineligible one at the next scheduled eligible `κ`. Every other mention already agreed.
+4. **Fixture 25:** now a full trace from the session start: B's earlier trade, per-second quotes at 49.99/50.00, fills at `σ = 15:46:01.500`, and `vol_1m_bps = 357.7`, giving `D = 5.99881…`, `S = 44.00` and `T = 56.00`. The checks at 15:47–15:50 give A −2.00 and B −1.59997088, so neither halts. The update at 15:50:58 has no check, and only the 15:51:00 check can halt.
+5. **Step 1.1 causality:** a price response is eligible only if all of these hold:
+   - it has a snapshot record (in replay, a dispatched case);
+   - it answers a call that step 6 dispatched at `κ`;
+   - it was sent with `κ ≤ e ≤ κ + 100 ms`;
+   - it was received with `κ < r ≤ σ`;
+   - `e ≤ r` and `r − e ≤ 1,000 ms`.
+
+   Step 1 runs before step 6, so a receipt at exactly `κ` is ineligible. It also runs before step 7, so a receipt at exactly `σ` counts. Headline responses keep only the latency bound. Ineligible responses are still classified and keep their identity side effect. This matches the T-0003 code. Fixture 32 covers it.
+
+### T-0004 rows (C8); every rule adopts the recorder's current behavior, so no code change is needed
+
+1. `news_minutes_since_material` with no material judgment is 60.
+2. Symbol order is ascending code points (alphabetical).
+3. Sanitizing, in order:
+   - remove `<[^<>]*>` in one pass;
+   - turn `isspace()` characters into spaces;
+   - drop the other category-C characters;
+   - leave entities as they are;
+   - collapse with `" ".join(split())`;
+   - keep the first 300 code points.
+4. `updatedBars` is not subscribed; the first received version of a bar is the one used.
+5. A snapshot record counts as "at κ" if completed strictly before `σ`. Otherwise it is an outage.
+6. A frozen model gets no more shadow headline calls, and its queue is dropped. The January training calls are unaffected.
+7. A headline pair still unsent at exactly `r + 10 min` is dropped.
+8. Duplicate JSON keys make a body unparsable, so it is class 1.
+9. The client aborts a call after 1,000 ms. A body received at ≤ 1,000 ms is processed; a slower one is a timeout with no telemetry.
+10. Smoke runs use pre-window dates only, even with M0.
+
 ## Acceptance criteria
 
-1. **One rule per item, other sections consistent.** Met: C1–C7. I grepped for every other statement of the same rule ("next snapshot", "any exit", "float64", replicate seeding) and pointed it at the rule: §0, §3.4 mismatch timing, the §4.1 freeze rule, step 1, step 3c, step 4, "Settled by this procedure", §1.5, §5.1, §5.3 and §6.1.
+1. **One rule per item, other sections consistent.** Met: C1–C8 (C8 covers the ten T-0004 rows added by the executive in round 2). I grepped for every other statement of the same rule ("next snapshot", "any exit", "float64", replicate seeding) and pointed it at the rule: §0, §3.4 mismatch timing, the §4.1 freeze rule, step 1, step 3c, step 4, "Settled by this procedure", §1.5, §5.1, §5.3 and §6.1.
 2. **Fixtures for items 2–5 with exact outcomes.** Met: 25 (halt scope and boundary), 26 (deferred freeze), 27 (imputed fees), 28 (bracket rounding), 29 (fee rounding), 30 (comparator, strict and exact-tie cases), plus 31 (replay, item 7). I computed every number with Python `decimal` and `fractions` (precision 50), not by hand:
    - Fixture 25: A `5 × 40 × (45 − 50) = −1,000.00`, so it halts. B `0.45 − (1,999.80 × 0.0000206 + 45 × 0.000195) − 1,000.40 = 0.45 − 0.04997088 − 1,000.40 = −999.99997088`, so it does not halt.
    - Fixture 28: `1.5 × sqrt(5) × 17.9 / 1e4 × 41.64 = 0.25000000251559998…`, so `S = 41.38` and `T = 41.90`.

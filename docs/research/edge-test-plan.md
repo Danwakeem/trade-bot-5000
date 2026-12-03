@@ -52,7 +52,7 @@ Parameters marked **[founder choice]** have a written default. Merging unchanged
   - 2026-12-25, 2027-01-01, 2027-01-18 and 2027-02-15 closed.
 - A **bar** is an Alpaca 1-minute bar. Its timestamp `t` is the start of its minute ([Market Data FAQ](https://docs.alpaca.markets/us/docs/market-data-faq)). Bar `i = 0` starts at 09:30. **Decision time** `τ_i = t_i + 60 s`.
 - **Snapshot time** `κ_i = τ_i + 0.5 s`. **Submission time** `σ_i = τ_i + 1.5 s`.
-- `ln` is the natural log; bps = 1/10,000. Features, scores and statistics use float64; money uses exact decimal arithmetic and the rounding points of §4.1 rule C5.
+- `ln` is the natural log; bps = 1/10,000. Prices, sizes and money are exact `Decimal`, parsed from the API's decimal text and never passed through float. Features, scores and statistics are float64. §4.1 rule C5 is the full rule, including the rounding points.
 - Random draws use NumPy `default_rng` with the stated seeds.
 
 ### Time convention
@@ -119,7 +119,7 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 
 1. At `κ_i` the bot writes a **snapshot record**: features from data meeting the receipt rule, the decidable flag and the news-coverage flag.
 2. It dispatches every active model's price calls by `κ_i + 100 ms`. A call not sent by then is unsent.
-3. Answers count if they are received at or before `σ_i` and within 1,000 ms of sending.
+3. Answers count only for a call dispatched at this snapshot, sent in `[κ_i, κ_i + 100 ms]`, received in `(κ_i, σ_i]` and within 1,000 ms of sending (§4.1 step 1.1).
 4. At `σ_i`, all admitted orders are submitted.
 
 ### 1.7 Support and sample days (summary of §4.1 step 6)
@@ -127,7 +127,7 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 **Support.** A case `(s, i, d)` is in **support** if and only if:
 
 - (a) it is **decidable**: IEX bar `i` was received by `κ_i` (in replay, exists in history); the **snapshot quote** `Q_i` exists, is fresh at `τ_i` and has `ask > bid`; and every feature is defined. `Q_i` is the last valid IEX quote with `t ≤ τ_i` that was received at or before `κ_i` (in replay and history, the last valid one with `t ≤ τ_i`). It is stored in the case state at step 6 of §4.1. A quote stamped `≤ τ_i` but received after `κ_i` is never used for that case;
-- (b) the bot wrote its **snapshot record** at `κ_i` (shadow only);
+- (b) the bot wrote its **snapshot record** at `κ_i` (shadow only; "at `κ_i`" means completed strictly before `σ_i`, §4.1 rule C8.5);
 - (c) it is **news-covered** (shadow only): the news stream was **connected** throughout `[max(08:55, τ_i − 60 min), τ_i]`. *Connected* means from receipt of the stream's `subscription` acknowledgement until the socket closes or the stream sends an `error` message, whichever comes first.
 
 Support is decided at `κ_i` from data available then. It does not depend on any model's dispatch or answer: **an unsent, late, failed or invalid call is always model-local** (that model makes no trade; the case stays in support for everyone). A bot outage means no snapshot record, so the case is out of support for everyone. If news entitlement is "no" in M0 (§6.2), condition (c) is dropped.
@@ -181,7 +181,7 @@ Judgments with `u < τ_i` are usable at `τ_i`.
 | `news_material_pos_15m` | material, positive judgments with `u ∈ [τ_i − 15 min, τ_i)` |
 | `news_material_neg_15m` | same, negative |
 | `news_material_60m` | material judgments with `u ∈ [τ_i − 60 min, τ_i)` |
-| `news_minutes_since_material` | `floor((τ_i − u_last)/60 s)` for the latest material judgment, capped at 60 |
+| `news_minutes_since_material` | `floor((τ_i − u_last)/60 s)` for the latest material judgment, capped at 60; 60 if there is none (§4.1 rule C8.1) |
 | `news_last_material_tone` | tone of the latest material judgment within 60 minutes (largest `u`, then `r`, then article id, then symbol), else `none` |
 | `news_any_60m` | usable judgments with `u ∈ [τ_i − 60 min, τ_i)` |
 
@@ -273,7 +273,7 @@ The values are invented. `news` appears only in with-news calls.
 }
 ```
 
-Sanitizing: strip HTML tags and control characters, collapse whitespace, truncate to 300 characters. Only the headline is sent.
+Sanitizing: strip HTML tags and control characters, collapse whitespace, truncate to 300 characters (exact steps: §4.1 rule C8.3). Only the headline is sent.
 
 ### 3.3 Classifying a response
 
@@ -348,7 +348,16 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 **Procedure.** All events with the same timestamp `x` are processed in the following steps, in this order. Distinct timestamps are processed in increasing order. Within a step, items are processed in the order stated. Each step reads the state left by the previous steps.
 
 1. **Freezes and answer receipts at `x`.** First, apply any **deferred freeze** scheduled for `x` (see below). Then process the responses received at `x`, one at a time in dispatch order. For each response:
-   1. **Eligibility first.** The response is **eligible** if its call was sent by `κ + 100 ms` of its case (news calls: always sent on time by definition), it was received at or before `σ` of its case (news calls: no `σ` limit), and its latency is at most 1,000 ms. Eligibility is decided before anything else and is never changed by classification.
+   1. **Eligibility first.** A **price response** (a no-news or with-news price call for case `(s, i, d)` with `κ = κ_i`, `σ = σ_i`), with send time `e` and receipt time `r = x`, is **eligible** if and only if all of the following hold:
+      - (a) the case exists at `κ`: in shadow, its snapshot record counts as written at `κ` (step 6, rule C8.5); in replay, which writes no record, the case was dispatched by replay's step 6 at `κ`;
+      - (b) the response answers a call that step 6 dispatched at `κ` for this model, case and variant;
+      - (c) `κ ≤ e ≤ κ + 100 ms`;
+      - (d) `κ < r ≤ σ`. Because step 1 runs before step 6 at the same timestamp, a receipt at exactly `κ` is processed before that case's dispatch and is ineligible. Because step 1 runs before step 7, a receipt at exactly `σ` is eligible and counts at that `σ`'s submissions;
+      - (e) `e ≤ r` and `r − e ≤ 1,000 ms`.
+
+      A **headline response** (§2.1; also the calibration-headline and January B4-news training-headline calls) is eligible if `e ≤ r` and `r − e ≤ 1,000 ms`. It has no `κ` or `σ` bound. Its usable time is `u = r`, and it never creates a price decision.
+
+      Eligibility is decided before anything else and is never changed by classification. An ineligible response is still classified and logged (sub-step 2), and its identity side effect still applies (sub-step 3).
    2. **Classification** (§3.3) is applied to every received response, eligible or not, and logged as identity telemetry.
    3. **Identity side effect:**
       - eligible and an identity mismatch, with `status_m = active`: freeze **now**, `Φ_m = x` (the freeze rule above; any pending deferred freeze for `m` is discarded). In every copy with `C = Φ_m`, cancel all `PENDING` records (reason `freeze`).
@@ -443,7 +452,13 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 22. an ineligible mismatch is received first and schedules a deferred freeze at snapshot `B`; then, at time `A < B`, an eligible mismatch freezes the model (`Φ_m = A`); at `B` the deferred event is discarded, `Φ_m` stays `A`, and B2's candidate set uses `C = A`;
 23. M2 recorded before M1: readiness evaluations run, and M1 is sealed later by its own rule;
 24. the sample fixed by `S*` = session 40 while M1 is still pending: M1 is sealed "not computable" at the close of `D60`, the run then proceeds on the session-40 sample, and no readiness evaluation after session 40 is needed;
-25. **halt scope and boundary (C2, C5).** CAT rate assumed 0. One copy, `C = ∞`, strategies `A` and `B`. Each holds 5 `OPEN` positions of 40 shares at `P_e = 50.00` (exposure exactly $10,000, admitted because it does not exceed 10% of `E`), filled at `f = 15:46:01.500`, `S = 44.00` (invented extreme `D`), time exit at 15:51:01.500. At 15:50:58.000 each symbol gets a valid update; no exit occurs, so there is no check at that time. `A`'s five bids are 45.00. `B`'s are 45.00 four times and 44.99 once, and `B` closed one earlier trade today: 45 shares bought at 44.43, sold at 44.44 (time exit), gross +$0.45, fees `1,999.80 × 0.0000206 + 45 × 0.000195 = 0.04119588 + 0.008775 = 0.04997088`. At `x = 15:51:00.000`, the `τ` of bar 380, which has no snapshot, step 4 runs for both:
+25. **halt scope and boundary (C2, C5).** CAT rate assumed 0. One copy, `C = ∞`, a full session, and two strategies with separate accounts: `A` trades `SYA1`–`SYA5` and `B` trades `SYB1`–`SYB5`. The full trace from the start of the session:
+    - **Earlier today.** `A` has no trades and no halt. `B` has one closed trade in `SYB1`: 45 shares bought at 44.43 (`L = 44.43`, `N = floor(2000/44.43) = 45`), sold at a fresh bid of 44.44 on its time exit, inside its bracket. Gross is +$0.45, and fees are `1,999.80 × 0.0000206 + 45 × 0.000195 = 0.04119588 + 0.008775 = 0.04997088`. So `B`'s day P&L is `+0.40002912` with no open position, and it never reaches the limit. Neither account is halted at 15:46.
+    - **Quote history.** Each of the 10 symbols has a valid `X` update, bid 49.99 / ask 50.00, at every whole second from 15:46:01.000 to 15:50:57.000. Its `Q_i` for `τ = 15:46:00` (bar 375, eligible) is bid 49.99 / ask 50.00, and `vol_1m_bps = 357.7`.
+    - **Entries.** At `σ = 15:46:01.500`, `A` and `B` each signal in their five symbols, all in support. `L = 50.00` and `N = 40`. The 15:46:01.000 quote is fresh with ask 50.00 ≤ `L`, so each fills at once at 50.00 (step 7.4), with `f = 15:46:01.500`. The fifth admission brings exposure to exactly $10,000, which does not exceed 10% of `E`. `D = 1.5 × (sqrt(5) × 357.7 / 10,000) × 50.00 = 5.99881…`, so `S = 44.00`, `T = 56.00`, and the time exit is at 15:51:01.500.
+    - **Checks at 15:47:00, 15:48:00, 15:49:00 and 15:50:00.** These are `τ`s of bars 376–379, and every bid is a fresh 49.99. `A` is at `5 × 40 × (−0.01) = −2.00` and `B` at `0.40002912 − 2.00 = −1.59997088`, so neither halts. No update exits a position.
+    - **15:50:58.000.** Each symbol gets a valid update with ask 45.02. `A`'s five bids are 45.00. `B`'s are 45.00 four times and 44.99 once. None is `≤ S` or `≥ T`, so there is no exit, and since this is not a `τ` there is no check.
+    - **15:51:00.000**, the `τ` of bar 380 (not eligible, no snapshot). Step 4 runs for both accounts:
     - `A`: `5 × 40 × (45.00 − 50.00) = −1,000.00`, which is `≤ −1,000.00`: **halt**. All five positions become `CLOSING` (halt) and exit at the fresh 45.00 bids at 15:51:00.000.
     - `B`: `0.45 − 0.04997088 − 1,000.40 = −999.99997088`: **no halt**; its positions stay `OPEN`. (Rounding the fees up to $0.05 before the check would give −1,000.00 and halt, which is wrong.)
     - `A`'s halt does not change `B`, nor any strategy in another copy;
@@ -452,16 +467,25 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 28. **bracket rounding (C5).** `P_e = 41.64`, `vol_1m_bps = 17.9`, `Q_i` spread 0.04. Volatility term `1.5 × (sqrt(5) × 17.9 / 10,000) × 41.64 = 0.2500000025155999…`, spread term 0.08, so `D = 0.2500000025155999…`, **`S = 41.38`, `T = 41.90`**. A later bid of 41.89 is not a target and a bid of 41.39 is not a stop. (Rounding `D` to six decimals before the directed rounding would give 41.39 and 41.89, which is wrong.);
 29. **daily fee rounding (C5).** One sale of 46 shares at 43.30, CAT assumed 0: SEC `1,991.80 × 0.0000206 = 0.04103108`, TAF `46 × 0.000195 = 0.00897`, total `0.05000108`, rounded up to **$0.06**;
 30. **comparator selection (C5).** `q = 0.01`, `n = 16,249` scores: 7,448 at 0.1, 8,798 at 0.5 and 3 at 0.9. `θ = 0.5` (sorted index `ceil(16,248 × 0.99) = 16,086`); `#≥ = 8,801`, `#> = 3`. With `x = 8,801/(16,249 q) = 880,100/16,249` and `y = 300/16,249`, compare `max(x, 1/x) = 880,100/16,249` with `max(y, 1/y) = 16,249/300`: `880,100 × 300 = 264,030,000 < 16,249² = 264,030,001`, so `≥` is strictly closer and **the comparator is `≥`**, though the two distances differ by about 4e-9. Exact-tie version: `n = 10,000`, 9,000 at 0.2, 990 at 0.5, 10 at 0.8: `θ = 0.5`, `x = 10`, `y = 0.1`, an exact tie, so **`>`**;
-31. **replay composition (C7).** A replay run's strategy set is exactly the 4 no-news strategies, their B1 and B2, B3 and B4-no-news. Asking for a news strategy or B4-news-m in replay fails closed (an error, no trades), including on cases with no news input.
+31. **replay composition (C7).** A replay run's strategy set is exactly the 4 no-news strategies, their B1 and B2, B3 and B4-no-news. Asking for a news strategy or B4-news-m in replay fails closed (an error, no trades), including on cases with no news input;
+32. **price-response causality (step 1.1).** Model 1, 10:15 case of `FAKE`: `κ = 10:15:00.500`, `σ = 10:15:01.500`. Each bullet is a separate scenario. Unless a bullet says otherwise, the case is in support and the response has a passing score (0.55 > `θ` 0.50) and identity class 3:
+    - sent 10:15:00.300, received 10:15:00.400 (before `κ`): **ineligible**, decision `none`;
+    - sent 10:15:00.500, received exactly 10:15:00.500 (step 1 runs before step 6 at `κ`): **ineligible**, decision `none`;
+    - sent 10:15:00.550, received 10:15:01.500 (= `σ`, latency 950 ms): **eligible**. The decision is recorded in step 1 and the order is admitted in step 7 at the same `σ`;
+    - sent 10:15:00.520, received 10:15:01.000, but the bot wrote no snapshot record at `κ` (outage): **ineligible**, no decision. The case is also out of support;
+    - variant of the first bullet with an identity mismatch: ineligible, so the freeze is deferred to the next scheduled eligible `κ` strictly after 10:15:00.400. That is 10:15:00.500, applied in step 1 before that timestamp's step 6, so model 1 is not dispatched for the 10:15 case.
 
-**Clarifications (version 1.1, normative).** Each rule below closes one implementation choice. They are part of this procedure.
+**Clarifications (version 1.1, normative: C1–C8).** Each rule below closes one implementation choice. They are part of this procedure.
 
 - **C1. B2 replicate numbering (§5.3).** Replicates are numbered `r = 1, 2, …, 10,000`; there is no replicate 0. Replicate `r` uses `default_rng(20261202 + r)`, so seeds run from 20261203 to 20271202 and none equals the bootstrap seed 20261202 of §7.3. Replicates are tried in increasing `r`; a discarded replicate still uses up its `r`. Trying stops after the replicate that brings the accepted count to 1,000, or after `r = 10,000`, whichever comes first. Appendix A7's "Replicate 1" is the first replicate tried.
 - **C2. Daily-loss check scope and timing (step 4).** Each strategy in each copy is a separate account and is checked, halted and unhalted only by its own state. The check runs at the decision time `τ_i` of every bar `i = 0…` last bar of the session (full: 09:31:00 to 16:00:00; half: 09:31:00 to 13:00:00), whether or not the bar is eligible, a snapshot record was written or any data exists, and at any other `x` at which that account had an exit in steps 2–3. Day P&L uses exact realized P&L, exact unrounded accrued fees, and the mark of step 4. The condition is `day P&L ≤ −1,000.00`, evaluated exactly (C5).
 - **C3. Deferred freeze timing (step 1).** A deferred freeze takes effect at the first **scheduled eligible** snapshot time strictly after the receipt: the earliest `κ_j = τ_j + 0.5 s` with `30 ≤ j ≤ i_last`, over all regular sessions on Alpaca's calendar, that is strictly after the receipt time, whether or not a snapshot record is written at `κ_j`. A receipt after the session's last eligible `κ` (or on a non-session day) therefore freezes at 10:01:00.500 of the next regular session. The time therefore depends only on the calendar and the receipt time, never on bot uptime or data.
 - **C4. Fees on an imputed close (step 3c, §4.3).** An imputed close valuation is charged the sell-side fees of a sale of `N` shares at the valuation price: SEC on proceeds `N ×` valuation price, TAF on `N` shares (with its cap) and CAT on `N` shares. They join that day's fee sum before daily rounding and count in the "fees" cost part. Reason: every closed position must eventually be sold, and leaving these fees out would make imputed closes cheaper than real exits, favoring strategies with more of them.
 - **C5. Numeric conventions.**
-  - **Money in exact decimal.** Prices, sizes, exposure, `D`, `S`, `T`, P&L, fees, B1 and B2 values use Python `decimal.Decimal` with context precision 50 and `ROUND_HALF_EVEN` for any inexact intermediate (square roots and divisions only). Prices are parsed from the API's JSON text directly into `Decimal` (for example `json.loads(…, parse_float=Decimal)`), never through float arithmetic. A price stored as float64 is recovered as `Decimal(repr(value))`, which returns the original decimal text for any price of at most 15 significant digits. Constants are the decimal literals written in this plan: `E = 100000`, SEC `0.0000206` (or a newly published rate as written), TAF `0.000195`, TAF cap `9.79`, the CAT rate exactly as recorded in M2.
+  - **Which type holds what.** **Decimal:** every bar and quote price (bid, ask, open, high, low, close, VWAP), every quote size and bar volume, `N`, `L`, `P_e`, exposure, `D`, `S`, `T`, P&L, fees, and B1 and B2 values. **float64:** features (§2), model and baseline scores, `θ`, and statistics (§7). Nothing else exists.
+  - **Parsing and storage.** API prices and sizes are parsed from the response's JSON text straight into `decimal.Decimal` (for example `json.loads(…, parse_float=Decimal, parse_int=Decimal)`). They are stored losslessly, as decimal text or a Parquet/DuckDB `DECIMAL` wide enough for the value, and read back as `Decimal`. A price or size never passes through float on any path that reaches the simulator, sizing, limits, fills, exits, marks, fees, B1 or B2. The live stream and the historical download use the same parser. Any such float conversion is a defect, not a choice. A value whose text is not a finite decimal makes its quote or bar invalid (§0).
+  - **Converting to float64.** Feature code converts Decimal inputs with `float()` (correctly rounded) when it computes a feature. That never feeds back into money.
+  - **Money arithmetic.** It uses `decimal.Decimal` with context precision 50. Addition, subtraction and multiplication must be exact: an `Inexact` result in them is a data error that stops the run (fail closed), never a silent rounding. Only square roots and divisions may round, with `ROUND_HALF_EVEN` at precision 50. Constants are the decimal literals written in this plan: `E = 100000`, SEC `0.0000206` (or a newly published rate as written), TAF `0.000195`, TAF cap `9.79`, the CAT rate exactly as recorded in M2.
   - **Distance.** `vol_1m_bps` enters as `Decimal(repr(v))` of its rounded float (for example `"17.9"`). `σ_5 = Decimal(5).sqrt() × v / 10000`, volatility term `= 1.5 × σ_5 × P_e`, spread term `= 2 × (ask − bid)` of `Q_i`, `D = max(volatility term, spread term, 0.02)`.
   - **Rounding happens only at these points:** `S = max(P_e − D, 0.01)` rounded toward −∞ to the cent and `T = P_e + D` rounded toward +∞ to the cent, both from the full-precision value with no earlier rounding; each account's daily fee sum rounded toward +∞ to the cent once, at the end of the session (for B2, per replicate, before the mean over replicates); and the §2 feature rounding. Per-trade fees, step 4's day P&L, B1's `A_{s,d}` and the B2 mean are never rounded.
   - **Comparisons are exact, with no tolerance:** `ask ≤ L`, `bid ≤ S`, `bid ≥ T`, day P&L `≤ −1,000.00`, `N = floor(2000 / L)`, exposure "exceeds 10% of `E`" meaning `> 10,000` and record count `> 5`. Freshness `x − t ≤ 5 s` compares integer nanoseconds.
@@ -469,7 +493,33 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
   - **Statistics.** §7 converts each daily P&L to float64 with `float()` (correctly rounded) and works in float64 from there.
   - Adding any tolerance that can change a trade, fee, halt or comparator is a founder decision and must be pre-registered before data.
 - **C6. Execution-quote timestamps.** Every use of `q_X` orders, ages and applies quotes by Alpaca's exchange timestamp `t` only, in shadow and replay alike. Execution data is downloaded after the session, and its receipt time is neither recorded nor used. So the quote in force at `σ` may have `t < σ` and still fill if fresh (fixture 16), and an update is processed at its `t`. The receipt rule of §0 applies only to snapshot features and `Q_i` (fixture 14); an execution quote never enters features, and a snapshot quote never fills an order.
-- **C7. Replay composition (§1.5, §5.1).** In replay only the 4 no-news strategies, their B1 and B2, B3 and B4-no-news are simulated. The news variants and B4-news-m are absent, not approximated: in particular, a replay news strategy must never be formed by using the no-news score on a bar, since replay has no news features from which "not a news bar" could be established.
+- **C7. News-strategy scores by source (§1.5, §2.2, §5.1, §6.1).** A news strategy's score for a case is defined only where the case's news features are computed. It is then exactly:
+  - on a news bar (`news_any_60m ≥ 1`): `P(up)` of the model's with-news answer if that answer is valid (class 3, checks passing, and in shadow eligible under step 1), otherwise **no score**. The no-news answer never replaces a missing, late or failed with-news answer;
+  - on any other case (`news_any_60m = 0`): `P(up)` of the same model's no-news answer for that case. This is part of the strategy's definition, not a stand-in.
+
+  The three sources apply this as follows (C8 follows them):
+  - **Shadow:** news features come from the live stream (§2.1–2.2), as in §5.1.
+  - **Calibration (§6.1):** news features come from §2.2's history rule, from the model's own calibration-headline judgments. Each calibration case's news-strategy score follows the two bullets above. Calibration therefore yields valid scores on news and non-news cases alike, and the 1,000-valid-score gate counts both. If news entitlement is `no` in M0, there are no history judgments; the news strategies have no calibration scores and are "not tested (no news data)" (§7.6).
+  - **Replay:** there are no news features, so the news strategies have no score on any case. They and B4-news-m are not simulated, and the replay set is exactly the 4 no-news strategies, their B1 and B2, B3 and B4-no-news. No replay strategy may be formed from no-news scores under a news label.
+- **C8. Shadow-recorder details** (points where version 1.0 was silent, found while building the recorder, T-0004). One rule each:
+  1. **`news_minutes_since_material` with no material judgment** usable in `[τ_i − 60 min, τ_i)`, including on a news bar with only immaterial judgments: the value is **60**, the cap. History uses the same rule.
+  2. **Symbol order** wherever this plan says "symbol" or "by symbol name" (step 6 dispatch, step 7 ties, §1.5 case order): ascending Unicode code-point order of the ticker string, which is alphabetical for the D-0002 tickers.
+  3. **Headline sanitizing (§3.2)**, in this order, on Python 3.13's `unicodedata`:
+     - remove every match of the regular expression `<[^<>]*>`, in one non-repeating pass;
+     - replace each character for which `str.isspace()` is true with a space;
+     - remove every other character whose Unicode general category starts with `C` (`Cc`, `Cf`, `Cs`, `Co`, `Cn`);
+     - leave HTML entities as they are;
+     - collapse whitespace with `" ".join(text.split())`, which also trims the ends;
+     - keep the first 300 code points.
+  4. **Bar corrections:** shadow does not subscribe to `updatedBars`. The bar used for minute `j` is the first received version of bar `j`, under the receipt rule. History and replay use the historical bars (§1.5).
+  5. **Snapshot-record lateness (§1.7 (b)):** the record counts as written "at `κ_i`" if its write completes strictly before `σ_i`. Its completion time is stored on the bot clock. A record completed at or after `σ_i`, or never, is an outage for that case. Its contents still use only data received by `κ_i`. Calls dispatched after the record do not change their own window, `[κ_i, κ_i + 100 ms]` (step 1.1).
+  6. **News calls for a frozen model:** once `Φ_m` has taken effect, the shadow news worker sends no further headline calls for `m`, and pairs still queued for `m` are dropped. This changes nothing that can trade. The January B4-news training-headline calls are history, not the shadow worker, and are unaffected.
+  7. **Headline drop time (§2.1):** a pair is sent only if its send time is strictly before `r + 10 min`. A pair unsent at exactly `r + 10 min` is dropped.
+  8. **Duplicate JSON keys:** a response body with a duplicate key at any level is unparsable, so it is class 1 (failure, §3.3) and not an identity observation.
+  9. **The 1,000 ms limit is enforced by the client:** it aborts a call once `r − e` exceeds 1,000 ms. A body completely received at `r − e ≤ 1,000 ms` is processed under step 1. A slower body is never received, so it is a timeout (class 1) with no identity telemetry.
+  10. **Smoke tests** of the recorder use pre-window dates only, before and after M0. A smoke run never downloads window data, never writes a shadow snapshot, and never writes into the evaluation log.
+
+  Every rule in C8 matches what the T-0004 recorder already does (its result.md, Proposals), so it needs no code change.
 
 ### 4.2 Distances **[founder choice]**
 
@@ -517,7 +567,7 @@ Each model has two variants:
 - **no-news:** score = `P(up)` from the no-news answer;
 - **news:** `P(up)` from the with-news answer on news bars, and the no-news answer elsewhere.
 
-That makes 8 decision strategies. The "no-news answer elsewhere" fallback applies **only in shadow**, to cases with `news_any_60m = 0` (§2.2). In replay the news variant is not run at all (§1.5, §4.1 rule C7).
+That makes 8 decision strategies. Where news features exist (shadow, and the calibration set via §2.2's history rule), "elsewhere" means `news_any_60m = 0`. In replay the news variant is not run at all. §4.1 rule C7 is the full rule.
 
 **Trade duration** `h_n` of a completed trade `n` = (exit time − `f`) for stop, target and normal closing exits. For a trade closed by **imputed valuation**, `h_n = g − f`, the time from fill to the trigger that started closing (every position is `CLOSING` by `F` at the latest, so `g` always exists). B1 and B2 use `h_n`.
 
@@ -596,7 +646,7 @@ For each thresholded strategy (8 decision strategies, B3, B4-no-news, 4 × B4-ne
 4. Otherwise, if `share_> = 0`, use `≥`.
 5. Otherwise use the comparator with the smaller `|ln(share/q)|`; on a tie, `>`. Steps 3–5 are evaluated exactly in rational arithmetic (§4.1 rule C5); a tie means exact equality.
 
-**Calibration set:** calibration-session decidable cases with `i ≡ 0 (mod 3)`, 10 symbols, `21 × 10 × 117 = 24,570` cases. Models are called as in §3; B scores are computed locally.
+**Calibration set:** calibration-session decidable cases with `i ≡ 0 (mod 3)`, 10 symbols, `21 × 10 × 117 = 24,570` cases. Models are called as in §3; B scores are computed locally. News-strategy calibration scores follow §4.1 rule C7.
 
 **Failures:**
 
@@ -765,7 +815,7 @@ Joint passing has lower power, and dependence between days raises the figures. T
 | Evaluation older than a model | Window opens after the newest `created` (§1.3) |
 | Thresholds fitted to outcomes | Score quantiles on pre-window sessions, frozen in M0 or M1 before the run (§6) |
 | Baseline trained on window data | Training ends 2026-10-15; forward-fold scaling |
-| Silent model changes | Endpoint pin, identity classes, freeze at receipt (§3.3–3.4, §4.1); same-string changes cannot be detected |
+| Silent model changes | Endpoint pin, identity classes (§3.3–3.4). A freeze follows §4.1 step 1 and rule C3: an eligible mismatch takes effect at receipt, an ineligible one at the next scheduled eligible `κ`. Same-string changes cannot be detected |
 | Contaminated pre-window judgments | B4-news-m bias of **unknown direction**; no-news comparisons unaffected |
 | Seeing results early | Internal P&L is used only by the simulator; before the run only counts, statuses and coverage are exposed (§6.2) |
 
@@ -919,4 +969,12 @@ All are below 1,745, so the session is excluded for all strategies, does not cou
 ## Version history
 
 - **1.0** (T-0001, PR #4): pre-registered; defaults accepted by the founder (D-0025).
-- **1.1** (T-0005, 2026-12-03): clarifications found while implementing the simulator (T-0003 review). Added §4.1 rules C1–C7 and fixtures 25–31: B2 replicate numbering starts at `r = 1` (C1); the daily-loss check is per account, runs at every bar's `τ` and uses an exact `≤ −1,000.00` (C2); a deferred freeze takes effect at the next scheduled eligible `κ`, whether or not a snapshot is written (C3); an imputed close pays sell-side fees on the valuation proceeds (C4); exact decimal money, the only rounding points, exact comparisons and exact comparator selection (C5); execution quotes use exchange time only, separately from the feature receipt rule (C6); replay has no news strategies (C7). Corrected Appendix A6 (its fill quote was crossed: bid 50.02 above ask 50.00) and A10 (1,400 cases in support, not 1,340, with its assumptions stated). §0, §1.5, §5.1, §5.3 and §6.1 now point to these rules. §12 now follows D-0024: a new version is merged by its assignee after CI and an independent review pass, and that merge commit is its pre-registration; the fresh-data rule for changes made after any result has been seen is unchanged. No founder-set value changed. **No evaluation-window data, shadow snapshot, model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.
+- **1.1** (T-0005, 2026-12-03): clarifications found while implementing the simulator (T-0003 review). Added §4.1 rules C1–C7 and fixtures 25–31: B2 replicate numbering starts at `r = 1` (C1); the daily-loss check is per account, runs at every bar's `τ` and uses an exact `≤ −1,000.00` (C2); a deferred freeze takes effect at the next scheduled eligible `κ`, whether or not a snapshot is written (C3); an imputed close pays sell-side fees on the valuation proceeds (C4); exact decimal money, the only rounding points, exact comparisons and exact comparator selection (C5); execution quotes use exchange time only, separately from the feature receipt rule (C6); replay has no news strategies (C7). Corrected Appendix A6 (its fill quote was crossed: bid 50.02 above ask 50.00) and A10 (1,400 cases in support, not 1,340, with its assumptions stated). §0, §1.5, §5.1, §5.3 and §6.1 now point to these rules. After the first review (fail), the version also does the following:
+  - (a) Replaces C7's shadow-only wording with an exact rule for news-strategy scores in shadow, calibration and replay. Calibration keeps §2.2's history construction, and the no-news answer never replaces a failed with-news answer.
+  - (b) Makes C5 state which values are `Decimal` and which are float64. API prices and sizes are parsed from decimal text into `Decimal` and stored losslessly, never through float. Inexact `+ − ×` fails closed. This replaces a float64 recovery path that could change a fill or a size.
+  - (c) Aligns §9 with C3.
+  - (d) Gives fixture 25 a full trace from the session start.
+  - (e) Adds causal lower bounds to price-response eligibility in step 1.1: a matching call dispatched at `κ`, `κ ≤ e ≤ κ + 100 ms`, `κ < r ≤ σ`, and a snapshot record. It also states the same-timestamp order and adds fixture 32.
+  - (f) Adds C8, ten shadow-recorder rules found by T-0004, each adopting the recorder's existing behavior.
+
+  §12 now follows D-0024: a new version is merged by its assignee after CI and an independent review pass, and that merge commit is its pre-registration; the fresh-data rule for changes made after any result has been seen is unchanged. No founder-set value changed. **No evaluation-window data, evaluation-window shadow snapshot (the T-0004 smoke runs used only pre-window dates), model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.
