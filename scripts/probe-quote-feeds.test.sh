@@ -5,7 +5,9 @@
 set -u
 
 SCRIPT=$(cd "$(dirname "$0")" && pwd)/probe-quote-feeds
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/probe-quote-feeds-test.XXXXXX") || exit 1
+SCRATCH=${TMPDIR:-/tmp}/trade-bot-5000/T-0001 # task-scoped scratch (AGENTS.md)
+mkdir -p "$SCRATCH" || exit 1
+TMP=$(mktemp -d "$SCRATCH/probe-quote-feeds-test.XXXXXX") || exit 1
 trap 'chmod -R u+rwx "$TMP"; rm -rf "$TMP"' EXIT
 trap 'exit 1' HUP INT TERM
 export TMPDIR="$TMP/tmp" # so leftover scratch directories are visible
@@ -176,6 +178,45 @@ page "$D" sip 1 200 '{"quotes":[],"next_page_token":null}'
 run --fixtures "$D"
 expect_code 1 "empty feeds"
 expect_out 'feed=iex result=fail last_http=200 pages=1 valid_quotes=0' "empty feeds"
+
+# 9b. Generated boundary cases: a quote 1 ns either side of, and exactly at, every
+# threshold. The window is inclusive at both ends (Alpaca documents an inclusive
+# end); "first by" and "last from" are inclusive too. Timestamps compare exactly,
+# so a 1 ns difference must change the outcome.
+# boundary NAME FEED-BODY-QUOTES WANT-CODE [WANT-OUTPUT]
+boundary() {
+  new_case
+  good_feed "$D" iex
+  page "$D" sip 1 200 "{\"quotes\":[$2],\"next_page_token\":null}"
+  run --fixtures "$D"
+  expect_code "$3" "boundary: $1"
+  [ $# -lt 4 ] || expect_out "$4" "boundary: $1"
+}
+q() { printf '{"t":"%s","bp":1,"ap":2}' "$1"; }
+# Window start 13:30:00Z.
+boundary "1 ns before start" "$(q 2026-10-15T13:29:59.999999999Z),$LATE_SIP" 1 'reason="malformed body on page 1"'
+boundary "exactly at start" "$(q 2026-10-15T13:30:00Z),$LATE_SIP" 0
+boundary "1 ns after start" "$(q 2026-10-15T13:30:00.000000001Z),$LATE_SIP" 0
+# Window end 20:00:00Z, inclusive.
+boundary "1 ns before end" "$EARLY_SIP,$(q 2026-10-15T19:59:59.999999999Z)" 0
+boundary "exactly at end" "$EARLY_SIP,$(q 2026-10-15T20:00:00Z)" 0 'last_t=2026-10-15T20:00:00Z'
+boundary "1 ns after end" "$EARLY_SIP,$(q 2026-10-15T20:00:00.000000001Z)" 1 'reason="malformed body on page 1"'
+# First valid quote must be at or before 13:31:00Z.
+boundary "first 1 ns before first-by" "$(q 2026-10-15T13:30:59.999999999Z),$LATE_SIP" 0
+boundary "first exactly at first-by" "$(q 2026-10-15T13:31:00Z),$LATE_SIP" 0
+boundary "first 1 ns after first-by" "$(q 2026-10-15T13:31:00.000000001Z),$LATE_SIP" 1 'reason="first valid quote after 2026-10-15T13:31:00Z"'
+# Last valid quote must be at or after 19:59:00Z.
+boundary "last 1 ns before last-from" "$EARLY_SIP,$(q 2026-10-15T19:58:59.999999999Z)" 1 'reason="last valid quote before 2026-10-15T19:59:00Z"'
+boundary "last exactly at last-from" "$EARLY_SIP,$(q 2026-10-15T19:59:00Z)" 0
+boundary "last 1 ns after last-from" "$EARLY_SIP,$(q 2026-10-15T19:59:00.000000001Z)" 0
+# Fewer fractional digits are padded, not misread: .5 is 500 ms.
+boundary "short fraction after first-by" "$(q 2026-10-15T13:31:00.5Z),$LATE_SIP" 1 'reason="first valid quote after'
+# Not a real date, and an offset instead of Z, are malformed.
+boundary "impossible date" "$EARLY_SIP,$(q 2026-10-15T25:00:00Z),$LATE_SIP" 1 'reason="malformed body on page 1"'
+boundary "offset timestamp" "$EARLY_SIP,$(q 2026-10-15T15:00:00+00:00),$LATE_SIP" 1 'reason="malformed body on page 1"'
+# Crossed and exponent-notation prices: crossed is invalid; 1e2 is a valid number.
+boundary "crossed quote only at start" '{"t":"2026-10-15T13:30:10Z","bp":2,"ap":1},'"$LATE_SIP" 1 'reason="first valid quote after'
+boundary "exponent prices" '{"t":"2026-10-15T13:30:10Z","bp":1e2,"ap":1.0001e2},'"$LATE_SIP" 0
 
 # 10. Usage and environment errors never reach the network.
 run --bogus

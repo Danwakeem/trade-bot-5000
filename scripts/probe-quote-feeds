@@ -26,7 +26,8 @@ Otherwise EXEC_FEED = iex.
 
 A well-formed body is a JSON object with a `quotes` array (or null) and an
 optional string `next_page_token`; every quote has an RFC 3339 UTC timestamp
-`t` inside the requested window. A valid quote also has numeric, finite bid
+`t` inside the requested window, both ends inclusive as Alpaca documents.
+Timestamps are compared exactly, to the nanosecond. A valid quote also has numeric, finite bid
 `bp` and ask `ap` with 0 < bp <= ap.
 
 Live mode needs APCA_API_KEY_ID and APCA_API_SECRET_KEY (paper keys), curl
@@ -98,13 +99,20 @@ fetch() {
     curl -sS -K - -o "$work/body.json" -w '%{http_code}' --max-time 60 "$url"
 }
 
+# key: an RFC 3339 UTC timestamp as a fixed-width string
+# "YYYY-MM-DDTHH:MM:SS.nnnnnnnnn", or null if it is malformed or not a real date.
+# Keys compare exactly as strings (no floating point, which loses nanoseconds).
+# shellcheck disable=SC2016 # jq program, not shell expansions
+JQ_KEY='
+def key:
+  if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$")
+     and ((.[0:19] + "Z") | try (fromdateiso8601 | todateiso8601) catch null) == (.[0:19] + "Z")
+  then .[0:19] + "." + (((capture("\\.(?<f>[0-9]+)Z$").f // "") + "000000000")[0:9])
+  else null end;'
+
 # Checks one page. Prints a one-line JSON summary, or fails with a reason.
 # shellcheck disable=SC2016 # jq program, not shell expansions
-JQ_PAGE='
-def secs:
-  if type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$")
-  then (.[0:19] + "Z" | fromdateiso8601) + ((capture("\\.(?<f>[0-9]+)Z$").f // "0") | ("0." + .) | tonumber)
-  else null end;
+JQ_PAGE=$JQ_KEY'
 def finitepos: type == "number" and (isinfinite | not) and (isnan | not) and . > 0;
 if type != "object" then error("body is not a JSON object")
 elif (has("quotes") | not) then error("body has no quotes field")
@@ -112,23 +120,23 @@ elif (.quotes != null and (.quotes | type) != "array") then error("quotes is not
 elif (.next_page_token != null and (.next_page_token | type) != "string") then error("next_page_token is not a string")
 else
   (.quotes // []) as $q
-  | if any($q[]; (type != "object") or ((.t | secs) == null)) then error("a quote has a missing or unparseable timestamp")
-    elif any($q[]; (.t | secs) < $start or (.t | secs) >= $end) then error("a quote timestamp is outside the requested window")
+  | if any($q[]; (type != "object") or ((.t | key) == null)) then error("a quote has a missing or unparseable timestamp")
+    elif any($q[]; (.t | key) < $start or (.t | key) > $end) then error("a quote timestamp is outside the requested window")
     else
-      [ $q[] | select((.bp | finitepos) and (.ap | finitepos) and .bp <= .ap) | {t, s: (.t | secs)} ] as $v
+      [ $q[] | select((.bp | finitepos) and (.ap | finitepos) and .bp <= .ap) | {t, s: (.t | key)} ] as $v
       | { valid: ($v | length), invalid: (($q | length) - ($v | length)),
           min: ($v | min_by(.s)), max: ($v | max_by(.s)),
           next: (.next_page_token // "") }
     end
 end'
 
-epoch() { jq -nr --arg t "$1" '$t | fromdateiso8601'; }
-start_s=$(epoch "$START") || die "jq cannot parse dates"
-end_s=$(epoch "$END")
-first_by_s=$(epoch "$FIRST_BY")
-last_from_s=$(epoch "$LAST_FROM")
-# lt A B: true if number A < number B (numbers may have fractions).
-lt() { [ "$(jq -n --argjson a "$1" --argjson b "$2" '$a < $b')" = true ]; }
+tkey() { jq -nre --arg t "$1" "$JQ_KEY"' $t | key'; }
+start_s=$(tkey "$START") || die "jq cannot parse dates"
+end_s=$(tkey "$END")
+first_by_s=$(tkey "$FIRST_BY")
+last_from_s=$(tkey "$LAST_FROM")
+# lt A B: true if timestamp key A sorts before key B (exact string comparison in jq).
+lt() { [ "$(jq -n --arg a "$1" --arg b "$2" '$a < $b')" = true ]; }
 
 # probe_feed FEED: prints one summary line; returns 0 if the feed meets the criterion.
 probe_feed() {
@@ -149,7 +157,7 @@ probe_feed() {
       reason="HTTP $code on page $page"
       break
     fi
-    if ! summary=$(jq -c --argjson start "$start_s" --argjson end "$end_s" "$JQ_PAGE" "$work/body.json" 2>/dev/null); then
+    if ! summary=$(jq -c --arg start "$start_s" --arg end "$end_s" "$JQ_PAGE" "$work/body.json" 2>/dev/null); then
       reason="malformed body on page $page"
       break
     fi
