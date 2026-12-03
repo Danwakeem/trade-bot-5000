@@ -22,6 +22,11 @@
     { "action": "read", "resource": "*.env.*", "effect": "deny" },
     { "action": "shell", "resource": "*cat *.env*", "effect": "deny" },
     { "action": "read", "resource": "*.env.example", "effect": "allow" },
+    // Globally connected accounts this project doesn't use; AWS and Cloudflare can create billable resources.
+    { "action": "aws-mcp_*", "resource": "*", "effect": "deny" },
+    { "action": "cloudflare-api_*", "resource": "*", "effect": "deny" },
+    { "action": "notion_*", "resource": "*", "effect": "deny" },
+    { "action": "posthog_*", "resource": "*", "effect": "deny" },
     // Paper trading only: the live Alpaca host. paper-api.alpaca.markets does not match these.
     { "action": "shell", "resource": "*://api.alpaca.markets*", "effect": "deny" },
     { "action": "shell", "resource": "* api.alpaca.markets*", "effect": "deny" }
