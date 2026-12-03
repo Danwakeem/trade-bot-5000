@@ -1,8 +1,9 @@
 """Money and the fees of the edge-test plan, §4.3. The spread is not a fee: it is paid by
 the fill prices.
 
-Prices, sizes and money are `Decimal` from the moment they enter (`money`): a float is
-refused, never converted. There is no float path for a price or a size (rule C5).
+Prices and money are `Decimal` and share counts `int` from the moment they enter (`money`,
+`size`): anything else is refused, never converted. There is no float path for a price or a
+size (rule C5).
 Features and scores stay float64. A value is rounded only where the plan says so (the stop,
 the target, a day's fees), and only once. Arithmetic runs at 50 digits with `Inexact`
 trapped (rule C5): an inexact result anywhere but a listed rounding point stops the run.
@@ -80,7 +81,7 @@ def ceil_cent(value: Decimal) -> Decimal:
         return value.quantize(CENT, rounding=ROUND_CEILING)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Costs:
     cat_per_share: Decimal
     # (effective date, rate): a newly published SEC rate applies from its effective date.

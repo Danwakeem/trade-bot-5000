@@ -6,7 +6,7 @@ author: worker
 ## Summary
 
 The edge-test plan's simulator is implemented offline in new modules, against **plan
-version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `ff28214`; not merged
+version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `598dbc3`; not merged
 into this branch). It has no CLI and no data wiring. This branch's copy of the plan is still
 v1.0, so PR #11 should merge for the tests' fixture numbers 25–32 to have their source.
 
@@ -41,6 +41,25 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
 - **C7:** replay raises on any news strategy; `replay_copy` builds replay copies.
 - A6 and A10 tests use v1.1's values; the ERRATUM markers and strict xfails are gone.
 
+## Review round 4 (verdict: fail), two blockers fixed
+
+1. **Orders are immutable.** `Position` is `frozen=True, slots=True`: setting or deleting any
+   field raises, and there is no `__dict__`. A state change builds a new object through
+   `Position.changed`, whose constructor re-validates every field, refuses changes to the
+   order or to an established fact, and refuses a fill above the limit. `Account.positions`
+   is a tuple; the simulator holds positions by account and index. `Case`, `Answer`, `Tick`,
+   `Costs` and `RandomTrade` are frozen and slotted too. This replaces round 3's guarded
+   setters. Still possible by deliberate bypass: `object.__setattr__` or writing private
+   attributes.
+2. **Eligibility is keyed on the exact `(case, model, variant)` step 6 dispatched.** The
+   with-news call exists only on a news bar, outside replay, with news entitlement. Anything
+   else is ineligible, so its mismatch only defers (C3).
+
+**Plan `598dbc3`:** outage already follows it (`Case.written_at` absent, or `>= σ`; it is the
+persisted completion entry's stamp). Parsing sizes by value, and mapping an unreadable entry
+to `written_at=None`, belong to the loader, which doesn't exist yet. No size from data enters
+the simulator: its quotes carry prices only.
+
 ## Plan v1.1 C5 rewrite and support timing (`b90b08a`, then `ff28214`)
 
 - **Types:** share counts are Python `int` (`Decimal`, `bool`, float and NumPy ints are
@@ -64,7 +83,7 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
 
 1. **Sizes:** `Position`, `RandomTrade`, `buy_fees` and `sell_fees` refuse floats (including
    NumPy), NaN, strings and bools. `B2Result` refuses non-`Decimal` P&L.
-2. **Live state:** a `Position`'s order fields (symbol, case, `σ`, limit, shares, window end,
+2. **Live state** (superseded by round 4): a `Position`'s order fields (symbol, case, `σ`, limit, shares, window end,
    volatility, spread) can't be rewritten at all. Fill and exit facts are written once, and
    every write is type-checked. `Account` money is type-checked. `Case`, `Tick`, `Costs` and
    `Answer` are frozen. This guards ordinary assignment; Python's `object.__setattr__` can
@@ -103,7 +122,7 @@ oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI:** `uv run pytest`: `466 passed, 1 skipped`. `scripts/ci-local` passes; the
+1. **Tests and CI:** `uv run pytest`: `518 passed, 1 skipped`. `scripts/ci-local` passes; the
    GitHub check is on the PR.
 2. **Fixtures and examples:** fixtures 1–32 and A1, A3–A10 reproduce the plan's outcomes.
    - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the

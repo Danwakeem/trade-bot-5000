@@ -12,7 +12,7 @@ from tradebot.costs import money
 from tradebot.sessions import MINUTE, Session, et_ns, is_fresh
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Tick:
     """One quote update. `received` is None for historical data."""
 

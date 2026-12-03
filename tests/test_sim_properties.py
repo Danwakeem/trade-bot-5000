@@ -160,7 +160,7 @@ def test_the_daily_loss_halt_boundary_and_reset(loss, halted):
     account.realized = -Decimal(loss)
     sim.run()
     assert account.halted is halted
-    assert (account.positions == []) is halted
+    assert (account.positions == ()) is halted
     assert sim.account(M1, name(), date(2026, 11, 18)).realized == 0  # a fresh account
 
 

@@ -88,13 +88,13 @@ def test_fixture_25_halt_scope_and_boundary():
         assert [sim.day_pnl(x, tau) for x in accounts] == [D("-2.00"), D("-1.59997088")]
     sim.run(until=at("15:50:59"))
     assert not any(x.halted for x in accounts)
-    at_risk = accounts[0].live()
     assert [p.state for x in accounts for p in x.live()] == [OPEN] * 10
 
     tau = at("15:51:00")
     assert [sim.day_pnl(x, tau) for x in accounts] == [D("-1000.00"), D("-999.99997088")]
     sim.run(until=tau)
     assert [x.halted for x in accounts] == [True, False]
+    at_risk = accounts[0].positions
     assert {(p.state, p.reason, p.exit_price, p.exit_time) for p in at_risk} == {
         (CLOSED, "halt", D("45.00"), tau)
     }
@@ -298,6 +298,60 @@ def test_only_a_dispatched_call_can_be_answered(change):
     if change == "unlisted model":
         options["models"] = (M2,)
     result = simulator(cases=[subject], answers=[given], **options).run()
+    assert result.decisions == {} and result.telemetry[0][3] is False
+
+
+# --- eligibility is keyed on the exact call dispatched ----------------------------------
+
+VARIANTS = ["no_news", "news", None, "typo", ""]
+
+
+def dispatched(news_bar, replay):
+    return {"no_news"} | ({"news"} if news_bar and not replay else set())
+
+
+@pytest.mark.parametrize("kind", [MATCH, MISMATCH])
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("news_bar", [False, True])
+@pytest.mark.parametrize("variant", VARIANTS)
+def test_only_the_dispatched_variant_is_eligible(variant, news_bar, replay, kind):
+    """The variant under test answers first; the no-news answer always passes."""
+    subject = case(news_bar=news_bar)
+    first = answer(subject, 0.9, variant=variant, kind=kind, received=at("10:15:00.900"))
+    good = answer(subject, 0.9, received=at("10:15:01.100"), order=1)
+    given = [first] if variant == "no_news" else [first, good]
+    result = simulator(cases=[subject], answers=given, replay=replay).run()
+    eligible = variant in dispatched(news_bar, replay)
+    assert result.telemetry[0] == (at("10:15:00.900"), M1, kind, eligible)
+    if kind == MISMATCH:
+        # Eligible: frozen at receipt. Otherwise deferred to the next scheduled kappa.
+        when = at("10:15:00.900") if eligible else at("10:16:00.500")
+        assert result.freezes == {M1: when}
+        trades = 0 if eligible else (0 if variant == "no_news" else 1)
+    else:
+        assert result.freezes == {}
+        recorded = set(result.decisions.get(subject.key, {}))
+        assert recorded == {(M1, v) for v in {variant, "no_news"} if v in dispatched(
+            news_bar, replay)}  # fmt: skip
+        trades = 1
+    assert len(positions(result)) == trades
+
+
+@pytest.mark.parametrize("variant", [None, "typo"])
+@pytest.mark.parametrize("news_bar", [False, True])
+def test_an_unknown_variant_mismatch_never_suppresses_the_dispatched_call(variant, news_bar):
+    subject = case(news_bar=news_bar)
+    bad = answer(subject, variant=variant, kind=MISMATCH, received=at("10:15:00.900"))
+    given = [bad, answer(subject, order=1)]
+    result = simulator(cases=[subject], answers=given).run()
+    assert len(positions(result)) == 1
+    assert result.freezes == {M1: at("10:16:00.500")}
+
+
+def test_with_no_news_entitlement_no_with_news_call_is_dispatched():
+    subject = case(news_bar=True)
+    given = [answer(subject, variant="news")]
+    result = simulator(cases=[subject], answers=given, news_entitled=False).run()
     assert result.decisions == {} and result.telemetry[0][3] is False
 
 

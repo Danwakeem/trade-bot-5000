@@ -14,7 +14,7 @@ import math
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 
@@ -25,6 +25,7 @@ from tradebot.strategies import (
     MAX_EXPOSURE,
     MAX_POSITIONS,
     NO_NEWS,
+    WITH_NEWS,
     Completed,
     ModelStrategy,
     Momentum,
@@ -47,9 +48,11 @@ ACTIVE, FROZEN, NOT_TESTED = "active", "frozen", "not tested"
 FAILURE, MISMATCH, MATCH = "failure", "mismatch", "match"  # §3.3 classes
 
 CaseKey = tuple[date, int, str]  # session, bar index, symbol
+# A position is found by its account and index: the object itself is replaced on change.
+Ref = tuple["Account", int]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Case:
     """The snapshot record (step 6). `quote` is Q_i: the only quote used for the limit
     price, the size, the spread and the distance D.
@@ -65,9 +68,9 @@ class Case:
     news_covered: bool = True
     news_bar: bool = False
     computed: bool = True  # False: the bot was down at kappa and dispatched nothing
-    # The stamp taken (monotonic clock, on the simulator's time scale) when the snapshot
-    # record's commit returned; None: it never did. Only this stamp decides an outage, not
-    # when the completion entry itself was logged. No default (rule C8.5).
+    # The commit-return stamp (monotonic, on the simulator's time scale) from the snapshot
+    # record's persisted completion entry; None: absent or unreadable. It alone decides
+    # an outage. No default (rule C8.5).
     written_at: int | None = field(kw_only=True)
 
     @property
@@ -75,7 +78,7 @@ class Case:
         return (self.session, self.i, self.symbol)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Answer:
     """One response body received, already classified per §3.3.
 
@@ -136,15 +139,17 @@ _POSITION_CHECKS = {
     "imputed": _of(bool),
     "fees": money,
 }
-# The order itself never changes; what an event establishes is written once.
+# The order itself never changes; what an event establishes is set once.
 _FIXED = {"symbol", "case", "sigma", "limit", "shares", "window_end", "vol_1m_bps", "quote_spread"}
 _ONCE = {"f", "entry", "stop", "target", "fill_quote", "g", "exit_time", "exit_price",
          "exit_quote", "close_quote"}  # fmt: skip
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class Position:
-    """A live order or position. Writes are checked: see `__setattr__`."""
+    """One immutable state of an order or position. A change is a new object, built by the
+    one constructor, which checks every field.
+    """
 
     symbol: str
     case: CaseKey
@@ -170,15 +175,18 @@ class Position:
     imputed: bool = False
     fees: Decimal = ZERO
 
-    def __setattr__(self, name, value):
-        if name in self.__dict__ and (
-            name in _FIXED or (name in _ONCE and self.__dict__[name] is not None)
-        ):
-            raise AttributeError(f"a position's {name} cannot be changed once set")
-        if name not in _POSITION_CHECKS:
-            raise AttributeError(f"a position has no field {name}")
-        _POSITION_CHECKS[name](value, f"a position's {name}")
-        super().__setattr__(name, value)
+    def __post_init__(self):
+        for name, check in _POSITION_CHECKS.items():
+            check(getattr(self, name), f"a position's {name}")
+        if self.entry is not None and self.entry > self.limit:
+            raise ValueError("a buy limit order cannot fill above its limit")
+
+    def changed(self, **changes) -> "Position":
+        """The next state. The order is fixed, and an established fact stays."""
+        for name in changes:
+            if name in _FIXED or (name in _ONCE and getattr(self, name) is not None):
+                raise AttributeError(f"a position's {name} cannot be changed once set")
+        return replace(self, **changes)
 
     @property
     @exact
@@ -208,22 +216,34 @@ class Position:
 
 @dataclass
 class Account:
-    """One strategy of one copy for one session."""
+    """One strategy of one copy for one session. Its positions are immutable values; only
+    the simulator replaces one, by index, with its next state.
+    """
 
-    positions: list[Position] = field(default_factory=list)
     realized: Decimal = field(default=ZERO, repr=False)  # gross
     fees: Decimal = field(default=ZERO, repr=False)  # unrounded
     halted: bool = False
+    _positions: list[Position] = field(default_factory=list, init=False)
 
     def __setattr__(self, name, value):
         if name in ("realized", "fees"):
             money(value, f"an account's {name}")
-        elif name == "positions" and name in self.__dict__:
-            raise AttributeError("an account's position list cannot be replaced")
         super().__setattr__(name, value)
 
+    @property
+    def positions(self) -> tuple[Position, ...]:
+        return tuple(self._positions)
+
     def live(self) -> list[Position]:
-        return [p for p in self.positions if p.state in LIVE]
+        return [p for p in self._positions if p.state in LIVE]
+
+    def _add(self, position: Position) -> int:
+        self._positions.append(position)
+        return len(self._positions) - 1
+
+    def _change(self, index: int, **changes) -> Position:
+        self._positions[index] = self._positions[index].changed(**changes)
+        return self._positions[index]
 
     @exact
     def net_pnl(self) -> Decimal:
@@ -332,15 +352,15 @@ class Simulator:
 
         self.accounts: dict[tuple[str, str, date], Account] = {}
         self._book: dict[str, Tick] = {}  # q_X: the in-force quote per symbol
-        self._live: dict[str, list[tuple[Position, Account]]] = {}
+        self._live: dict[str, list[Ref]] = {}
         self._exited: set[int] = set()  # id(account) with an exit at the current x
         self.decisions: dict[CaseKey, dict[tuple[str, str], float]] = {}
         self.telemetry: list[tuple[int, str, str, bool]] = []
         self.active_at: dict[int, tuple[str, ...]] = {}
+        self._calls: set[tuple[CaseKey, str, str]] = set()  # price calls step 6 dispatched
         self.sigmas: dict[tuple[date, str], list[int]] = {}
 
         self._cases: set[CaseKey] = set()
-        self._dispatched: dict[CaseKey, Case] = {}  # cases step 6 computes and dispatches
         self._snapshots: dict[int, list[Case]] = {}
         self._submissions: dict[int, list[Case]] = {}
         for case in cases:
@@ -361,8 +381,8 @@ class Simulator:
         self._closes = {s.close for s in self.sessions}
         self._close_times = [s.close for s in self.sessions]
 
-        self._time_exits: dict[int, list[tuple[Position, Account]]] = {}
-        self._window_ends: dict[int, list[Position]] = {}
+        self._time_exits: dict[int, list[Ref]] = {}
+        self._window_ends: dict[int, list[Ref]] = {}
         self._queue: list[int] = []
         self._queued: set[int] = set()
         for times in (
@@ -399,7 +419,6 @@ class Simulator:
             and case.vol_1m_bps is not None
         ):
             raise ValueError("a decidable case needs a usable snapshot quote and volatility")
-        self._dispatched[case.key] = case
         self._snapshots.setdefault(session.kappa(case.i), []).append(case)
         self._submissions.setdefault(session.sigma(case.i), []).append(case)
 
@@ -470,17 +489,13 @@ class Simulator:
             return False
         if not answer.is_price:
             return True
-        case = self._dispatched.get(answer.case)
-        if case is None:
-            return False
-        if answer.variant != NO_NEWS and (self.replay or not case.news_bar):
-            return False  # no with-news call was dispatched for this case
+        if (answer.case, answer.model, answer.variant) not in self._calls:
+            return False  # (a), (b): no such call was dispatched
         day, i, _ = answer.case
         session = self._by_date[day]
         kappa = session.kappa(i)
         return (
-            answer.model in self.active_at.get(kappa, ())  # step 6 dispatched this model
-            and kappa <= answer.sent <= kappa + SEND_LIMIT
+            kappa <= answer.sent <= kappa + SEND_LIMIT
             and kappa < answer.received <= session.sigma(i)
         )
 
@@ -524,57 +539,73 @@ class Simulator:
         live = self._live.get(tick.symbol)
         if not live:
             return
-        for position, _ in live:  # the candidate set of step 3c: updates with f < t
-            held = position.state in (OPEN, CLOSING)
-            if held and position.f < tick.t and tick.bid < position.low_quote.bid:
-                position.low_quote = tick
-        for position, account in live:  # 2b
-            if position.state == CLOSING:
-                self._close(position, account, x, tick.bid, tick)
-        for position, account in live:  # 2c
-            if position.state != OPEN:
+        for account, i in live:  # the candidate set of step 3c: updates with f < t
+            p = account.positions[i]
+            if p.state in (OPEN, CLOSING) and p.f < tick.t and tick.bid < p.low_quote.bid:
+                account._change(i, low_quote=tick)
+        for account, i in live:  # 2b
+            if account.positions[i].state == CLOSING:
+                self._close(account, i, x, tick.bid, tick)
+        for account, i in live:  # 2c
+            p = account.positions[i]
+            if p.state != OPEN:
                 continue
-            if tick.bid <= position.stop:
-                position.reason = "stop"
-                self._close(position, account, x, tick.bid, tick)
-            elif tick.bid >= position.target:
-                position.reason = "target"
-                self._close(position, account, x, position.target, tick)
-        for position, account in live:  # 2d
-            if position.state == PENDING and position.sigma <= x and tick.ask <= position.limit:
-                self._fill(position, account, x, tick)
-        self._live[tick.symbol] = [(p, a) for p, a in live if p.state in LIVE]
+            if tick.bid <= p.stop:
+                self._close(account, i, x, tick.bid, tick, reason="stop")
+            elif tick.bid >= p.target:
+                self._close(account, i, x, p.target, tick, reason="target")
+        for account, i in live:  # 2d
+            p = account.positions[i]
+            if p.state == PENDING and p.sigma <= x and tick.ask <= p.limit:
+                self._fill(account, i, x, tick)
+        self._live[tick.symbol] = [(a, i) for a, i in live if a.positions[i].state in LIVE]
 
-    def _fill(self, position: Position, account: Account, x: int, tick: Tick) -> None:
+    def _fill(self, account: Account, i: int, x: int, tick: Tick) -> None:
+        position = account.positions[i]
         price = tick.ask
         # Rule C5: the volatility term is float64, left to right, and is converted once.
         # This is the only float-to-money conversion.
         v = float(position.vol_1m_bps)
         vt = 1.5 * (math.sqrt(5.0) * v / 10000.0) * float(price)
         distance = max(Decimal(repr(vt)), 2 * position.quote_spread, MIN_DISTANCE)  # §4.2
-        position.state = OPEN
-        position.f = x
-        position.entry = price
-        # Rounded once, from the exact P_e -/+ D; they stay Decimal.
-        position.stop = floor_cent(max(price - distance, CENT))
-        position.target = ceil_cent(price + distance)
-        position.fill_quote = position.low_quote = tick
         fee = self.costs.buy_fees(position.shares)
-        position.fees += fee
+        account._change(
+            i,
+            state=OPEN,
+            f=x,
+            entry=price,
+            # Rounded once, from the exact P_e -/+ D; they stay Decimal.
+            stop=floor_cent(max(price - distance, CENT)),
+            target=ceil_cent(price + distance),
+            fill_quote=tick,
+            low_quote=tick,
+            fees=position.fees + fee,
+        )
         account.fees += fee
-        self._time_exits.setdefault(x + TIME_EXIT, []).append((position, account))
+        self._time_exits.setdefault(x + TIME_EXIT, []).append((account, i))
         self._schedule(x + TIME_EXIT)
 
     def _close(
-        self, position: Position, account: Account, x: int, price: Decimal, reference: Tick
+        self,
+        account: Account,
+        i: int,
+        x: int,
+        price: Decimal,
+        reference: Tick,
+        **changes,
     ) -> None:
-        position.state = CLOSED
-        position.exit_time = x
-        position.exit_price = price
-        position.exit_quote = reference
+        position = account.positions[i]
         proceeds = position.shares * price  # also on an imputed close (rule C4)
         fee = self.costs.sell_fees(position.case[0], position.shares, proceeds)
-        position.fees += fee
+        account._change(
+            i,
+            state=CLOSED,
+            exit_time=x,
+            exit_price=price,
+            exit_quote=reference,
+            fees=position.fees + fee,
+            **changes,
+        )
         account.fees += fee
         account.realized += position.shares * (price - position.entry)
         self._exited.add(id(account))
@@ -585,38 +616,46 @@ class Simulator:
         tick = self._book.get(symbol)
         return tick if tick is not None and is_fresh(x, tick.t) else None
 
-    def _exit_if_fresh(self, position: Position, account: Account, x: int) -> None:
-        tick = self._fresh(position.symbol, x)
+    def _exit_if_fresh(self, account: Account, i: int, x: int) -> None:
+        tick = self._fresh(account.positions[i].symbol, x)
         if tick is not None:
-            self._close(position, account, x, tick.bid, tick)
+            self._close(account, i, x, tick.bid, tick)
 
-    def _start_closing(self, position: Position, x: int, reason: str) -> None:
-        if position.state == OPEN:  # an already CLOSING position keeps its first reason
-            position.state, position.reason, position.g = CLOSING, reason, x
+    def _start_closing(self, account: Account, i: int, x: int, reason: str) -> None:
+        if account.positions[i].state == OPEN:  # a CLOSING position keeps its first reason
+            account._change(i, state=CLOSING, reason=reason, g=x)
 
-    def _holdings(self) -> list[tuple[Position, Account]]:
-        return [pair for live in self._live.values() for pair in live if pair[0].state in LIVE]
+    def _holdings(self) -> list[Ref]:
+        refs = [ref for live in self._live.values() for ref in live]
+        return [(a, i) for a, i in refs if a.positions[i].state in LIVE]
 
     def _step3_scheduled(self, x: int) -> None:
-        for position, account in self._time_exits.pop(x, ()):  # 3a
-            if position.state in (OPEN, CLOSING):
-                self._start_closing(position, x, "time")
-                self._exit_if_fresh(position, account, x)
+        for account, i in self._time_exits.pop(x, ()):  # 3a
+            if account.positions[i].state in (OPEN, CLOSING):
+                self._start_closing(account, i, x, "time")
+                self._exit_if_fresh(account, i, x)
         if x in self._flats:  # 3b
-            for position, account in self._holdings():
-                if position.state in (OPEN, CLOSING):
-                    self._start_closing(position, x, "flat")
-                    self._exit_if_fresh(position, account, x)
+            for account, i in self._holdings():
+                if account.positions[i].state in (OPEN, CLOSING):
+                    self._start_closing(account, i, x, "flat")
+                    self._exit_if_fresh(account, i, x)
         if x in self._closes:  # 3c
-            for position, account in self._holdings():
-                if position.state == PENDING:
-                    position.state, position.reason = CANCELLED, "session_close"
-                elif position.state in (OPEN, CLOSING):
-                    self._start_closing(position, x, "close")  # F normally precedes this
-                    position.imputed = True
-                    position.close_quote = self._book[position.symbol]
-                    low = position.low_quote
-                    self._close(position, account, x, low.bid, low)
+            for account, i in self._holdings():
+                p = account.positions[i]
+                if p.state == PENDING:
+                    account._change(i, state=CANCELLED, reason="session_close")
+                elif p.state in (OPEN, CLOSING):
+                    self._start_closing(account, i, x, "close")  # F normally precedes this
+                    low = p.low_quote
+                    self._close(
+                        account,
+                        i,
+                        x,
+                        low.bid,
+                        low,
+                        imputed=True,
+                        close_quote=self._book[p.symbol],
+                    )
             self._live.clear()
 
     # --- step 4 ----------------------------------------------------------------------
@@ -651,28 +690,33 @@ class Simulator:
                 continue
             account.halted = True
             self._cancel_pending(account, "halt")
-            for p in account.positions:
-                self._start_closing(p, x, "halt")
-                if p.state == CLOSING:
-                    self._exit_if_fresh(p, account, x)
+            for i in range(len(account.positions)):
+                self._start_closing(account, i, x, "halt")
+                if account.positions[i].state == CLOSING:
+                    self._exit_if_fresh(account, i, x)
 
     # --- steps 5-7 -------------------------------------------------------------------
 
     def _cancel_pending(self, account: Account, reason: str) -> None:
-        for p in account.positions:
+        for i, p in enumerate(account.positions):
             if p.state == PENDING:
-                p.state, p.reason = CANCELLED, reason
+                account._change(i, state=CANCELLED, reason=reason)
 
     def _step5_window_ends(self, x: int) -> None:
-        for position in self._window_ends.pop(x, ()):
-            if position.state == PENDING:
-                position.state, position.reason = CANCELLED, "unfilled"
+        for account, i in self._window_ends.pop(x, ()):
+            if account.positions[i].state == PENDING:
+                account._change(i, state=CANCELLED, reason="unfilled")
 
     def _step6_snapshots(self, x: int) -> None:
         cases = self._snapshots.get(x)
         if not cases:
             return
         self.active_at[x] = tuple(m for m, s in self.status.items() if s == ACTIVE)
+        for case in cases:
+            variants = [NO_NEWS]
+            if case.news_bar and self.news_entitled and not self.replay:
+                variants.append(WITH_NEWS)  # sent only on news bars (§2.2)
+            self._calls.update((case.key, m, v) for m in self.active_at[x] for v in variants)
 
     def _step7_submissions(self, x: int) -> None:
         cases = [
@@ -716,10 +760,10 @@ class Simulator:
             case.vol_1m_bps,
             case.quote.ask - case.quote.bid,
         )
-        account.positions.append(position)
-        self._live.setdefault(case.symbol, []).append((position, account))
-        self._window_ends.setdefault(window_end, []).append(position)
+        i = account._add(position)
+        self._live.setdefault(case.symbol, []).append((account, i))
+        self._window_ends.setdefault(window_end, []).append((account, i))
         self._schedule(window_end)
         tick = self._fresh(case.symbol, x)
         if tick is not None and tick.ask <= limit:
-            self._fill(position, account, x, tick)
+            self._fill(account, i, x, tick)

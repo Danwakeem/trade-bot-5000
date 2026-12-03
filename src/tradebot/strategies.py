@@ -119,7 +119,7 @@ class Completed:
     h: int  # duration in ns (§5.1)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RandomTrade:
     session: date
     symbol: str

@@ -3,12 +3,13 @@ enter, floats are refused, and values that differ only beyond float precision st
 Also the hard caps of rule C1.
 """
 
+import copy
 from dataclasses import FrozenInstanceError, fields, replace
 from decimal import Decimal, Inexact
 
 import numpy as np
 import pytest
-from sim_helpers import DAY, M1, D, at, case, name, one, simulator
+from sim_helpers import DAY, M1, D, answer, at, case, name, one, simulator
 
 from tradebot.costs import Costs, ceil_cent, floor_cent
 from tradebot.simulator import CLOSED, OPEN, PENDING, Account, Position
@@ -97,64 +98,133 @@ def test_a_price_too_long_for_exact_arithmetic_stops_the_run():
         simulator([Tick(at("10:15:01"), "FAKE", D("50.00"), ask)], [subject]).run()
 
 
-# --- nothing written later can change an order ------------------------------------------
+# --- an order cannot be changed ----------------------------------------------------------
 
 
 def live_order():
-    """A pending order at L = 50.02: nothing marketable yet."""
+    """A pending order at L = 50.02: nothing marketable yet. Returns the exposed object."""
     sim = simulator([Tick(at("10:15:01"), "FAKE", D("50.01"), D("50.04"))], [case()])
-    p = one(sim.run(until=at("10:15:01.500")))
+    result = sim.run(until=at("10:15:01.500"))
+    p = one(result)
     assert (p.state, p.limit, p.shares) == (PENDING, D("50.02"), 39)
     return sim, p
 
 
+def current(sim):
+    (position,) = sim.account(M1, name(), DAY).positions
+    return position
+
+
+def quote_at(sim, clock, ask):
+    sim._ticks[at(clock)] = [Tick(at(clock), "FAKE", D("50.00"), ask)]
+    sim._schedule(at(clock))
+    sim.run(until=at(clock))
+    return current(sim)
+
+
+def attacks(p, field, value):
+    """Every ordinary way of writing `value` into a field of an existing object."""
+    yield lambda: setattr(p, field, value)
+    yield lambda: delattr(p, field)
+    yield lambda: p.__setattr__(field, value)
+    yield lambda: p.__delattr__(field)
+    yield lambda: vars(p).__setitem__(field, value)
+    yield lambda: p.__dict__.__setitem__(field, value)
+
+
 @pytest.mark.parametrize("field", [f.name for f in fields(Position)])
-def test_a_float_cannot_be_written_into_any_field_of_a_live_order(field):
-    _, p = live_order()
+def test_no_field_of_a_live_order_can_be_written_or_deleted(field):
+    sim, p = live_order()
     before = getattr(p, field)
-    for value in (50.02, np.float64(50.02), float("nan")):
-        with pytest.raises((TypeError, AttributeError)):
-            setattr(p, field, value)
-    assert getattr(p, field) is before
+    for value in (50.02, D("60"), before):
+        for attack in attacks(p, field, value):
+            with pytest.raises((TypeError, AttributeError)):
+                attack()
+    assert getattr(p, field) is before and current(sim) is p
+    with pytest.raises((TypeError, AttributeError)):
+        p.extra = 1
 
 
-@pytest.mark.parametrize(
-    "field,value",
-    [("limit", D("60")), ("limit", 50.02), ("shares", 400), ("quote_spread", D(0)),
-     ("window_end", 2**62), ("sigma", 0), ("symbol", "OTHER")],
-)  # fmt: skip
-def test_the_order_is_fixed_even_for_well_typed_writes(field, value):
+def test_the_reviewers_delete_and_reassign_cannot_raise_the_limit():
     sim, p = live_order()
     with pytest.raises(AttributeError):
-        setattr(p, field, value)
+        del p.limit
     with pytest.raises(AttributeError):
-        p.extra = value
-    assert (p.limit, p.shares) == (D("50.02"), 39)
+        p.limit = D("50.03")
+    assert quote_at(sim, "10:15:03", D("50.02000000000000000001")).state == PENDING
 
 
-def test_the_bracket_cannot_be_moved_after_the_fill():
+@pytest.mark.parametrize("field", ["limit", "entry", "stop", "target", "fees", "quote_spread"])
+def test_copy_replace_revalidates_every_field(field):
+    _, p = live_order()
+    with pytest.raises(TypeError):
+        copy.replace(p, **{field: 50.02})
+    with pytest.raises(TypeError):
+        replace(p, **{field: 50.02})
+
+
+def test_a_copy_with_larger_values_is_detached_and_cannot_fill_above_its_limit():
     sim, p = live_order()
-    sim._ticks[at("10:15:03")] = [Tick(at("10:15:03"), "FAKE", D("50.00"), D("50.02"))]
-    sim._schedule(at("10:15:03"))
-    sim.run(until=at("10:15:03"))
-    assert p.state == OPEN
+    bigger = copy.replace(p, limit=D("60"), shares=4000)
+    assert bigger is not p and current(sim) is p
+    with pytest.raises(ValueError, match="above its limit"):
+        copy.replace(p, entry=p.limit + EPS)
+    after = quote_at(sim, "10:15:03", p.limit + EPS)
+    assert (after.state, after.limit, after.shares) == (PENDING, D("50.02"), 39)
+
+
+def test_the_exposed_collection_cannot_replace_an_order():
+    sim, p = live_order()
+    account = sim.account(M1, name(), DAY)
+    bigger = copy.replace(p, limit=D("60"))
+    with pytest.raises(AttributeError):
+        account.positions = (bigger,)
+    with pytest.raises(AttributeError):
+        del account.positions
+    with pytest.raises(TypeError):
+        account.positions[0] = bigger
+    listed = sim.run(until=at("10:15:01.500")).positions(M1, name())
+    listed[0] = bigger  # a list of its own
+    assert current(sim) is p
+
+
+def test_a_state_change_cannot_touch_the_order_or_rewrite_a_fact():
+    sim, p = live_order()
+    for field, value in [("limit", D("60")), ("shares", 400), ("window_end", 2**62)]:
+        with pytest.raises(AttributeError):
+            p.changed(**{field: value})
+    filled = quote_at(sim, "10:15:03", D("50.02"))
+    assert filled is not p and (filled.state, p.state) == (OPEN, PENDING)
     for field in ("entry", "stop", "target", "f", "fill_quote"):
         with pytest.raises(AttributeError):
-            setattr(p, field, getattr(p, field))
+            filled.changed(**{field: getattr(filled, field)})
 
 
 def test_no_fill_ever_goes_above_the_original_limit():
     limit = D("50.02")
     for ask in [limit + EPS, limit + D("0.01"), limit]:
         sim, p = live_order()
-        for value in (50.02, float(ask) + 1, ask + 1):
-            with pytest.raises((TypeError, AttributeError)):
-                p.limit = value
-        sim._ticks[at("10:15:03")] = [Tick(at("10:15:03"), "FAKE", D("50.00"), ask)]
-        sim._schedule(at("10:15:03"))
-        sim.run(until=at("10:15:03"))
-        assert (p.state == OPEN) is (ask <= limit)
-        assert p.entry is None or p.entry <= limit
+        for field, value in [("limit", ask + 1), ("limit", 60.0)]:
+            for attack in attacks(p, field, value):
+                with pytest.raises((TypeError, AttributeError)):
+                    attack()
+        after = quote_at(sim, "10:15:03", ask)
+        assert (after.state == OPEN) is (ask <= limit)
+        assert after.entry is None or after.entry <= limit
+
+
+@pytest.mark.parametrize(
+    "thing,field",
+    [(case(), "quote"), (case().quote, "ask"), (Costs(D(0)), "cat_per_share"),
+     (RandomTrade(DAY, "FAKE", 0, 1, 39, OK, OK), "ask"), (answer(case()), "score")],
+    ids=["case", "quote", "costs", "random trade", "answer"],
+)  # fmt: skip
+def test_the_inputs_of_an_order_are_immutable_too(thing, field):
+    before = getattr(thing, field)
+    for attack in attacks(thing, field, D("60")):
+        with pytest.raises((TypeError, AttributeError)):
+            attack()
+    assert getattr(thing, field) is before
 
 
 def test_accounts_cases_quotes_and_rates_cannot_be_rewritten_with_floats():
@@ -163,8 +233,6 @@ def test_accounts_cases_quotes_and_rates_cannot_be_rewritten_with_floats():
     for field in ("realized", "fees"):
         with pytest.raises(TypeError):
             setattr(account, field, 1.0)
-    with pytest.raises(AttributeError):
-        account.positions = []
     for frozen, field in [(case(), "quote"), (case().quote, "ask"), (Costs(D(0)), "sec_rates")]:
         with pytest.raises(FrozenInstanceError):
             setattr(frozen, field, 1.0)

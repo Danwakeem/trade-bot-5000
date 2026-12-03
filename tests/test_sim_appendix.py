@@ -244,9 +244,10 @@ def test_a8_loss_halt_with_a_stale_mark_at_a_boundary():
     assert sim.day_pnl(account, at("14:02:00")) == Decimal("-1020.40")
     sim.run(until=at("14:02:00"))
     assert account.halted
+    (p,) = account.positions
     assert (p.state, p.reason, p.g) == (CLOSING, "halt", at("14:02:00"))
     sim.run(until=at("14:02:01.500"))
-    assert account.positions == [p]  # the new signal is skipped
+    assert account.positions == (p,)  # the new signal is skipped
 
 
 # --- A9 ---------------------------------------------------------------------------------
