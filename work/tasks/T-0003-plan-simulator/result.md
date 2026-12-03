@@ -6,7 +6,7 @@ author: worker
 ## Summary
 
 The edge-test plan's simulator is implemented offline in new modules, against **plan
-version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `b90b08a`; not merged
+version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `ff28214`; not merged
 into this branch). It has no CLI and no data wiring. This branch's copy of the plan is still
 v1.0, so PR #11 should merge for the tests' fixture numbers 25–32 to have their source.
 
@@ -41,7 +41,7 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
 - **C7:** replay raises on any news strategy; `replay_copy` builds replay copies.
 - A6 and A10 tests use v1.1's values; the ERRATUM markers and strict xfails are gone.
 
-## Plan v1.1 C5 rewrite and support timing (`b90b08a`)
+## Plan v1.1 C5 rewrite and support timing (`b90b08a`, then `ff28214`)
 
 - **Types:** share counts are Python `int` (`Decimal`, `bool`, float and NumPy ints are
   refused); prices and money are `Decimal`. The simulator holds no quote sizes or volumes.
@@ -49,9 +49,8 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
   `S`, `T` from the exact `P_e ∓ D`. `N = int(Decimal("2000") // L)`.
 - **Inexact:** trapped; only the cent roundings and the B2 mean use a rounding context. An
   inexact sum raises `decimal.Inexact` and stops the run.
-- **No precision limit** (the draft's 20-digit / 10-place rule is being removed, per the
-  executive): no quote is dropped for precision; arithmetic that would be inexact raises.
-- **B1** is not implemented; its coming rounding region (half-even, no `Inexact` trap, daily
+- **No precision limit** (`ff28214` removed the draft's 20-digit / 10-place rule): no quote is dropped for precision; arithmetic that would be inexact raises.
+- **B1** is not implemented; its rounding region (half-even, no `Inexact` trap, daily
   P&L to the cent) conflicts with nothing here.
 - **Support and outage:** support is decided at `κ`; `Case.computed` (bot up at `κ`) and
   `Case.written_at` (the stamp taken when the commit returns, no default; when the completion
@@ -104,7 +103,7 @@ oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI:** `uv run pytest`: `465 passed, 1 skipped`. `scripts/ci-local` passes; the
+1. **Tests and CI:** `uv run pytest`: `466 passed, 1 skipped`. `scripts/ci-local` passes; the
    GitHub check is on the PR.
 2. **Fixtures and examples:** fixtures 1–32 and A1, A3–A10 reproduce the plan's outcomes.
    - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the

@@ -264,6 +264,17 @@ def test_fixture_32_a_late_record_commit_is_an_outage(written):
     assert admitted == {name(): 0, "B3": 0} and result.sigmas == {}
 
 
+def test_fixture_32_a_commit_returning_before_sigma_is_not_an_outage():
+    """The completion entry may be written after sigma (10:15:01.700): only the return
+    stamp reaches the simulator.
+    """
+    result, admitted, eligible = scenario(
+        "10:15:00.520", "10:15:01.000", written_at=at("10:15:01.499")
+    )
+    assert eligible and admitted == {name(): 1, "B3": 1}
+    assert result.sigmas == {(DAY, "FAKE"): [at("10:15:01.500")]}
+
+
 def test_a_commit_just_before_sigma_is_not_an_outage():
     _, admitted, _ = scenario("10:15:00.520", "10:15:01.000", written_at=at("10:15:01.499999999"))
     assert admitted == {name(): 1, "B3": 1}
