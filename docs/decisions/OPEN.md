@@ -4,8 +4,6 @@ Questions the founder has not decided yet. Before planning work, the executive c
 
 | Question | Blocks | Notes |
 | --- | --- | --- |
-| Stop-loss and take-profit distances, and each model's entry threshold | Order placement (paper) | An architect proposes them from held-out data; the founder approves. Thresholds are per model (D-0004, D-0005). |
-| Replacement for the free panel model if its daily request cap is too low | The full four-model comparison | The cap's size was not verified (D-0004). |
 | Alerts while the bot runs unattended (push, email or chat) | Unattended operation | Would send trading activity to a third party. |
 | Always-on hosting beyond the founder's Mac | Unattended operation | Costs money; premature before an edge is shown (D-0009). |
 | Paid market data (Algo Trader Plus, $99/month) | Live decisions on all-exchange quotes | Free plan chosen for now (D-0010). |

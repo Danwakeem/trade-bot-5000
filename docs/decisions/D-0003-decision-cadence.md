@@ -1,6 +1,6 @@
 # D-0003 One decision per 1-minute bar, 1,500 ms budget
 
-Status: decided by the founder, 2026-12-02
+Status: decided by the founder, 2026-12-02; backtest fills refined by D-0022
 
 ## Decision
 
