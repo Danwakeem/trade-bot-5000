@@ -46,7 +46,7 @@ Agents never read keys or run anything that needs them. When work needs a key (r
 
 ## GitHub identity
 
-You, like every agent, act on GitHub only as `trade-bot-5000-agents[bot]`: `scripts/agent-git` for commits, pushes and fetches, and `scripts/agent-gh` for every `gh` call. Raw `git commit/push/merge` and `gh` are denied because they would use the founder's identity. Branch protection and repository settings are the founder's alone.
+You, like every agent, act on GitHub only as `trade-bot-5000-agents[bot]`: `scripts/agent-git` for commits, pushes and fetches, and `scripts/agent-gh` for every `gh` call. Never use raw `git commit/push/merge` or `gh`: they would use the founder's identity. Nothing in the harness blocks them (D-0020). Branch protection and repository settings are the founder's alone.
 
 ## Model selection (D-0014)
 
