@@ -1,4 +1,4 @@
-# Edge-test plan (pre-registered), version 1.1
+# Edge-test plan (pre-registered), version 1.2
 
 Status: version 1.0 was pre-registered when PR #4 merged (D-0001, D-0025). Version 1.1 (T-0005) adds clarifications and example corrections only; it changes no founder-set value. See the version history at the end.
 
@@ -317,9 +317,11 @@ Whether the Decisions endpoint honors `provider.only` is **not verified**. The i
 
 **First identity `I_m`.** Calibration calls for each model run **sequentially**, in a fixed order:
 
-1. calibration session, `τ`, symbol;
-2. no-news, then with-news;
-3. then calibration headline pairs in queue order.
+1. **Phase A:** every no-news price call, in order of calibration session, `τ`, symbol;
+2. **Phase B:** every calibration headline pair, in queue order;
+3. **Phase C:** every with-news price call, in order of calibration session, `τ`, symbol.
+
+A with-news call needs the headline judgments it reads, so phase C follows phase B. `I_m` is defined by the rule below over this whole sequence: normally from phase A, but from phase B or C if no earlier response is in class 2 or 3.
 
 `I_m` is the `(model, provider)` pair of the first response in class 2 or 3 of §3.3. If its `provider` differs from the expected provider of the pinned endpoint, the model is "not tested (identity)". Any later mismatch during calibration has the same result.
 
@@ -659,7 +661,7 @@ scikit-learn `LogisticRegression(penalty="l2", solver="lbfgs", max_iter=2000)`, 
 
 - **Rows:** decidable eligible training cases (history, `t ≤ τ`).
 - **Label:** with `w` = `ask − bid` of `Q_i`, `m_0` = its mid, and `m_5` = mid of `q_IEX(τ_i + 300 s)` if fresh (otherwise the row is dropped): `up` if `m_5 − m_0 > w`, `down` if `< −w`, else `flat`.
-- **Inputs (30):** 8 continuous features (`StandardScaler`; a zero-variance column becomes 0), 12 one-hot half-hour bins of `minutes_since_open` and 10 one-hot symbols. The intercept is on.
+- **Inputs (30):** 8 continuous features (`StandardScaler`; a zero-variance column becomes 0), 12 one-hot half-hour bins of `minutes_since_open` (bin `k` holds values in `(30k, 30k + 30]` for `k = 1…12`, so a bar falls in the clock half-hour in which it starts; with `minutes_since_open = i + 1`, bar `i` is in bin `floor(i / 30)`) and 10 one-hot symbols. The intercept is on.
 - **B4-news-m:** adds 5 standardized news features and a 4-way tone one-hot, from model `m`'s training-headline judgments (39 inputs).
 - **Hyperparameter `C` ∈ {0.001, 0.01, 0.1, 1, 10}:**
   - 6 consecutive session blocks (`floor(n/6)` each; the last takes the remainder);
@@ -1044,3 +1046,4 @@ All are below 1,745, so the session is excluded for all strategies, does not cou
   - (q) Has the final run check every sealed log's hash before computing anything. Any mismatch stops it with "integrity failure": no p-values, no pass, and no recomputed sample. A mismatch at a readiness evaluation before `S*` excludes the session. §1.7, §6.2, §7.6, §10 and C8.5 match, and fixture 32 adds both paths.
 
   §12 now follows D-0024: a new version is merged by its assignee after CI and an independent review pass, and that merge commit is its pre-registration; the fresh-data rule for changes made after any result has been seen is unchanged. No founder-set value changed. **No evaluation-window data, evaluation-window shadow snapshot (the T-0004 smoke runs used only pre-window dates), model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.
+- **1.2** (2026-12-03, before any evaluation-window data or shadow snapshot, and before any calibration call): two clarifications found while implementing calibration (T-0006). §3.4 orders each model's sequential calibration calls in three phases (no-news price calls, then headline pairs, then with-news price calls), because a with-news call needs its headline judgments. §5.5 states the half-hour bin boundaries: bin `k` is `(30k, 30k + 30]` of `minutes_since_open`, the clock half-hour in which the bar starts. No founder-set value changed.
