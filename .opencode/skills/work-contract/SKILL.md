@@ -48,7 +48,7 @@ decisions: [D-0001, D-0006]
 - <tasks, decisions or access required; "none" if none>
 
 ## Founder actions (optional)
-<anything only the founder can do: commands that need keys, estimated OpenRouter spend, a tunnel, a merge>
+<founder decisions the task needs, and estimated OpenRouter spend. Agents run key-needing work themselves through `scripts/with-keys` (D-0026)>
 
 ## Threat model (optional; required for order, risk, key and evaluation work)
 <failure modes in scope, e.g. live endpoint reached, risk limit bypassed, look-ahead bias, headline injection, key leak; and what is out of scope>
