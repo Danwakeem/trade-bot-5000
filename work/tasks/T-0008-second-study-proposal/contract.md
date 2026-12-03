@@ -79,4 +79,4 @@ About 60 tool calls. If data feasibility can't be measured within budget, say wh
 
 ## Changes
 
-none
+- 2026-12-03 (founder): willing to buy tools and flexible on budget if something plausibly gives an edge with clear returns. Scope widened to include paid data, news, model and hosting options, each with cost, mechanism and how the study would show whether it paid for itself. Purchases remain founder decisions.
