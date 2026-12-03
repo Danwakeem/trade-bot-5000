@@ -21,6 +21,10 @@ jobs:
           fetch-depth: 0 # push runs need the merge-base with origin/main
           persist-credentials: false
 
+      # ci-local's Python step needs uv; pipx is preinstalled on the runner.
+      - name: Install uv
+        run: pipx install uv==0.13.12
+
       # All checks live in the script, so CI and local runs cannot drift.
       - name: Checks
         run: scripts/ci-local --no-merge
