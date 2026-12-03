@@ -1,7 +1,7 @@
 ---
 id: T-0004
 title: Record live sessions in shadow mode
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: worker
 reviewer: reviewer

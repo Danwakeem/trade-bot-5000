@@ -651,7 +651,10 @@ def cmd_smoke(args) -> int:
           " headlines; receipt times are assumed")  # fmt: skip
     first = session.kappa(bars[0]) - timedelta(seconds=20)
     clock = ShiftedClock(datetime.now(UTC) - first)
-    (paths.shadow / "model_status.json").unlink(missing_ok=True)  # smoke state only
+    # Each smoke run starts afresh (open_paths has checked these are not links into the
+    # evaluation data): otherwise headlines judged last time would not be sent again.
+    for stale in (paths.shadow / "model_status.json", paths.log):
+        stale.unlink(missing_ok=True)
     runner = run_session(
         paths, session, pins, True, earlier, "smoke", "sip", key, clock, bars, symbols,
         replay_streams(messages), end=session.kappa(bars[-1]) + FINALIZE_AFTER + timedelta(

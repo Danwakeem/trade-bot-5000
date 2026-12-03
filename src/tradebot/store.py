@@ -14,10 +14,12 @@ nanoseconds; `ts_ns` keeps the exact value. Column names of bars, quotes and new
 import json
 import os
 import threading
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
+import numpy as np
 import pandas as pd
 
 from tradebot.market import DUCKDB_CONFIG
@@ -58,8 +60,10 @@ def parse_ns(text: str) -> int:
     return to_ns(instant) + int(digits.ljust(9, "0") or 0)
 
 
-def write_table(path: Path, columns: dict[str, str], rows: list[tuple]) -> None:
-    """Write atomically: a file that exists is complete."""
+_SQL = {"s": "VARCHAR", "f": "DOUBLE", "i": "BIGINT", "t": "TIMESTAMP WITH TIME ZONE"}
+
+
+def _frame(columns: dict[str, str], rows: list[tuple]) -> pd.DataFrame:
     data = {}
     for n, (name, kind) in enumerate(columns.items()):
         values = [row[n] for row in rows]
@@ -69,16 +73,44 @@ def write_table(path: Path, columns: dict[str, str], rows: list[tuple]) -> None:
         else:
             dtype = {"s": "str", "f": "float64", "i": "int64"}[kind]
             data[name] = pd.Series(values, dtype=dtype)
-    frame = pd.DataFrame(data)
+    return pd.DataFrame(data)
+
+
+def write_table(
+    path: Path,
+    columns: dict[str, str],
+    batches: Iterable[list[tuple]],
+    spill: bool = False,
+) -> int:
+    """Write batches of rows atomically (a file that exists is complete); return the count.
+
+    With `spill`, batches are staged in a scratch database on disk, so a day of quotes
+    need not fit in memory. If `batches` raises, nothing is left behind."""
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
-    casts = {"s": "VARCHAR", "f": "DOUBLE", "i": "BIGINT", "t": "TIMESTAMP WITH TIME ZONE"}
-    select = ", ".join(f'CAST("{n}" AS {casts[k]}) AS "{n}"' for n, k in columns.items())
+    scratch = path.with_name(path.name + ".scratch") if spill else None
+    spec = ", ".join(f'"{n}" {_SQL[k]}' for n, k in columns.items())
+    select = ", ".join(f'CAST("{n}" AS {_SQL[k]})' for n, k in columns.items())
     target = str(partial).replace("'", "''")
-    with duckdb.connect(config=DUCKDB_CONFIG) as db:
-        db.register("frame", frame)
-        db.execute(f"COPY (SELECT {select} FROM frame) TO '{target}' (FORMAT parquet)")
-    os.replace(partial, path)
+    count = 0
+    try:
+        if scratch:
+            scratch.unlink(missing_ok=True)
+        with duckdb.connect(str(scratch or ":memory:"), config=DUCKDB_CONFIG) as db:
+            db.execute(f"CREATE TABLE t ({spec})")
+            for rows in batches:
+                if rows:
+                    db.register("frame", _frame(columns, rows))
+                    db.execute(f"INSERT INTO t SELECT {select} FROM frame")
+                    db.unregister("frame")
+                    count += len(rows)
+            db.execute(f"COPY t TO '{target}' (FORMAT parquet)")
+        os.replace(partial, path)
+    finally:
+        for leftover in (partial, scratch):
+            if leftover:
+                leftover.unlink(missing_ok=True)
+    return count
 
 
 def read_columns(path: Path, sql_columns: str, where: str = "TRUE", order: str = "") -> list:
@@ -87,6 +119,13 @@ def read_columns(path: Path, sql_columns: str, where: str = "TRUE", order: str =
         if order:
             query += f" ORDER BY {order}"
         return db.execute(query, [str(path)]).fetchall()
+
+
+def read_array(path: Path, column: str, where: str = "TRUE") -> np.ndarray:
+    """One integer column, sorted, without building a Python object per row."""
+    with duckdb.connect(config=DUCKDB_CONFIG) as db:
+        query = f'SELECT "{column}" AS v FROM read_parquet(?) WHERE {where} ORDER BY v'
+        return np.asarray(db.execute(query, [str(path)]).fetchnumpy()["v"], dtype=np.int64)
 
 
 def write_json(path: Path, value) -> None:
@@ -121,4 +160,4 @@ class Recorder:
                 rows, self._buffers[name] = self._buffers[name], []
             if rows:
                 part = f"{self._run_id}-{self._part:05d}.parquet"
-                write_table(self._directory / name / part, columns, rows)
+                write_table(self._directory / name / part, columns, [rows])

@@ -212,10 +212,10 @@ def test_replayed_receipt_times_cut_at_the_last_snapshot(tmp_path):
     day = session.day
     minutes = (store.to_ns(session.open) + k * 60_000_000_000 for k in range(40))
     rows = [("AAPL", ns, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, ns) for ns in minutes]
-    store.write_table(Unit("bars", "iex", "AAPL", day).path(paths), store.BARS, rows)
+    store.write_table(Unit("bars", "iex", "AAPL", day).path(paths), store.BARS, [rows])
     ns = store.to_ns(session.tau(30))
     quotes = [("AAPL", t, 1.0, 1.1, t, 0, 1.0, 1.0) for t in (ns, ns + 10**12)]
-    store.write_table(Unit("quotes", "iex", "AAPL", day).path(paths), store.QUOTES, quotes)
+    store.write_table(Unit("quotes", "iex", "AAPL", day).path(paths), store.QUOTES, [quotes])
     messages = shadow.replay_messages(paths, session, "AAPL", [30], [])
     kinds = [m[2]["T"] for m in messages]
     assert kinds.count("b") == 31 and kinds.count("q") == 1

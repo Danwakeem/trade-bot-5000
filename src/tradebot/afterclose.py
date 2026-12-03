@@ -45,14 +45,13 @@ def execution_coverage(paths: Paths, session: Session, feed: str, symbols=SYMBOL
         if not unit.done(paths):
             out[symbol] = {"complete": False, "passes": False}
             continue
-        rows = store.read_columns(unit.path(paths), "ts_ns", where=_VALID, order="ts_ns")
-        times = np.fromiter((r[0] for r in rows), dtype=np.int64, count=len(rows))
+        times = store.read_array(unit.path(paths), "ts_ns", where=_VALID)
         eligible = [store.to_ns(session.tau(i)) for i in session.eligible_bars()]
         fresh = sum(_fresh(times, t) for t in eligible)
         flat = _fresh(times, store.to_ns(session.flat))
         out[symbol] = {
             "complete": True,
-            "quotes": len(rows),
+            "quotes": len(times),
             "eligible_tau": len(eligible),
             "fresh_tau": fresh,
             "fresh_at_flat": flat,

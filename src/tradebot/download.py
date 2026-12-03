@@ -4,7 +4,6 @@ A unit is (kind, feed, symbol, date). It is written only after every page arrive
 unit with its sidecar is never downloaded again. Window dates need M0 (`gate`).
 """
 
-import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
@@ -110,23 +109,32 @@ _COLUMNS = {"bars": store.BARS, "quotes": store.QUOTES, "news": store.NEWS_HISTO
 
 
 def download_unit(unit: Unit, source, paths: Paths) -> int:
-    """Fetch every page, then write. Returns the row count."""
+    """Fetch every page and write them. Returns the row count."""
     require_dates(paths.root, [unit.day], paths.smoke)
-    rows: list[tuple] = []
     pages = 0
-    for page in source.pages(unit.kind, _params(unit)):
-        try:
-            rows += _rows(unit, page, len(rows))
-        except (KeyError, TypeError, ValueError, AttributeError):
-            raise DownloadError("malformed record") from None
-        pages += 1
+    # A pre-window article updated inside the window is window data: leave it out.
+    limit = None
     if unit.kind == "news" and unit.day < WINDOW_START:
-        # A pre-window article updated inside the window is window data: leave it out.
         limit = store.to_ns(datetime.combine(WINDOW_START, time(0), ET))
-        rows = [r for r in rows if r[2] < limit and r[3] < limit]
-    store.write_table(unit.path(paths), _COLUMNS[unit.kind], rows)
-    store.write_json(unit.sidecar(paths), {"pages": pages, "rows": len(rows), "complete": True})
-    return len(rows)
+
+    def batches():
+        nonlocal pages
+        seq = 0
+        for page in source.pages(unit.kind, _params(unit)):
+            try:
+                rows = _rows(unit, page, seq)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                raise DownloadError("malformed record") from None
+            pages += 1
+            seq += len(rows)
+            if limit:
+                rows = [r for r in rows if r[2] < limit and r[3] < limit]
+            yield rows
+
+    columns = _COLUMNS[unit.kind]
+    count = store.write_table(unit.path(paths), columns, batches(), spill=True)
+    store.write_json(unit.sidecar(paths), {"pages": pages, "rows": count, "complete": True})
+    return count
 
 
 def download(wanted: Sequence[Unit], source, paths: Paths, report=print) -> dict:
@@ -160,7 +168,3 @@ def days_between(start: date, end: date) -> list[date]:
             out.append(day)
         day += timedelta(days=1)
     return out
-
-
-def sidecar_pages(unit: Unit, paths: Paths) -> int:
-    return json.loads(unit.sidecar(paths).read_text())["pages"]
