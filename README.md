@@ -2,7 +2,7 @@
 
 A day-trading research bot on [Alpaca](https://docs.alpaca.markets/us/) **paper trading**. It asks fast decision models, reached through [OpenRouter's Decisions API](https://openrouter.ai/docs/guides/features/decisions), whether a stock is likely to rise over the next few minutes. Ordinary code decides whether to trade and enforces the risk limits.
 
-**Status:** the agent factory is set up; there is no bot code yet. The first job is to test whether decision models have any edge at all.
+**Status:** an offline replay harness exists (fake model, fake broker, synthetic data). Nothing calls Alpaca or OpenRouter yet, and there are no risk limits or kill switch. The first job is to test whether decision models have any edge at all.
 
 ## The question
 
@@ -36,7 +36,7 @@ git clone https://github.com/Danwakeem/trade-bot-5000.git && cd trade-bot-5000
 scripts/doctor
 ```
 
-`scripts/doctor` lists every tool and local file this repository needs, with an install hint for anything missing. `FAIL` means agents or the CI tooling won't work yet; `WARN` means it is only needed later (Python bot, dashboard, tunnels). It reads no secrets: it checks only that the credential files exist and are owner-only.
+`scripts/doctor` lists every tool and local file this repository needs, with an install hint for anything missing. `FAIL` means agents or the CI tooling won't work yet; `WARN` means it is only needed later (dashboard, tunnels). It reads no secrets: it checks only that the credential files exist and are owner-only.
 
 On a new machine you also need:
 
@@ -45,6 +45,31 @@ On a new machine you also need:
 3. **OpenCode signed in** to the `claude-agent` and `openai` providers.
 
 Then open OpenCode in the repository and run `/resume`. Run only one executive session and one bot at a time across all machines; hand off through `work/HANDOFF.md`. Market data and decision logs (`data/`) stay on the machine that recorded them; copy them over if needed.
+
+## Replay offline
+
+Needs [uv](https://docs.astral.sh/uv/) (it fetches Python 3.13 if needed). No keys, and no network once the packages are installed.
+
+```bash
+uv sync
+uv run pytest
+uv run tradebot replay --data tests/fixtures/market --config tests/fixtures/replay.toml
+```
+
+The replay uses a **fake model** (a toy momentum rule) and a **fake broker** on invented prices, so its trades mean nothing. It appends to `data/decisions.duckdb` (gitignored; change with `--log`), tables `decisions` (one row per symbol per minute, including skipped bars and why), `trades` and `news`.
+
+With `use_news = true`, a failed, refused or unknown headline judgment means no trade for that symbol while the headline is within 60 minutes. Budgets, timeouts and data ages are measured on a monotonic clock; if the wall clock moves more than 250 ms from where it was at start-up, every bar is skipped (`clock_drift`) until the process is restarted or the clock returns. A bar that fails validation (future, more than 5 s old, drifted or mismatched) never reaches the broker, and orders go through one gate (`Engine._submit_gate`). The fake broker fills nothing from a minute that was already under way when the order was submitted.
+
+| Module in `src/tradebot/` | What it holds |
+| --- | --- |
+| `engine.py` | the decision loop, the 1,500 ms budget and the 5 s staleness check |
+| `decision.py` | fail-closed OpenRouter Decisions client; assumptions about the alpha API are marked there |
+| `features.py`, `news.py`, `question.py` | features and question wording (placeholders until the test plan) |
+| `broker.py` | fake broker and its fill rules |
+| `market.py`, `datasource.py` | Parquet schemas (`bars`, `quotes`, `news`) and the replay data source |
+| `declog.py` | DuckDB decision log |
+
+Recorded data goes in `data/` as `bars.parquet`, `quotes.parquet` and `news.parquet`; there is no recorder yet. The threshold, stop-loss and take-profit values in `tests/fixtures/replay.toml` are placeholders, not decisions. Regenerate the fixtures with `uv run python tests/fixtures/make_fixtures.py`.
 
 ## Keys (never committed)
 
@@ -69,7 +94,7 @@ The code is written by a small factory of AI agents in [OpenCode](https://openco
 - **worker** implements one task per branch and PR;
 - **reviewer**, from a different model family, verifies each PR independently.
 
-Agents act on GitHub as `trade-bot-5000-agents[bot]`. Nobody pushes to `main`; PRs touching orders, risk limits, keys, the tunnel or governance are merged by the founder. See [`work/README.md`](work/README.md).
+Agents act on GitHub as `trade-bot-5000-agents[bot]`. Nobody pushes to `main`; agents merge every PR once CI is green and the independent reviewer passes it (D-0024). See [`work/README.md`](work/README.md).
 
 Start a session with `/resume`.
 
@@ -81,9 +106,10 @@ scripts/work-check lint       # validate task records
 scripts/ci-local              # every CI check, on the merge with origin/main
 bash scripts/work-check.test.sh
 bash scripts/ci-local.test.sh
+uv run pytest
 ```
 
-Requires `bash` 5, `git` and `shellcheck`.
+Requires `bash` 5, `git`, `shellcheck` and `uv`.
 
 ## Not financial advice
 

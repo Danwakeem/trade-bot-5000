@@ -31,3 +31,4 @@ Facts in these files were checked on the date shown. Re-verify them before relyi
 | [D-0018](D-0018-news.md) | Headline judgments as features, tested with and without news |
 | [D-0019](D-0019-agents-may-open-tunnels.md) | Agents may start OpenTunnel tunnels, and remove them after |
 | [D-0020](D-0020-no-project-harness-rules.md) | No project-wide harness permission rules; `AGENTS.md` rules bind by instruction |
+| [D-0024](D-0024-agents-merge-when-green.md) | Agents merge every PR once CI is green and the reviewer passes it (supersedes the founder-merge part of D-0015) |

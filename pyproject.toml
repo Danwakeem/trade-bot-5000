@@ -1,0 +1,31 @@
+[project]
+name = "trade-bot-5000"
+version = "0.1.0"
+description = "Day-trading research bot (paper trading only): offline replay harness"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = ["duckdb>=2.0"]
+
+[project.scripts]
+tradebot = "tradebot.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "tradebot"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

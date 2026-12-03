@@ -90,6 +90,7 @@ tool jq required "scripts/agent-git and scripts/gh-agent-token" "brew install jq
 tool openssl required "minting the agent GitHub token" "brew install openssl" "apt-get install openssl"
 tool curl required "minting the agent GitHub token" "brew install curl" "apt-get install curl"
 tool shellcheck required "scripts/ci-local step 4" "brew install shellcheck" "apt-get install shellcheck"
+tool uv required "scripts/ci-local step 6, Python 3.13 (D-0007)" "brew install uv" "see https://docs.astral.sh/uv/getting-started/installation/"
 tool opencode required "running the agents" "see https://opencode.ai" "see https://opencode.ai"
 
 # The scripts run with the first bash on PATH (#!/usr/bin/env bash); macOS /bin/bash is 3.2.
@@ -107,8 +108,7 @@ case $major in
 esac
 
 echo
-echo "== tools: needed later (bot, dashboard, tunnels) =="
-tool uv later "Python 3.13 bot, D-0007" "brew install uv" "see https://docs.astral.sh/uv/getting-started/installation/"
+echo "== tools: needed later (dashboard, tunnels) =="
 tool node later "dashboard build, D-0011" "brew install node" "see https://nodejs.org/en/download"
 tool pnpm later "dashboard build, D-0011" "brew install pnpm" "npm install -g pnpm"
 tool opentunnel later "remote dashboard access, D-0012" "brew install anomalyco/tap/opentunnel" "npm install -g opentunnel"
