@@ -5,59 +5,40 @@ author: architect
 
 ## Summary
 
-`docs/research/edge-test-plan.md` (version 1, revision 4) is the pre-registered plan for the net-edge test. It implements the founder decisions of 2026-12-02: D-0021 (panel: four paid models, with `perplexity/pplx-decider-v1.2` replacing the free model), D-0022 (quote fills, submit at bar close + 1.5 s) and D-0023 (execution-feed rule). D-0022 supersedes the contract's "fills from 1-minute bars" wording; the reviewer confirmed no separate scope exception is needed.
+`docs/research/edge-test-plan.md` (version 1, revision 5) is the pre-registered plan for the net-edge test. It implements the founder decisions of 2026-12-02: D-0021 (panel: four paid models, with `perplexity/pplx-decider-v1.2` replacing the free model), D-0022 (quote fills, submit at bar close + 1.5 s) and D-0023 (execution-feed rule). D-0022 supersedes the contract's bar-fill wording.
 
-Revision 4 fixes round-3 findings R3-1 to R3-5. Findings 1 to 3 belonged to the same class as earlier rounds: prose event rules that allowed two readings. The fix is structural. **§4.1 is now a single numbered event procedure and the only normative source**, and the header says so. Other sections only summarize it.
+§4.1 (the event procedure) remains the single normative source. Revision 5 fixes round-4 findings R4-1 to R4-3 inside §4.1 and extends its generated-fixture list (items 14–21) instead of adding separate prose rules.
 
-- **R3-1, simulator** (§4.1, transition table):
-  - Each quote update at a timestamp is its own sub-step, in API order, so same-timestamp quotes give exactly one fill outcome (Appendix A3″).
-  - Positions in the closing state exit on the next valid update, and the first closing reason wins.
-  - A position with no quote until the close is booked at the **lowest bid actually quoted** between fill and close and flagged unexecutable, never at an unquoted price (A6).
-  - Execution coverage is strengthened: at each decision minute, 95% of quotes must be fresh, plus a fresh quote at flat time.
-  - §4.1 also lists the synthetic fixtures the harness must generate (T-0002).
-- **R3-2, snapshot and dispatch** (§0, §1.6–1.7, §4.1 steps 1 and 6):
-  - A bar or quote received exactly at the snapshot time counts.
-  - Answers must arrive by the submission time and within 1,000 ms of being sent, so the `σ + 50 ms` fixture is now ignored (A9).
-  - **One rule:** support depends only on the snapshot record, decidability and news coverage, never on a model's call. Unsent, late and failed calls are always model-local; a bot outage removes the case for everyone.
-  - "Connected" means from the subscription acknowledgement until the socket closes or the stream sends an error. The news queue is cleared at the close.
-  - The plan no longer claims that separate connection pools guarantee latency.
-- **R3-3, identity** (§3.3–3.4, §4.1 step 1):
-  - The public endpoint listing (verified for two models: `tag` and `provider_name`) is parsed with a fixed pin rule: the tag matching the model's author, else the first entry.
-  - Responses fall into three classes. A malformed body is a failure, never an identity change.
-  - The freeze time is the **receipt time** of the first mismatching response. Status at dispatch is never revised, so a freeze can't retroactively change which models were active for an earlier case (A9).
-  - The January training-headline batch and replay mismatches are mapped explicitly.
-- **R3-4, replay and manifest:**
-  - Replay now has its own support (decidability only, no news) and a simulated clock, so it produces a real, reported-only sample: 16 comparisons with their own Holm correction, deciding nothing.
-  - The freeze manifest is an ordered, append-only sequence with hashes:
-    - **M0** (before any window download or shadow snapshot): feed, panel, pins, identities, news entitlement, decision-strategy, B3 and B4-no-news thresholds and fits;
-    - **M1** (B4-news, January);
-    - **M2** (CAT rate).
+- **R4-1, snapshot quote and close valuation.**
+  - Each case stores its **snapshot quote `Q_i`**: the last valid IEX quote stamped at or before `τ` and received by `κ`. `Q_i` is the only source of the limit price, size, spread feature and distance `D` (§1.7, §2, §4.1 steps 6–7, §4.2).
+  - A position never closed by a fill gets an **imputed close valuation**: the lowest bid among its fill quote, which is always present even if stamped before the fill, and every valid later update. This is explicitly not a fill, and is flagged `imputed`.
+  - Simulation runs over every session before any exclusion. Exclusions only remove days from the statistics.
+  - Costs are attributed once, in §4.3: spread from the fill and exit-reference quotes, fees, and a separate imputation gap. A3″ and A6 are re-derived.
+- **R4-2, late replies.** One policy, applied before any identity effect (§4.1 step 1):
+  - Eligibility is decided first: sent by `κ + 100 ms`, received by `σ`, latency at most 1,000 ms.
+  - Every received body is classified as identity telemetry.
+  - An ineligible reply never trades. If it shows an identity mismatch, the freeze is **deferred to the next snapshot**, so it affects only later cases.
+  - An eligible mismatch freezes at receipt.
+  - Historical news calls are independent (no simulated queue): `u` = arrival + that call's latency.
+- **R4-3, sequencing.**
+  - **M1** can end with terminal "not computable" records. It is sealed at the earliest of completion, the session-60 evaluation, or M0 when news entitlement is `no`.
+  - **M2 (CAT rate)** now locks fees before **any** readiness evaluation. Evaluations run strictly in session order, re-simulating from scratch, so a late M2 gives the same counts.
+  - A shadow session's download is resolved when complete, or after 5 more sessions of retries, after which it is excluded.
+  - The trigger session `S*` fixes the sample regardless of when M1 arrives.
+  - `D60` is a calendar session (shadow, outage or not) and becomes `S*` if nothing triggered earlier.
+  - §6.2 separates the simulator's internal P&L (needed for the loss halt) from exposure: before the run, only counts, statuses and coverage are written or shown.
+- **D-0023 text** (plan "`EXEC_FEED` rule") now matches the executive's fix to `scripts/probe-quote-feeds` (077b3b4): `Z`-only timestamps, impossible dates malformed, **both window ends inclusive**, and **exact** nanosecond comparison as fixed-width strings, never floats.
 
-    The plan states what blocks the run at each stage.
-  - Failed or degenerate baseline thresholds make that baseline "not computable".
-  - The B4-vs-B4 secondary comparisons use the model's freeze cutoff.
-  - Statuses are settled at readiness checks that run after each session's execution data is downloaded.
-  - 2027-01-05 is now called the "earliest qualifying full run".
-- **R3-5, probe 4:** the probe is now a tested script, `probe-quote-feeds`, with `probe-quote-feeds.test.sh`.
-  - It checks numeric finite prices, `0 < bid ≤ ask` and parsed in-window timestamps, and computes the earliest and latest valid quote explicitly.
-  - It fails on a non-200 page, a malformed body, a missing page or a repeated page token.
-  - It prints status codes, counts and timestamps only, and exits 0 only on success.
-  - Scratch files go under `$TMPDIR/trade-bot-5000/T-0001/` (`TMPDIR` required) and are removed on exit.
-  - The offline test covers 39 checks, all synthetic: non-numeric prices, missing fields, a non-200 page mid-stream, a malformed page, a missing page, a truncated session, a late start, an out-of-window timestamp, a repeated token, empty feeds, and a valid two-page case with no prices printed.
-  - The news probe's inconclusive outcome now blocks M0 until it resolves to `yes` or `no`.
-
-**Where the probe script lives.** The architect role could not create files in `scripts/`, so the script and its test were drafted in `scripts/`; the executive moved them to `scripts/` in this PR, where `ci-local` runs the test and shellcheck.
-
-Confidence: high that each event now has one outcome under §4.1. Medium on the volume, timeline and cost assumptions.
+Confidence: high that each event, reply and sequencing state now has one outcome under §4.1, §6.2 and §7.6. Medium on the volume, timeline and cost assumptions.
 
 ## Acceptance criteria
 
-1. **Complete and reproducible.** Met. §4.1 is normative, and Appendix A steps through it with step numbers.
+1. **Complete and reproducible.** Met. §4.1 is normative, with 21 required generated fixtures, and Appendix A steps through it with step numbers.
 2. **Facts sourced or marked unverified.** Met. §11 and §4.3. Endpoint listing verified; `provider.only` support for Decisions is unverified.
 3. **Decisions respected.** Met. D-0021, D-0022 and D-0023 are cited and applied.
 4. **No window data.** Met. Appendix A and the test fixtures are invented.
 5. **Founder choices with recommendation, alternatives and tradeoff.** Met; see Proposals.
-6. **Lint and ci-local pass.** Met for the committed tree. The probe tests pass when run directly (see How to verify).
+6. **Lint and ci-local pass.** Met. `ci-local` also runs `scripts/probe-quote-feeds.test.sh` and shellchecks the script.
 
 ## How to verify
 
@@ -65,8 +46,7 @@ Confidence: high that each event now has one outcome under §4.1. Medium on the 
 cd .worktrees/T-0001
 scripts/work-check lint
 scripts/ci-local
-bash scripts/probe-quote-feeds.test.sh     # 39 checks, offline
-shellcheck scripts/probe-quote-feeds scripts/probe-quote-feeds.test.sh
+bash scripts/probe-quote-feeds.test.sh     # offline, synthetic
 ```
 
 Step through Appendix A against §4.1 by hand. Recompute §8.4 and §7.7.
@@ -102,11 +82,11 @@ Use **paper** keys. Every probe prints only status codes, counts and timestamps,
    ```
    `yes` needs probe 1 entitled **and** `subscription` plus at least one `n` here. An `error` from either means `no`. Zero `n` messages is inconclusive: rerun on another session. M0, and therefore shadow mode, waits for `yes` or `no` (plan §11, item 2).
 3. **PDT on paper:** ask Alpaca support in writing. Not a gate.
-4. **Execution-feed probe (D-0023), before any window download or shadow snapshot.** After the script moves to `scripts/`:
+4. **Execution-feed probe (D-0023), before any window download or shadow snapshot:**
    ```bash
-   scripts/probe-quote-feeds; echo "exit=$?"
+   scripts/probe-quote-feeds
    ```
-   Run `scripts/probe-quote-feeds`. Exit 0 and `outcome: EXEC_FEED = sip` means `sip`; anything else means `iex`. Paste the three output lines and the outcome into D-0023, and the outcome into M0.
+   It prints three lines: one per feed, then the outcome. Exit 0 with `outcome: EXEC_FEED = sip` means `sip`; anything else means `iex`. Success means, for both feeds, every page HTTP 200 and well-formed; `Z` timestamps inside the window, both ends inclusive, compared exactly to the nanosecond; at least one valid quote; first valid quote at or before 13:31:00.000000000Z and last at or after 19:59:00.000000000Z, both inclusive. Paste the three lines into D-0023 and the outcome into M0.
 5. **CAT rate (M2):** record the equity per-share CAT rate from https://files.alpaca.markets/disclosures/library/BrokFeeSched.pdf.
 6. **Publishing permission:** ask Alpaca in writing whether aggregate statistics (mean profit per trade in bps, trade counts, p-values, verdicts) from a personal paper-trading research project may be published, with no prices, quotes, timestamps or headlines.
 

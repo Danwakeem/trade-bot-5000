@@ -27,11 +27,13 @@ EXEC_FEED  = RULE    # D-0023: sip if founder probe 4 succeeds, otherwise iex
 **Success** requires all of the following, for **both** feeds:
 
 - every page returned HTTP 200 with a well-formed body: a JSON object with a `quotes` array (or null) and an optional string `next_page_token`;
-- every quote has a parseable RFC 3339 UTC timestamp inside the window;
+- every quote has a well-formed RFC 3339 timestamp in UTC (`Z` only; any other offset or an impossible date makes the page malformed) inside the requested window, **both ends inclusive** (Alpaca documents `end` as inclusive). Timestamps are compared **exactly**, as fixed-width strings `YYYY-MM-DDTHH:MM:SS.nnnnnnnnn` (fraction padded to nine digits), never as floating-point numbers;
 - pagination ended normally: no repeated token, no missing page;
 - more than 0 **valid** quotes, meaning numeric, finite `bp` and `ap` with `0 < bp ≤ ap`;
-- the earliest valid quote's `t` is at or before 13:31:00Z (09:31:00 ET);
-- the latest valid quote's `t` is at or after 19:59:00Z (15:59:00 ET).
+- the earliest valid quote's `t` is at or before 13:31:00.000000000Z (09:31:00 ET), inclusive;
+- the latest valid quote's `t` is at or after 19:59:00.000000000Z (15:59:00 ET), inclusive.
+
+The offline test suite `scripts/probe-quote-feeds.test.sh` (run by `ci-local`) includes generated cases 1 ns on either side of every threshold.
 
 **Outcome.** The script exits 0 and prints `outcome: EXEC_FEED = sip` only on success. Otherwise `EXEC_FEED = iex`.
 
@@ -123,7 +125,7 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 
 **Support.** A case `(s, i, d)` is in **support** if and only if:
 
-- (a) it is **decidable**: IEX bar `i` and a quote with `t ≤ τ_i` were received by `κ_i` (in replay, exist in history); `q_IEX(τ_i)` is fresh at `τ_i` with `ask > bid`; and every feature is defined;
+- (a) it is **decidable**: IEX bar `i` was received by `κ_i` (in replay, exists in history); the **snapshot quote** `Q_i` exists, is fresh at `τ_i` and has `ask > bid`; and every feature is defined. `Q_i` is the last valid IEX quote with `t ≤ τ_i` that was received at or before `κ_i` (in replay and history, the last valid one with `t ≤ τ_i`). It is stored in the case state at step 6 of §4.1. A quote stamped `≤ τ_i` but received after `κ_i` is never used for that case;
 - (b) the bot wrote its **snapshot record** at `κ_i` (shadow only);
 - (c) it is **news-covered** (shadow only): the news stream was **connected** throughout `[max(08:55, τ_i − 60 min), τ_i]`. *Connected* means from receipt of the stream's `subscription` acknowledgement until the socket closes or the stream sends an `error` message, whichever comes first.
 
@@ -147,7 +149,7 @@ Features use IEX data under the receipt rule (shadow) or `t ≤ τ_i` (history).
 | `ret_5m_bps` | `1e4 · ln(c_i / c_{i−5})` |
 | `ret_15m_bps` | `1e4 · ln(c_i / c_{i−15})` |
 | `vol_1m_bps` | `1e4 ·` sample standard deviation (ddof = 1) of `ln(c_j / c_{j−1})`, `j = i−29…i` |
-| `spread_bps` | `1e4 · (ask − bid)/((ask + bid)/2)` from `q_IEX(τ_i)` |
+| `spread_bps` | `1e4 · (ask − bid)/((ask + bid)/2)` from the snapshot quote `Q_i` (§1.7) |
 | `rel_volume_5m` | `Σ_{j=i−4..i} v_j` divided by the median of the same sum at the same `i` over the most recent 20 earlier full sessions with IEX data. Requires at least 15 such sessions, otherwise not decidable. If the median is 0, the value is 0. |
 | `minutes_since_open` | `i + 1` |
 | `vwap_dist_bps` | `1e4 · ln(c_i / VWAP_i)`, `VWAP_i = Σ vw_j v_j / Σ v_j` over `j ≤ i`. If the denominator is 0, not decidable. |
@@ -188,7 +190,7 @@ Judgments with `u < τ_i` are usable at `τ_i`.
 
 - arrival = `updated_at + 120 s` **[founder choice]**;
 - `u` = arrival + measured latency;
-- the same queue and 08:55-to-close window as shadow;
+- **no queue**: in history each pair is judged independently, so `u` = arrival + that call's measured latency, regardless of other pairs (the shadow worker queue is not simulated); pairs are judged only if arrival falls within 08:55 to the close;
 - one version per article.
 
 This never touches evaluation outcomes. `created_at` is never used.
@@ -276,7 +278,9 @@ Sanitizing: strip HTML tags and control characters, collapse whitespace, truncat
 
 Each response is classified exactly once, at its receipt time, into one of three classes:
 
-1. **Failure:** non-200, timeout, unparsable body, a body with no non-empty `model` string, or a body with no non-empty `provider` string. This is a model-local no-decision. It is **not** an identity observation.
+Classification applies to every response body actually received, whether or not it is eligible (§4.1 step 1); eligibility never depends on the class.
+
+1. **Failure:** non-200, timeout (no body), unparsable body, a body with no non-empty `model` string, or a body with no non-empty `provider` string. This is a model-local no-decision. It is **not** an identity observation.
 2. **Identity mismatch:** a parsable 200 body with non-empty `model` and `provider` whose pair differs from `I_m` (§3.4). This is a no-decision and freezes the model (§4.1, step 1).
 3. **Identity match:** the answer is then checked:
    - **Price:** `type == "choice"`; `probabilities` has exactly `up`, `down` and `flat`, each finite in `[0, 1]`, summing to `1 ± 0.01`; `choice` is a key with the maximum probability. Score = returned `P(up)`.
@@ -309,7 +313,7 @@ Whether the Decisions endpoint honors `provider.only` is **not verified**. The i
 
 `I_m` is the `(model, provider)` pair of the first response in class 2 or 3 of §3.3. If its `provider` differs from the expected provider of the pinned endpoint, the model is "not tested (identity)". Any later mismatch during calibration has the same result.
 
-**Mismatch timing.** Freeze time `Φ_m` = the **receipt time** of the first mismatching response, on the timeline of §0. That applies to price calls, news calls and the January B4-news training-headline calls. A mismatch received before the first shadow snapshot makes `m` "not tested (identity changed before the window)". Replay mismatches use the simulated receipt time and affect only the replay sensitivity.
+**Mismatch timing.** Defined only in §4.1 step 1: an eligible mismatching response freezes at its receipt time; an ineligible one freezes at the next snapshot time. This applies to price calls, news calls and the January B4-news training-headline calls (which have no `σ`, so they are eligible when their latency is at most 1,000 ms). A mismatch received before the first shadow snapshot makes `m` "not tested (identity changed before the window)". Replay mismatches use the simulated receipt time and affect only the replay sensitivity.
 
 **Limitation:** `model` and `provider` are identifiers, not build fingerprints. A change that keeps both strings cannot be detected.
 
@@ -323,7 +327,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 
 - **Market:** for each feed and symbol, the last valid quote and its `t`.
 - **Models:** for each model `m`, `status_m ∈ {active, frozen(Φ_m), not tested}`.
-- **Cases:** for each case, the snapshot record, and for each model and variant the decision (`score` or `none`).
+- **Cases:** for each case, the snapshot record (features, decidable and news-covered flags, and the **snapshot quote `Q_i`**: its `t`, receipt time, bid and ask), and for each model and variant the decision (`score` or `none`). `Q_i` is the only quote used for the case's limit price, size, spread and distance `D`.
 - **Simulation copies.** Strategies run in independent simulation copies, one per comparison sample.
   - A copy belonging to comparisons of model `m` has cutoff `C = Φ_m` if `m` freezes, otherwise `C = ∞`.
   - Each baseline is simulated separately in each copy, so B3 and B4 may be simulated more than once.
@@ -332,19 +336,24 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
     | State | Fields |
     | --- | --- |
     | `PENDING` | `σ`, `L`, `N`, window end `τ + 60 s` |
-    | `OPEN` | `f`, `P_e`, `N`, `S`, `T`, time-exit time `f + 300 s` |
+    | `OPEN` | `f`, `P_e`, `N`, `S`, `T`, time-exit time `f + 300 s`, **fill quote** (the quote that filled the order) |
     | `CLOSING` | reason, trigger time `g`, the `OPEN` fields |
-    | `CLOSED` | exit time, exit price, reason, unexecutable flag |
+    | `CLOSED` | exit time, exit price, exit-reference quote, reason, `imputed` flag |
     | `CANCELLED` | reason |
 
     It also holds realized P&L, accrued fees and a halted flag.
 
 **Procedure.** All events with the same timestamp `x` are processed in the following steps, in this order. Distinct timestamps are processed in increasing order. Within a step, items are processed in the order stated. Each step reads the state left by the previous steps.
 
-1. **Answer receipts at `x`**, in dispatch order. Each response is classified (§3.3).
-   - If the class is identity mismatch and `status_m = active`: set `status_m = frozen(Φ_m = x)`. In every copy with `C = Φ_m`, cancel all `PENDING` records (reason `freeze`).
-   - An answer's decision is recorded **only if** it was received at or before `σ` of its case, within 1,000 ms of its send, in class 3 with all checks passing, and `status_m` is `active` at the moment this response is processed. Responses at the same `x` are processed one at a time, in dispatch order, so a mismatch earlier in that order blocks the decisions processed after it. Otherwise the decision is `none`.
-   - Answers received after their case's `σ` are logged and ignored.
+1. **Freezes and answer receipts at `x`.** First, apply any **deferred freeze** scheduled for `x` (see below). Then process the responses received at `x`, one at a time in dispatch order. For each response:
+   1. **Eligibility first.** The response is **eligible** if its call was sent by `κ + 100 ms` of its case (news calls: always sent on time by definition), it was received at or before `σ` of its case (news calls: no `σ` limit), and its latency is at most 1,000 ms. Eligibility is decided before anything else and is never changed by classification.
+   2. **Classification** (§3.3) is applied to every received response, eligible or not, and logged as identity telemetry.
+   3. **Identity side effect:**
+      - eligible and an identity mismatch, with `status_m = active`: freeze **now**, `Φ_m = x`. In every copy with `C = Φ_m`, cancel all `PENDING` records (reason `freeze`).
+      - ineligible and an identity mismatch, with `status_m = active`: **deferred freeze** at `Φ_m` = the first snapshot time `κ_j` strictly after `x`. It is applied at step 1 of that timestamp, before that timestamp's dispatch (step 6). So it affects only cases from the next snapshot onward.
+   4. **Decision:** recorded only if the response is eligible, in class 3 with all checks passing, and `status_m` is `active` at the moment it is processed. Otherwise the decision is `none`. An ineligible response never trades.
+
+   A mismatch processed earlier at the same `x` therefore blocks decisions processed after it.
 
 2. **Execution-quote updates stamped `x`**, one at a time in API order (`k = 1, 2, …`). Each update `u_k` is its own sub-event:
    - **2a.** If `u_k` is invalid: skip it (the book is not changed). Otherwise set it as the in-force quote of its symbol.
@@ -352,17 +361,18 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
    - **2c. OPEN positions in that symbol:**
      - if `bid ≤ S`: exit at `bid`, reason `stop`;
      - else if `bid ≥ T`: exit at `T`, reason `target`. `T` is the limit price and `bid ≥ T`, so the limit was marketable at this quote.
-   - **2d. PENDING entries in that symbol with `σ ≤ x`:** if `ask ≤ L`, fill at `ask`, `f = x`, → `OPEN`. Set `S = max(P_e − D, $0.01)`, rounded down to the cent, and `T = P_e + D`, rounded up to the cent, with `D` from §4.2.
+   - **2d. PENDING entries in that symbol with `σ ≤ x`:** if `ask ≤ L`, fill at `ask`, `f = x`, fill quote `u_k`, → `OPEN`. Set `S = max(P_e − D, $0.01)`, rounded down to the cent, and `T = P_e + D`, rounded up to the cent, with `D` from §4.2.
 
    The next update `u_{k+1}` sees the state after `u_k`. This gives **one** fill outcome when several updates share a timestamp: the first qualifying update in API order fills.
 
 3. **Scheduled triggers at `x`**, in this order: (3a) time exits with `f + 300 s = x`; (3b) flat time `F = x`; (3c) session close `= x`.
    - In 3a and 3b, each affected `OPEN` position becomes `CLOSING` with reason `time` or `flat` and `g = x`. A position already `CLOSING` keeps its first reason. Then, if `q_X(x)` is fresh, it exits at that quote's bid → `CLOSED`.
-   - In 3c, every remaining `PENDING` record is `CANCELLED`. Every remaining `OPEN` or `CLOSING` position is closed as **unexecutable**:
-     - exit price = the **lowest valid bid quoted on `X` for that symbol** with `t` in `[f, x]` (this set always contains the fill quote's bid);
-     - exit time = `x`; reason = the original reason plus `unexecutable`.
+   - In 3c, every remaining `PENDING` record is `CANCELLED`. Every remaining `OPEN` or `CLOSING` position is closed with an **imputed close valuation**:
+     - the candidate set is the position's **fill quote** (always present, even if its `t < f`) plus every valid `X` update for that symbol with `f < t ≤ x`;
+     - valuation price = the lowest bid in that set; exit-reference quote = the quote that bid came from (the earliest such quote if tied);
+     - exit time = `x`; reason = the original reason plus `imputed`.
 
-     The price was quoted, but the bot could not have counted on getting it. The trade is a qualifying trade, flagged and counted (§10).
+     This is **not a fill**. The lowest bid was quoted at some time, but not necessarily in force at the close, and the bot could not have traded on it. It is a conservative valuation used only to close the simulated books. The trade counts as a qualifying trade, flagged `imputed` and reported separately (§10).
 
 4. **Daily-loss check**, in each copy, for each strategy not halted, if `x` is some `τ_i` or any exit happened at `x` in steps 2–3.
    - Day P&L = realized − accrued fees (unrounded) + for each `OPEN` or `CLOSING` position, `N ×` (mark − `P_e`).
@@ -377,18 +387,19 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 
 7. **Submissions at `σ_i = x`**, in each copy with `x < C`, for each strategy, over the cases with this `σ` that are in support and on which the strategy **signals** (score passes its threshold, §6). Cases are taken in decreasing score, ties by symbol name. For each case in turn:
    1. Skip if the strategy is halted, or has an `OPEN`, `CLOSING` or `PENDING` record in the symbol.
-   2. Skip if `L = IEX ask of q_IEX(τ_i)` gives `N = floor(0.02E/L) = 0`.
+   2. Set `L` = ask of `Q_i` (the stored snapshot quote). Skip if `N = floor(0.02E/L) = 0`.
    3. Skip if admission would exceed 5 records in `{OPEN, CLOSING, PENDING}` or 10% of `E` at cost.
-   4. Otherwise create a `PENDING` record. If `q_X(x)` (the quote in force after step 2) is fresh and its `ask ≤ L`, fill immediately at that ask with `f = x` (set `S` and `T` as in 2d).
+   4. Otherwise create a `PENDING` record. If `q_X(x)` (the quote in force after step 2) is fresh and its `ask ≤ L`, fill immediately at that ask with `f = x`; the fill quote is that `q_X(x)` (set `S` and `T` as in 2d).
 
    The next case sees the result.
 
 **Settled by this procedure:**
 
 - one fill outcome per timestamp (step 2's sub-event order);
-- exits only at quoted prices: bids of real updates, `T` against a quote with `bid ≥ T`, or the lowest quoted bid (step 3c);
-- late or unsent calls are always model-local (step 6);
-- a freeze takes effect at the receipt timestamp (step 1) and never changes the active set of an earlier case: dispatch in step 6 used the status at that time, and decisions received before `Φ_m` keep their recorded status. Submissions at or after `C = Φ_m` are blocked in the affected copies (step 7).
+- exits only at quoted prices: bids of real updates, `T` against a quote with `bid ≥ T`; the close valuation (step 3c) is a quoted bid but explicitly not a fill;
+- simulation runs over **every** session in order, before and regardless of exclusions: §1.7 exclusions only remove days from the statistics (§7), never from the event sequence;
+- late or unsent calls are always model-local; an ineligible response never trades (step 1);
+- a freeze from an eligible response takes effect at its receipt time; one from an ineligible response takes effect at the next snapshot. Neither changes the active set of an earlier case: dispatch in step 6 used the status at that time, and decisions recorded before `Φ_m` keep their recorded status. Submissions at or after `C = Φ_m` are blocked in the affected copies (step 7).
 
 **State transitions** (summary of the steps above):
 
@@ -401,7 +412,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 | `OPEN` | update with `bid ≥ T` (2c) | `CLOSED` (target) |
 | `OPEN` | `f + 300 s` (3a), `F` (3b), halt (4) | `CLOSING` (time, flat or halt); then `CLOSED` at once if `q_X(x)` is fresh |
 | `CLOSING` | next valid update in the symbol (2b) | `CLOSED` |
-| `OPEN` or `CLOSING` | session close (3c) | `CLOSED` (unexecutable) |
+| `OPEN` or `CLOSING` | session close (3c) | `CLOSED` (imputed close valuation, not a fill) |
 
 **Required synthetic fixtures for the harness (T-0002).** The harness test suite must include generated cases for each of the following, with the outcome derived by stepping this procedure:
 
@@ -410,18 +421,26 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
 3. a stale in-force quote at `σ`;
 4. a stop update at exactly `f + 300 s`;
 5. no fresh quote at the time exit, then one later;
-6. no quote until close (unexecutable);
+6. no quote until close (imputed close valuation);
 7. a position already `CLOSING` when `F` or a halt arrives;
 8. a halt and a submission at the same `τ`/`σ` boundary;
 9. a freeze received between `κ` and `σ`;
 10. a late answer at `σ + 50 ms`;
 11. an unsent call;
 12. a bar received exactly at `κ`;
-13. a news disconnect inside the 60-minute lookback.
+13. a news disconnect inside the 60-minute lookback;
+14. a quote stamped at `τ` but received after `κ`: `Q_i` keeps the earlier quote, and `L` comes from `Q_i`;
+15. two updates at one timestamp where the second has a bid at or below the new stop: fill on `k = 1`, stop on `k = 2` at the same `x`; and the benign version where nothing else happens;
+16. an immediate fill at `σ` on an in-force quote stamped before `σ`, then no updates until the close: imputed close at that fill quote's bid;
+17. an identity mismatch in an eligible response (freeze at receipt) and in an ineligible one at `σ + 50 ms` (deferred freeze at the next `κ`, no trade);
+18. M2 missing for several sessions, then arriving: queued evaluations run in order and give the same counts as on-time evaluations;
+19. `D60` falling on a non-shadow session and on an outage session;
+20. a shadow session whose download stays incomplete for 5 more sessions (excluded) and one that completes on a retry (included);
+21. M1 sealed by completion, by the deadline, and at M0 when news entitlement is `no`.
 
 ### 4.2 Distances **[founder choice]**
 
-`D = max(1.5 · σ_5 · P_e, 2 · (ask − bid) of q_IEX(τ_i), $0.02)`, where `σ_5 = sqrt(5) · vol_1m_bps / 1e4`.
+`D = max(1.5 · σ_5 · P_e, 2 · (ask − bid) of Q_i, $0.02)`, where `σ_5 = sqrt(5) · vol_1m_bps / 1e4`.
 
 For driftless Brownian motion with barriers at ±1.5 terminal standard deviations, the probability of touching neither before the horizon is `Σ_{k≥0} (4/π)(−1)^k/(2k+1) exp(−(2k+1)²π²/(8·1.5²)) = 0.7328`. So, under that idealization, about 73% of trades end at the time exit. Illustration with assumed annual volatilities of 18% and 60%: `D ≈ 19 bps` and `64 bps`.
 
@@ -437,7 +456,13 @@ The spread is paid by buying at the execution ask and selling at the execution b
 
 Each strategy's daily fees are summed and rounded up to the cent. Example: a $2,000 sale of 40 shares pays SEC $0.0412 and TAF $0.0078.
 
-Section 10 reports costs in three parts: spread (entry price − execution mid at fill, plus execution mid at exit − exit price), fees, and the unexecutable-exit gap (last valid mid − booked price).
+**Cost attribution (defined once, here).** Each trade's costs are split into three non-overlapping parts:
+
+- **spread** = (entry price − mid of the fill quote) + (mid of the exit-reference quote − exit price). The exit-reference quote is the update that triggered the exit, or for an imputed close the quote whose bid was taken;
+- **fees**;
+- **imputation gap** (imputed closes only) = mid of `q_X(close)` − mid of the exit-reference quote. This can be negative.
+
+Section 10 reports these three parts.
 
 ### 4.4 `EXEC_FEED` notes
 
@@ -461,7 +486,7 @@ Each model has two variants:
 
 That makes 8 decision strategies.
 
-**Trade duration** `h_n` of a completed trade `n` = (exit time − `f`) for stop, target and normal closing exits. For an **unexecutable** trade, `h_n = g − f`, the time from fill to the trigger that started closing. B1 and B2 use `h_n`.
+**Trade duration** `h_n` of a completed trade `n` = (exit time − `f`) for stop, target and normal closing exits. For a trade closed by **imputed valuation**, `h_n = g − f`, the time from fill to the trigger that started closing (every position is `CLOSING` by `F` at the latest, so `g` always exists). B1 and B2 use `h_n`.
 
 ### 5.2 B1: exposure-matched buy-and-hold
 
@@ -508,7 +533,7 @@ Score `x = ret_15m_bps / (vol_1m_bps · sqrt(15))`. If `vol_1m_bps = 0`, the cas
 scikit-learn `LogisticRegression(penalty="l2", solver="lbfgs", max_iter=2000)`, multinomial, version pinned.
 
 - **Rows:** decidable eligible training cases (history, `t ≤ τ`).
-- **Label:** with `w` = `ask − bid` of `q_IEX(τ_i)`, `m_0` = its mid, and `m_5` = mid of `q_IEX(τ_i + 300 s)` if fresh (otherwise the row is dropped): `up` if `m_5 − m_0 > w`, `down` if `< −w`, else `flat`.
+- **Label:** with `w` = `ask − bid` of `Q_i`, `m_0` = its mid, and `m_5` = mid of `q_IEX(τ_i + 300 s)` if fresh (otherwise the row is dropped): `up` if `m_5 − m_0 > w`, `down` if `< −w`, else `flat`.
 - **Inputs (30):** 8 continuous features (`StandardScaler`; a zero-variance column becomes 0), 12 one-hot half-hour bins of `minutes_since_open` and 10 one-hot symbols. The intercept is on.
 - **B4-news-m:** adds 5 standardized news features and a 4-way tone one-hot, from model `m`'s training-headline judgments (39 inputs).
 - **Hyperparameter `C` ∈ {0.001, 0.01, 0.1, 1, 10}:**
@@ -550,13 +575,15 @@ The method uses no outcomes, so it does not guarantee a trade rate. Realized rat
 
 ### 6.2 Freeze manifest (ordered)
 
-The manifest is append-only. Each part is hashed, and each later part records the hash of the earlier ones. No step before the run can read window P&L, because the harness has no code path for it before the run (§7.6).
+The manifest is append-only. Each part is hashed, and each later part records the hash of the earlier ones.
+
+**Internal P&L vs exposure.** The simulator must compute P&L internally (the daily-loss check, §4.1 step 4) to know which trades happen. That internal value is never **exposed** before the run: before the run, the harness writes, logs and displays only counts, statuses and coverage results, never P&L, returns, test statistics or p-values.
 
 | Part | Contents | Must exist before | If missing |
 | --- | --- | --- | --- |
 | **M0** pre-shadow | plan commit; `EXEC_FEED` outcome and probe lines (D-0023); panel; endpoint listings and pinned tags; `I_m`; news entitlement (`yes` or `no`, from founder probes 1–2; inconclusive means not done); thresholds and comparators of the 8 decision strategies and B3; B4-no-news fit (`C`, coefficient hash) and threshold | any evaluation-window data download (replay included) and the first shadow snapshot | Shadow mode and replay do not start. |
-| **M1** B4-news | per model: training-headline judgments hash, B4-news-m fit, threshold and comparator, or "not computable" | the run | The run waits. At the deadline, B4-news-m is "not computable" and the run proceeds. |
-| **M2** run gate | CAT per-share rate | the run | The run waits, at any date, including after the deadline (the sample stays cut at the deadline session). |
+| **M1** B4-news | per model: training-headline judgments hash, B4-news-m fit, threshold and comparator, **or a terminal "not computable (reason)" record** | the run | M1 is **sealed** at the earliest of: (a) all four entries are fits or terminal records; (b) the deadline evaluation (§7.6), at which each missing entry becomes "not computable (not fitted by the deadline)"; (c) M0, if news entitlement is `no`, when all four are terminal at once. Once sealed, M1 never changes. |
+| **M2** fee lock | CAT per-share rate | **any readiness evaluation** (§7.6) | Readiness evaluations do not run; they queue in session order (§7.6). The run cannot happen. M2 records the hash of M0, and of M1 if M1 is already sealed. |
 
 **Order of work:**
 
@@ -564,14 +591,14 @@ The manifest is append-only. Each part is hashed, and each later part records th
 2. replay and shadow;
 3. B4-news training-headline judgments on 2027-01-01 to 2027-01-04, then the fits, then M1;
 4. CAT rate, then M2;
-5. readiness checks after each shadow session (counts only);
+5. readiness evaluations in session order, once M2 exists (counts only);
 6. the run.
 
 ## 7. The test
 
 ### 7.1 Qualifying trade
 
-A `CLOSED` trade of a decision strategy, including unexecutable ones, from a case in support on a sample day, in the copy with `C` for its model.
+A `CLOSED` trade of a decision strategy, including those closed by imputed valuation, from a case in support on a sample day, in the copy with `C` for its model.
 
 ### 7.2 Statistic
 
@@ -613,17 +640,23 @@ For decision strategy `Z` and baseline `Y`, over the sample days `d = 1…n_D` o
 
 ### 7.6 When the test runs
 
-**Readiness checks** run after each shadow session, once its execution data is downloaded and the coverage test (§1.7) is done. That is no earlier than 15 minutes after the close, and usually the next morning. They read only counts of qualifying trades and sample days.
+**Readiness evaluations.** There is one evaluation per **regular session** `s_1, s_2, …` from 2026-11-17 (every session on Alpaca's calendar, shadow or not). Evaluations run strictly in session order. Evaluation `s_k` runs once all of the following hold:
 
-**Statuses**, settled at each readiness check:
+1. M2 exists. This fixes the fee schedule, so the daily-loss check, and therefore which trades happen, is the same in every evaluation.
+2. Evaluation `s_{k−1}` is done.
+3. If `s_k` was a shadow session, its execution download is **resolved**. A download is resolved when it is complete (every page HTTP 200), or when it has been retried once after the close of each of the next 5 regular sessions without completing. In that case `s_k` fails execution coverage and is excluded (§1.7).
+
+Each evaluation runs the simulator from scratch over all sessions up to `s_k` and records counts only. Evaluations are therefore deterministic and repeatable however late they run. If M2 arrives late, the queued evaluations run in order.
+
+**Statuses**, settled at each evaluation:
 
 - **ready:** at least 300 qualifying trades and at least 20 sample days **[founder choice]**. A ready strategy keeps accumulating.
-- **frozen-final:** at the first readiness check after the freeze session, ready if its cut sample meets both minimums, otherwise "not tested (insufficient sample after freeze)".
+- **frozen-final:** at the evaluation of the freeze session, ready if its cut sample meets both minimums, otherwise "not tested (insufficient sample after freeze)".
 - **not tested:** calibration failed, degenerate scores, no endpoint, identity before the window, or no news data (news variants only, when news entitlement is "no" in M0).
 
-**Run:** once, after the first readiness check at which every decision strategy is ready, frozen-final or not tested, **and** M1 and M2 exist. All copies use their sample days up to that session.
+**Trigger session `S*`:** the first `s_k` whose evaluation finds every decision strategy ready, frozen-final or not tested. **Run:** as soon as `S*` is found **and** M1 is sealed. The sample is all sample days up to and including `S*`, fixed by `S*` and not by when M1 arrives.
 
-**Deadline [founder choice]:** at the readiness check for the **60th** regular session counted from 2026-11-17 (every session counts), the sample is cut. Strategies not ready are "not tested (insufficient sample)". The run proceeds as soon as M2 exists; missing M1 parts are not computable.
+**Deadline [founder choice]:** `D60` is the 60th regular session from 2026-11-17 on Alpaca's calendar, whether it is a shadow session, an outage or a non-shadow session. If no `S*` is found by the evaluation of `D60`, then `S* = D60`: the sample is all sample days up to and including `D60`, strategies not ready are "not tested (insufficient sample)", and M1 is sealed at that evaluation (§6.2). Shadow sessions up to `D60` whose downloads are unresolved block the evaluation of `D60` only until they resolve under rule 3 above.
 
 The stopping time depends on fills, so it is not fully independent of prices. No P&L is read before the run.
 
@@ -699,7 +732,7 @@ Joint passing has lower power, and dependence between days raises the figures. T
 | Baseline trained on window data | Training ends 2026-10-15; forward-fold scaling |
 | Silent model changes | Endpoint pin, identity classes, freeze at receipt (§3.3–3.4, §4.1); same-string changes cannot be detected |
 | Contaminated pre-window judgments | B4-news-m bias of **unknown direction**; no-news comparisons unaffected |
-| Seeing results early | Readiness checks read counts only; no P&L before the run |
+| Seeing results early | Internal P&L is used only by the simulator; before the run only counts, statuses and coverage are exposed (§6.2) |
 
 ## 10. Outputs and publication gate
 
@@ -709,7 +742,7 @@ The run writes `data/results/edge-test-v1/report.md` (gitignored). It contains:
 2. **Per strategy:**
    - call outcomes by §3.3 class, late and unsent calls;
    - signals, entries, unfilled entries, qualifying trades;
-   - unexecutable count and gap;
+   - count of imputed closes and the imputation gap;
    - net P&L per trade (mean and median, bps);
    - exits by reason;
    - costs in three parts;
@@ -787,7 +820,13 @@ Fictional symbols `FAKE` and `FAKF`. Unless stated, `EXEC_FEED = iex`, so `q_X =
 
 **A3′. Stale quote at `σ`** (variant with `EXEC_FEED = sip`, where `q_X` is separate from `q_IEX`). Suppose the only SIP quote at or before `σ = 10:15:01.500` has `t` 10:13:31.500 (90 s old), ask 50.00. At step 7.4 `q_X(σ)` is not fresh, so there is no immediate fill. The order waits for a step 2d update with `ask ≤ 50.02`, or is cancelled at 10:16:00.000 (step 5).
 
-**A3″. Two updates at one timestamp.** A `PENDING` order has `L = 50.05`. Two updates are stamped `x`, in API order: `k = 1` with ask 50.00, then `k = 2` with ask 50.20. At step 2d on `k = 1` it fills at 50.00, `f = x`. Update `k = 2` only updates the book. One fill outcome.
+**A3″. Two updates at one timestamp.** A `PENDING` order has `L = 50.05`, and its case has `D = 0.08`. Two updates are stamped `x`, in API order.
+
+- `k = 1`: bid 49.98, ask 50.00. Step 2d fills at 50.00 with `f = x`, so `S = 49.92` and `T = 50.08`.
+- **Benign version**, `k = 2`: bid 49.99, ask 50.20. Step 2c finds `49.99` neither `≤ 49.92` nor `≥ 50.08`, so the position stays `OPEN`.
+- **Stop version**, `k = 2`: bid 49.90, ask 50.20. The position opened at `k = 1` is `OPEN` when `k = 2` is processed, and step 2c finds `49.90 ≤ 49.92`, so it **stops at 49.90**, all at the same `x`.
+
+Either way there is exactly one fill outcome (on `k = 1`).
 
 **A4. Stop and time exit at the same timestamp** (continuing A3).
 
@@ -802,11 +841,13 @@ Fictional symbols `FAKE` and `FAKF`. Unless stated, `EXEC_FEED = iex`, so `q_X =
 
 **A5. Two signals for one slot.** At `σ = 11:30:01.500` there are 4 records in `{OPEN, CLOSING, PENDING}`. `FAKE` and `FAKF` both score 0.58. At step 7, `FAKE` is first by name and admitted (5 records); at step 7.3 `FAKF` would make 6, so it is skipped.
 
-**A6. Unexecutable exit.**
+**A6. Imputed close valuation** (a state-transition example; see the last line for its sample status).
 
 - A `FAKE` position filled at 15:47:10.000 at 50.00 (`S = 49.90`). At 15:52:10.000, step 3a makes it `CLOSING` (time, `g = 15:52:10.000`); `q_X` was last updated at 15:52:03.000 (7 s old, not fresh), so there is no exit.
 - No valid update arrives before the close. At 15:55:00, step 3b: already `CLOSING`, so it keeps reason `time`.
-- At 16:00:00, step 3c: exit at the lowest valid bid with `t` in `[15:47:10, 16:00:00]`. Bids seen were 50.02, 49.97 and 50.01, so the exit is **49.97**, flagged unexecutable, with `h = g − f = 300 s`.
+- At 16:00:00, step 3c: the candidate set is the fill quote (bid 50.02) plus the valid updates after the fill (bids 49.97 and 50.01). The **imputed close valuation is 49.97**: flagged `imputed`, not a fill, with `h = g − f = 300 s`.
+- Costs (§4.3): with the exit-reference quote at bid 49.97 / ask 49.99, the exit spread part is `49.98 − 49.97 = 0.01`. The imputation gap is the mid of `q_X(16:00)` minus 49.98.
+- Sample status: `q_X(F)` is not fresh, so this session fails execution coverage (§1.7) and is excluded from the statistics. The example exercises the state transition only; the simulation still runs, because exclusions apply after simulation (§4.1).
 
 **A7. B2 exact duration** (matching A4, `h = 300 s`). Replicate 1's permutation offers:
 
