@@ -131,9 +131,14 @@ The alternative, the 11 decisions per symbol on 2026-11-16 after 15:38:25, would
 
 Support does not depend on any model's dispatch or answer: **an unsent, late, failed or invalid call is always model-local** (that model makes no trade; the case stays in support for everyone). If news entitlement is "no" in M0 (§6.2), condition (c) is dropped.
 
-**Outage (shadow only; §4.1 rule C8.5).** A case is an **outage** unless its persisted completion entry is readable and records a commit-return stamp before `σ_i` (§4.1 rule C8.5). Every simulation, readiness evaluation and the final run decides this from the persisted entry alone. A bot that was down at `κ_i` writes no record at all, so its cases are outages. An outage case is excluded for everyone, exactly like a case out of support. **Wherever this plan counts or trades cases "in support"** (§4.1 step 7, §5.3, §7.1, the 50% sample-day rule below, Appendix A10), it means in support at `κ_i` and not an outage.
+**Outage (shadow only; §4.1 rule C8.5).** A case is an **outage** unless the session's **sealed completion log** (below) contains a readable completion entry for it with a commit-return stamp before `σ_i` (§4.1 rule C8.5). Every simulation, readiness evaluation and the final run decides this from the sealed log alone. A bot that was down at `κ_i` writes no record at all, so its cases are outages. An outage case is excluded for everyone, exactly like a case out of support. **Wherever this plan counts or trades cases "in support"** (§4.1 step 7, §5.3, §7.1, the 50% sample-day rule below, Appendix A10), it means in support at `κ_i` and not an outage.
 
-**Execution coverage (sample days).** Checked after the session's execution data is downloaded. For **each** of the 10 symbols:
+**Sealed completion log (shadow only).** Each session's completion log is sealed once. The after-close job seals it after the session's close and **before** that session's execution-data download starts. It writes the log's content hash into the session's coverage record.
+- Every readiness evaluation and the final run read only the sealed log, identified by that hash. An entry not in the sealed log, including one written after the seal, does not exist for any evaluation.
+- The download does not start until the seal exists. A seal that fails is retried under the same schedule as an incomplete download (§7.6 rule 3).
+- A session whose log cannot be sealed within that schedule, or whose sealed log does not match the recorded hash when an evaluation reads it, fails execution coverage and is excluded, exactly like an incomplete-download session.
+
+**Execution coverage (sample days).** Checked after the session's execution data is downloaded. It requires the sealed completion log above. For **each** of the 10 symbols: For **each** of the 10 symbols:
 
 - every page returned HTTP 200 (as in the probe);
 - `q_X(τ_i)` is fresh for at least 95% of the session's eligible `τ_i`;
@@ -477,6 +482,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
     - the snapshot is computed and the call dispatched at `κ`, the response (sent 10:15:00.520, received 10:15:01.000) is eligible and its decision recorded, but the record's commit returns at 10:15:01.501 (`≥ σ`): at `σ` the case becomes an **outage**, so there is no submission for any strategy, B3 and B4 included;
     - the commit returns at 10:15:01.499 (stamp before `σ`), and its completion entry is written at 10:15:01.700 (after `σ`) and persisted: **not an outage**. The simulation reads the stamp 10:15:01.499 from the entry, the case stays in support, and the eligible decision trades at `σ` as usual;
     - the commit returns at 10:15:01.499 (stamp before `σ`), but the completion entry is lost (never persisted, or unreadable): **outage**. The simulation decides from the persisted entry alone, so no strategy submits at `σ`, even though the recorder logged an in-time commit;
+    - the commit returns at 10:15:01.499, but its completion entry reaches the log only after the after-close job sealed it (for example, flushed during the next morning's start): **outage**. The entry is not in the sealed log, so it does not exist for any readiness evaluation or the final run. Both read the sealed log by its recorded hash, both ignore the entry, and both count the case as an outage. A session at 1,744 supported cases stays at 1,744 and is not a sample day, however late the evaluation runs;
     - variant of the first bullet with an identity mismatch: ineligible, so the freeze is deferred to the next scheduled eligible `κ` strictly after 10:15:00.400. That is 10:15:00.500, applied in step 1 before that timestamp's step 6, so model 1 is not dispatched for the 10:15 case.
 
 **Clarifications (version 1.1, normative: C1–C8).** Each rule below closes one implementation choice. They are part of this procedure.
@@ -532,7 +538,7 @@ Every call logs the time, symbol, features, request hash, model ID, returned `mo
   5. **Support time and write outage (§1.7):**
      - **At `κ_i`:** step 6 computes the snapshot (features, `Q_i`, flags) from data received by `κ_i`, and decides support then, once. Dispatch uses that snapshot and does not wait for the record to be written.
      - **The stamp:** when the shadow-log commit of the snapshot record returns, the bot takes a stamp from its monotonic clock, on the bot-clock timeline of §0. It appends the stamp to the log as a separate **completion entry**, which may be written after `σ_i`. A start-of-write time counts for nothing.
-     - **What decides an outage: the persisted completion entry alone.** Shadow sessions submit nothing live, so outage status matters only in simulation. Every simulation, readiness evaluation and the final run decides it from the persisted entry. The case is **not** an outage if and only if the entry exists, is readable, and its stamp is `< σ_i`. A missing or unreadable entry, or a stamp `≥ σ_i`, means an outage, even if the commit in fact returned in time.
+     - **What decides an outage: the sealed completion log alone.** Shadow sessions submit nothing live, so outage status matters only in simulation. Every simulation, readiness evaluation and the final run decides it from the session's sealed completion log (§1.7), identified by the hash in the session's coverage record. An entry written after the seal does not exist for any evaluation. The case is **not** an outage if and only if the entry exists, is readable, and its stamp is `< σ_i`. An entry missing from the sealed log, an unreadable entry, or a stamp `≥ σ_i` means an outage, even if the commit in fact returned in time. If the sealed log cannot be produced or does not match its hash, the whole session is excluded (§1.7).
      - **The recorder's in-process view at `σ_i` is for logging only.** It never decides whether a case counts.
      - **Effect:** an outage case is excluded for everyone. It gets no submissions in step 7, is no B2 candidate and does not count as in support in §1.7 or §7. Model decisions recorded for it are kept as telemetry only.
      - In replay (§1.5 sensitivity) there is no record and no outage.
@@ -697,7 +703,7 @@ The manifest is append-only. Each part is hashed. M1 and M2 each record only M0'
 | **M1** B4-news | per model: training-headline judgments hash, B4-news-m fit, threshold and comparator, **or a terminal "not computable (reason)" record**; records the hash of M0 only | the run | M1 is **sealed** at the earliest of: (a) all four entries are fits or terminal records; (b) the **calendar close** of `D60` (16:00 ET, or 13:00 on a half session), at which each missing entry becomes "not computable (not fitted by the deadline)"; (c) M0, if news entitlement is `no`, when all four are terminal at once. Rule (b) depends only on the calendar. It needs no readiness evaluation, download or M2, so it applies even when an earlier `S*` already fixed the sample. Once sealed, M1 never changes. |
 | **M2** fee lock | CAT per-share rate; records the hash of M0 only | **any readiness evaluation** (§7.6) | Readiness evaluations do not run; they queue in session order (§7.6). The run cannot happen. M2 never waits on M1. |
 
-**Dependency order (acyclic):** `M0 → M2 → readiness evaluations (in session order) → S*`. M1 depends only on M0 and is sealed by its own rule; nothing that seals M1 waits on M1, M2 or any evaluation. The run needs all four: M0, M2, `S*` and a sealed M1.
+**Dependency order (acyclic):** `M0 → M2 → readiness evaluations (in session order) → S*`. M1 depends only on M0 and is sealed by its own rule; nothing that seals M1 waits on M1, M2 or any evaluation. The run needs all four: M0, M2, `S*` and a sealed M1. Readiness evaluations and the run read each shadow session's sealed completion log by the hash in its coverage record (§1.7, §7.6), never a later version of the log.
 
 **Expected order of work** (an example schedule; the dependency order above governs):
 
@@ -758,9 +764,9 @@ For decision strategy `Z` and baseline `Y`, over the sample days `d = 1…n_D` o
 
 1. M2 exists. This fixes the fee schedule, so the daily-loss check, and therefore which trades happen, is the same in every evaluation.
 2. Evaluation `s_{k−1}` is done.
-3. If `s_k` was a shadow session, its execution download is **resolved**. A download is resolved when it is complete (every page HTTP 200), or when it has been retried once after the close of each of the next 5 regular sessions without completing. In that case `s_k` fails execution coverage and is excluded (§1.7).
+3. If `s_k` was a shadow session, its completion log is sealed and its execution download is **resolved** (§1.7). The seal comes first, and the download starts only after it. Both are resolved when they are complete (seal written with its hash in the coverage record; every page HTTP 200), or when they have been retried once after the close of each of the next 5 regular sessions without completing. In that case `s_k` fails execution coverage and is excluded (§1.7).
 
-Each evaluation runs the simulator from scratch over all sessions up to `s_k` and records counts only. Evaluations are therefore deterministic and repeatable however late they run. If M2 arrives late, the queued evaluations run in order.
+Each evaluation runs the simulator from scratch over all sessions up to `s_k` and records counts only. It reads each shadow session's outage status only from that session's sealed completion log, verified against the hash in its coverage record (§1.7). A hash mismatch excludes the session. The final run reads the same sealed logs under the same hashes. Evaluations are therefore deterministic and repeatable however late they run. If M2 arrives late, the queued evaluations run in order.
 
 **Statuses**, settled at each evaluation:
 
@@ -1019,5 +1025,8 @@ All are below 1,745, so the session is excluded for all strategies, does not cou
   After the fourth review (fail), the version also does the following:
   - (m) Checks sizes and volumes by value. They are parsed to Decimal and converted to `int` if they are a finite integer `≥ 0` (`125`, `125.0`, `1.25e2`). Any other value invalidates only that record; the run does not stop.
   - (n) Decides outage status in every simulation, readiness evaluation and the final run from the persisted completion entry alone (`stamp < σ_i`). A missing or unreadable entry means an outage, and the recorder's in-process view is for logging only. Fixture 32 adds the lost-entry case.
+
+  After the fifth review (fail), the version also does the following:
+  - (o) Seals each session's completion log once, after the close and before the execution download, with its content hash in the session's coverage record (§1.7, §7.6, §6.2, C8.5). Readiness evaluations and the final run read only the sealed log by that hash, so an entry written after the seal does not exist for them. A session whose log cannot be sealed, or whose hash does not match, is excluded like an incomplete download. Fixture 32 adds the after-seal case.
 
   §12 now follows D-0024: a new version is merged by its assignee after CI and an independent review pass, and that merge commit is its pre-registration; the fresh-data rule for changes made after any result has been seen is unchanged. No founder-set value changed. **No evaluation-window data, evaluation-window shadow snapshot (the T-0004 smoke runs used only pre-window dates), model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.

@@ -96,6 +96,15 @@ Rule per item:
    - §1.6, §1.7, step 1.1(a), step 6 and C8.5 match.
    - Fixture 32 now has three commit cases: stamp after `σ` is an outage; stamp before `σ` with the entry persisted after `σ` is not; stamp before `σ` with the entry lost is an outage.
 
+
+### Round 6 (after the fifth review failed)
+
+1. **Sealed completion log:** each shadow session's completion log is sealed once, by the after-close job, after the close and before the execution download starts. The log's content hash goes into the session's coverage record.
+   - Readiness evaluations and the final run read only the sealed log, verified against that hash. An entry written after the seal does not exist for any evaluation.
+   - A seal that fails is retried on the download's schedule (once after each of the next 5 closes). A session that is still unsealed, or whose hash mismatches, is excluded like an incomplete download.
+   - §1.7, §6.2 (dependency order), §7.6 (rule 3 and the evaluation paragraph) and C8.5 match.
+   - Fixture 32 adds the after-seal case: an entry flushed after the seal is ignored by both readiness and the run, so the case is an outage and a session at 1,744 supported cases stays at 1,744.
+
 ## Acceptance criteria
 
 1. **One rule per item, other sections consistent.** Met: C1–C8 (C8 covers the ten T-0004 rows added by the executive in round 2). I grepped for every other statement of the same rule ("next snapshot", "any exit", "float64", replicate seeding) and pointed it at the rule: §0, §3.4 mismatch timing, the §4.1 freeze rule, step 1, step 3c, step 4, "Settled by this procedure", §1.5, §5.1, §5.3 and §6.1.
