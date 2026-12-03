@@ -1,38 +1,39 @@
 # Executive handoff
 
-Last updated: 2026-12-02 (end of bootstrap).
+Last updated: 2026-12-02 (INIT-001 started).
 
 ## Current focus
 
 INIT-001: test whether decision models have any edge on recorded data, before any paper orders.
 
-## Done during bootstrap
+## State
 
-- Founder decisions D-0001 to D-0019 recorded in `docs/decisions/`; open questions in `OPEN.md`.
-- Factory files adapted: agents, `/resume`, skill `work-contract`, `work-check`, `ci-local`, CI workflow, `CODEOWNERS`.
-- GitHub App `trade-bot-5000-agents` created and installed on this repository only. The live check passed except for the two checks that need a non-empty repository; re-run `scripts/agent-identity.live-check Danwakeem/spectral-plane` after the first push.
-- The setup tunnel was deleted.
-- The bot pushed the first commit to `main` at the founder's request, before branch protection existed (D-0015).
+- Bootstrap is complete. Branch protection on `main` is active (PR, required checks, linear history, no force pushes or deletions); CI on `main` is green.
+- This Mac has the bot's GitHub App credentials (its own key), `shellcheck` and `uv`. `scripts/doctor` passes with warnings only (`opentunnel`, `bot.env`). The live identity check passed 7/7 on 2026-12-02.
+- A leftover launchd job that restarted the OpenCode server every 10 seconds was removed (see Lessons in `work/LOG.md`).
 
 ## In-flight work
 
-None. No task contracts exist yet.
+| Task | Assignee | Worktree / branch | Reviewer | State |
+| --- | --- | --- | --- | --- |
+| T-0001 Write the pre-registered edge-test plan | architect | `.worktrees/T-0001` / `t-0001-edge-test-plan` | founder | in progress |
+| T-0002 Build the offline replay harness on fixtures and fakes | worker | `.worktrees/T-0002` / `t-0002-offline-harness` | founder | in progress |
+
+Both are founder-merged (D-0015): T-0001 proposes founder-reserved values; T-0002 handles the OpenRouter key and may change `.github/workflows`.
 
 ## Pending founder actions
 
-1. Branch protection ruleset on `main`, as given in the bootstrap summary: PR required, Code Owners review, required check `work-check (ubuntu-latest)`, linear history, no force pushes or deletions, only Repository admin may bypass and only for PRs, and the App is never a bypass actor.
-2. Keys in `~/.config/trade-bot-5000/bot.env` (Alpaca paper, OpenRouter with a $15 monthly limit). On another machine, also a separate App private key in `~/.config/trade-bot-5000/github-app.pem` and a copy of `github-app.json`.
+- `bot.env` in `~/.config/trade-bot-5000/` (Alpaca paper, OpenRouter with the $15 monthly limit) before any recording or model calls.
 
 ## Pending founder decisions
 
-From `docs/decisions/OPEN.md`, the one that matters next: stop-loss and take-profit distances (T-0001 proposes them; the founder approves before the test runs).
+- From T-0001 (when it reports): stop-loss and take-profit distances, the threshold method, and a replacement for the free model if its cap is too low. Record the approval as a new decision.
 
 ## Next actions
 
-1. After the push, re-run the live check and confirm the first CI run is green.
-2. Ask the founder to approve, then contract:
-   - **T-0001 (architect):** pre-registered edge-test plan. Features, question wording, trade rules, cost model, the four baselines including a fitted statistical model, threshold method, statistic, multiple-comparison correction, sample size, and the news arrival-time rule. Propose stop-loss and take-profit distances. Verify: whether paper accounts still apply the pattern-day-trader rule; whether the free plan includes news, and headline volume; the free model's daily cap.
-   - **T-0002 (worker):** offline harness on fixtures and fakes. Python/uv skeleton, bar and news recorder, replay engine with a fake broker, fail-closed OpenRouter decision client that logs the served model version, DuckDB decision log. No keys.
+1. When an assignee reports a PR, send it to `reviewer` in the same worktree; relay the verdict; then hand the PR to the founder to merge.
+2. After T-0001 merges: record the founder's approvals as a decision; contract a follow-up aligning T-0002's features, question and fill rules with the plan.
+3. Then: the data recorder (bars, quotes, news with arrival time) as a founder-run task, and shadow mode (D-0017).
 
 ## Working from more than one machine
 
