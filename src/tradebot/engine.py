@@ -1,5 +1,9 @@
 """One engine for backtest, replay and (later) paper trading (D-0010).
 
+This is still T-0002's harness: its fills come from `broker.py`, which is not part of the
+pre-registered plan (§4.5), so its trades must never be used in any evaluation. The
+plan's event procedure is `simulator.py`; wiring recorded data into it is a later task.
+
 For every symbol and bar close it writes exactly one decision row. A model suggests;
 this code decides (D-0006), and every doubt ends in "no trade".
 

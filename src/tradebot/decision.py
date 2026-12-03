@@ -51,11 +51,11 @@ KEY_ENV = "OPENROUTER_API_KEY"
 TIMEOUT_MS = 1000  # D-0003
 MAX_BODY = 65_536
 
-PINNED_MODELS = (  # D-0004; changing the panel is a founder decision
+PINNED_MODELS = (  # D-0004, D-0021, in panel order; changing the panel is a founder decision
     "typesafe/jev-1.14",
     "cloudflare/clef-flash",
     "liquid/d1.2",
-    "perplexity/pplx-decider-v1.2",  # D-0021
+    "perplexity/pplx-decider-v1.2",
 )
 
 log = logging.getLogger(__name__)

@@ -1,6 +1,6 @@
 # D-0008 OpenRouter key capped at $15 per month
 
-Status: decided by the founder, 2026-12-02
+Status: decided by the founder, 2026-12-02; amount raised to $20 by D-0027
 
 ## Decision
 
