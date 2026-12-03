@@ -66,7 +66,7 @@ decisions: [D-0001, D-0006]
 `reviewer` values:
 
 - `reviewer`: the reviewer agent verifies; the assignee merges after a passing verdict.
-- `founder`: the reviewer agent still verifies, and the founder merges. Required for anything D-0015 reserves for the founder: order placement, broker or endpoint configuration, risk limits, the kill switch, keys, the tunnel or dashboard login, governance files and decisions.
+- `founder`: no longer used (D-0024); existing contracts with it are treated as `reviewer`. Every PR is merged by its assignee once CI is green and the verdict passes.
 - `none`: only for non-novel, deterministic changes.
 
 ## result.md template

@@ -1,6 +1,6 @@
 # D-0015 Agents merge, except risk-sensitive PRs
 
-Status: decided by the founder, 2026-12-02
+Status: decided by the founder, 2026-12-02; founder-merge rule superseded by D-0024
 
 ## Decision
 

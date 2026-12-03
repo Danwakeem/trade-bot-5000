@@ -1,6 +1,6 @@
 # D-0006 Conservative risk limits, kill switch, fail closed
 
-Status: decided by the founder, 2026-12-02
+Status: decided by the founder, 2026-12-02; merge clause superseded by D-0024
 
 Ordinary code enforces these, whatever a model says. Changing a limit is a founder decision, and PRs that touch them are merged by the founder (D-0015).
 

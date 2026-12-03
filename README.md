@@ -69,7 +69,7 @@ The code is written by a small factory of AI agents in [OpenCode](https://openco
 - **worker** implements one task per branch and PR;
 - **reviewer**, from a different model family, verifies each PR independently.
 
-Agents act on GitHub as `trade-bot-5000-agents[bot]`. Nobody pushes to `main`; PRs touching orders, risk limits, keys, the tunnel or governance are merged by the founder. See [`work/README.md`](work/README.md).
+Agents act on GitHub as `trade-bot-5000-agents[bot]`. Nobody pushes to `main`; agents merge every PR once CI is green and the independent reviewer passes it (D-0024). See [`work/README.md`](work/README.md).
 
 Start a session with `/resume`.
 

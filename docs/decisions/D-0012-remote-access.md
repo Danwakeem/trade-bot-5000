@@ -1,6 +1,6 @@
 # D-0012 OpenTunnel started by the founder, app password, read-only plus HALT
 
-Status: decided by the founder, 2026-12-02
+Status: decided by the founder, 2026-12-02; merge clause superseded by D-0024
 
 ## Decision
 
