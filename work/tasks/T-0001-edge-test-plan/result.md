@@ -5,25 +5,41 @@ author: architect
 
 ## Summary
 
-Wrote the pre-registered net-edge test plan, `docs/research/edge-test-plan.md` (version 1). In short:
+`docs/research/edge-test-plan.md` (version 1, revision 2) is the pre-registered plan for the net-edge test. Revision 2 fixes all eight blocking issues in the review and adds an invented worked ledger (Appendix A). The main changes:
 
-- **Features** from IEX bars and quotes in every period (training, calibration, replay, shadow), so history and live match. **Outcomes** (fills, exits) are simulated from SIP 1-minute bars. **Costs** use the IEX spread, which is never narrower than the national spread, so costs are overstated rather than understated.
-- **Trades:** marketable limit buy at the IEX ask, 2% of a fixed $100,000, symmetric stop and target at 1.5 times the trailing 5-minute volatility (with floors), 5-minute time exit, stop assumed first when both are hit in one bar, all D-0006 limits enforced per strategy.
-- **Thresholds:** each strategy trades its top 1% of scores. The cut-off is set on 21 pre-window calibration days without looking at outcomes, so contaminated pre-window data cannot leak returns into the test.
-- **Baselines:** B1 buy-and-hold matched to the same exposure; B2 random entries averaged over 1,000 draws; B3 a 15-minute momentum z-score; B4 multinomial logistic regression trained on 2025-10-01 to 2026-10-15, with a fixed `C` grid and forward-chaining validation, with and without each model's news judgments.
-- **Statistic:** mean daily net P&L difference, paired day-level bootstrap (10,000 draws), one-sided. 32 primary comparisons (4 models × 2 news variants × 4 baselines), reported uncorrected and Holm-corrected.
-- **Timeline and cost:** about 23 qualifying trades per strategy per day (assumed), so the earliest run is after the close on **2026-12-14** if a 20-trading-day minimum is approved. One-time OpenRouter work costs about **$9.00** and shadow mode about **$7.01** per month, which puts December $0.01 over the $15 cap unless one item moves to January.
-- **Blocking finding:** the free panel model's cap (1,000 requests per day at most, verified) covers about 29% of one day's bars. The plan cannot run with it. A replacement is proposed below.
+- **Window start:** the window starts at the first session opening after the newest model's `created` timestamp. `liquid/d1.2` was created 2026-11-16 15:38:25 ET, so the first evaluable bar is **2026-11-17, 10:00 bar, decision 10:01:00 ET**.
+- **News:** news variants are scored **only on shadow sessions**, where receipt times are recorded. Historical arrival heuristics touch only calibration and B4-news training, never evaluation outcomes.
+- **Event clock:** orders are submitted at bar close + 1.5 s, fills happen only on quotes in force from then on, and the simulation runs on quotes, not bars. There is a fixed order for events at the same timestamp, rules for missing and invalid quotes, a pinned provider with an identity-freeze rule, and a common-support definition that keeps comparisons paired.
+- **B2:** matches the model's completed trade count and each trade's duration exactly.
+- **Statistics:** closed rules for missing p-values (set to 1), when the test runs, and the deadline. The minimum detectable effect is recomputed for the paired-day test (illustrative).
+- **Corrected numbers:** the bracket now ends about 73% of trades at the time exit (not 87%). December cost is **$13.30**, or $11.43 if one batch moves to January. Revision 1's design with half days counted gives $14.67, matching the reviewer.
+- **Execution feed:** the execution and cost feed (`EXEC_FEED`: SIP or IEX quotes) is a founder choice that must be settled **before merge**.
 
-Confidence: high that the plan is complete and free of look-ahead by construction. Medium on the volume and cost estimates, which rest on stated assumptions (600 tokens per call, 200 headlines per day, 30% news bars, 30% of signals blocked). Low on how realistic the IEX-spread cost model is: it may overstate costs enough to hide a small edge (see Limitations).
+The free panel model still cannot run the plan (verified cap of 1,000 a day at most, against 3,490 needed). A replacement is proposed.
+
+Confidence: high that the rules are now complete and closed (every case has a defined outcome). Medium on the volume, timeline and cost estimates, which rest on stated assumptions. Low on how realistic either execution feed is until the founder's quote probe has run.
 
 ## Acceptance criteria
 
-1. **Plan covers every Scope item, precisely enough for two implementers to agree.** Met. Features and lookbacks: plan §2. News features and arrival rule: §2.1. Decisions API requests and untrusted-text marking: §3. Entry, size, stop and target with reasoning, time exit, bar fills including the same-bar case, D-0006: §4. Costs with fee sources: §4.5. Baselines with B4's data, features and hyperparameter procedure: §5.2. Threshold method, held-out data and contamination: §6. Qualifying trade, statistic, bootstrap, correction, comparison count: §7. Volume, timeline and cost: §8. Outputs, including "no edge": §10. Parameters left open are marked **[founder choice]** and listed under Proposals; each has a stated default, so nothing is left for an implementer to choose.
-2. **Every external fact has a URL and check date or is marked unverified with what would settle it.** Met. Plan §11 (items 1–10) and §4.5. Unverified: PDT on paper, news on the Basic plan, headlines per symbol, delivery delay, the SIP-quote doc conflict, the CAT fee rate, and the terms for publishing aggregates. Each names what settles it.
-3. **Consistent with the quoted decisions; gaps listed as proposals.** Met. Every place where a decision is silent or the plan interprets one is listed below.
-4. **No evaluation-window data or results.** Met. No market data was downloaded or viewed. The only data fetched was OpenRouter's public model list (model metadata, no prices or news) and public documentation pages.
-5. **result.md lists founder decisions with recommendation and tradeoff.** Met. See Proposals.
+1. **Plan covers every Scope item, specific enough for independent implementers.** Met.
+   - Features and lookbacks: §2.
+   - News arrival rule: §2.1–2.2.
+   - Requests and untrusted-text marking: §3.1–3.2.
+   - Answer validation and identity: §3.3–3.4.
+   - Trade rules, event order and D-0006: §4.1–4.4.
+   - Costs: §4.5.
+   - Baselines: §5.
+   - Thresholds and contamination: §6.
+   - Qualifying trade, statistic, bootstrap, correction, comparison count and stopping: §7.
+   - Volume, timeline and cost: §8.
+   - Outputs and the "not shown" outcome: §10.
+   - A hand-checkable example: Appendix A.
+
+   Deviation from the contract's wording: fills are simulated from **quotes**, not 1-minute bars. Bars cannot show whether a fill came after the order was submitted, or which of a stop and a target came first in the same minute. §4.3 explains why the same-bar case no longer arises, and §4.4 gives the order for same-timestamp events.
+2. **Every external fact sourced or marked unverified with what would settle it.** Met. Plan §11 and §4.5. Unverified items: PDT enforcement on paper, news entitlement, headline volume, delivery delay, the SIP-quote entitlement conflict, the CAT rate and publication permission. Each says what settles it and what the plan does meanwhile (gate, "not tested", or no effect).
+3. **Consistent with decisions; gaps as proposals.** Met. Every interpretation is marked **[founder choice]** in the plan and listed below.
+4. **No evaluation-window data.** Met. No market data was downloaded. The fetches were public documentation, the NYSE holiday page, and Alpaca's fee-schedule PDF, which could not be read as text and contains no market data.
+5. **Founder decisions with recommendation and tradeoff.** Met. See Proposals.
 6. **`scripts/work-check lint` and `scripts/ci-local` pass.** Met. See How to verify.
 
 ## How to verify
@@ -32,88 +48,118 @@ Confidence: high that the plan is complete and free of look-ahead by constructio
 cd .worktrees/T-0001
 scripts/work-check lint
 scripts/ci-local
-grep -n "founder choice" docs/research/edge-test-plan.md     # every open parameter
-grep -n -i "not verified\|unverified" docs/research/edge-test-plan.md
+grep -n "founder choice" docs/research/edge-test-plan.md
+grep -n -i "not verified\|gate" docs/research/edge-test-plan.md
 ```
 
-Recompute the cost table in plan §8.4 and the power numbers in §7.7 from the stated inputs. All arithmetic is written out.
+Recompute §8.4 (costs), §7.7 (power), §4.3 (the bracket series: `python3 -c` with the given sum gives 0.7328) and Appendix A by hand.
 
 ## Founder actions
 
-None of these is needed to merge the plan; they settle the unverified facts. No OpenRouter spend. Run each with your **paper** keys in the environment. Each prints only booleans or counts, never balances, prices or headline text. The dates queried are before the evaluation window.
+None of these is needed to merge, **except probe 4, which informs Proposal 1 (must be settled before merge)**. There is no OpenRouter spend. Use **paper** keys. Each command prints only status codes, counts or timings, never prices or headline text. All dates queried are before the window.
 
-1. **PDT fields gone on paper (fact 1):**
-   ```bash
-   curl -s -H "APCA-API-KEY-ID: $APCA_API_KEY_ID" -H "APCA-API-SECRET-KEY: $APCA_API_SECRET_KEY" \
-     https://paper-api.alpaca.markets/v2/account | jq '{pdt_field: has("pattern_day_trader"), daytrade_count_field: has("daytrade_count")}'
-   ```
-   Expected `false`, `false`.
-2. **Historical news on Basic, and headlines per symbol per day for October 2026 (facts 2, 3):**
+1. **News history on Basic, and judged pairs per symbol (plan §11 items 2–3).** Counts October 2026 (22 sessions) and fails loudly on a non-200 response:
    ```bash
    for s in SPY QQQ AAPL MSFT NVDA AMZN META GOOGL TSLA AMD; do
      n=0; tok=""
      while :; do
-       r=$(curl -s -H "APCA-API-KEY-ID: $APCA_API_KEY_ID" -H "APCA-API-SECRET-KEY: $APCA_API_SECRET_KEY" \
+       code=$(curl -s -o "${TMPDIR:-/tmp}"/tb5k-news.json -w '%{http_code}' -H "APCA-API-KEY-ID: $APCA_API_KEY_ID" -H "APCA-API-SECRET-KEY: $APCA_API_SECRET_KEY" \
          "https://data.alpaca.markets/v1beta1/news?symbols=$s&start=2026-10-01T00:00:00Z&end=2026-11-01T00:00:00Z&limit=50${tok:+&page_token=$tok}")
-       c=$(echo "$r" | jq '.news | length // 0'); n=$((n + c))
-       tok=$(echo "$r" | jq -r '.next_page_token // empty'); [ -z "$tok" ] && break
+       [ "$code" = 200 ] || { echo "$s HTTP $code"; break; }
+       n=$((n + $(jq '.news | length' "${TMPDIR:-/tmp}"/tb5k-news.json)))
+       tok=$(jq -r '.next_page_token // empty' "${TMPDIR:-/tmp}"/tb5k-news.json); [ -z "$tok" ] && break
      done
-     echo "$s $n headlines in Oct 2026 ($(echo "$r" | jq -r '.message // "ok"'))"
-   done
+     echo "$s $n articles in Oct 2026"
+   done; rm -f "${TMPDIR:-/tmp}"/tb5k-news.json
    ```
-   October 2026 had 22 trading days; divide by 22 (or by 31 calendar days) for a daily rate.
-3. **Real-time news on Basic (fact 2).** Run outside market hours; prints only message types:
+   HTTP 200 with counts above 0 settles historical access. Per-symbol counts divided by 22 estimate pairs per session. The plan assumes 200 in total.
+2. **Real-time news on Basic (§11 item 2).** Run **during a regular session** for 5 minutes. It prints only message types and counts:
    ```bash
-   (sleep 1; echo '{"action":"auth","key":"'"$APCA_API_KEY_ID"'","secret":"'"$APCA_API_SECRET_KEY"'"}'; sleep 2; echo '{"action":"subscribe","news":["AAPL"]}'; sleep 3) \
-     | websocat wss://stream.data.alpaca.markets/v1beta1/news | jq -c '.[] | {T, msg, code}'
+   (sleep 1; echo '{"action":"auth","key":"'"$APCA_API_KEY_ID"'","secret":"'"$APCA_API_SECRET_KEY"'"}'; sleep 2; echo '{"action":"subscribe","news":["*"]}'; sleep 300) \
+     | websocat wss://stream.data.alpaca.markets/v1beta1/news | jq -r '.[] | .T' | sort | uniq -c
    ```
-   Expected a `"T":"subscription"` line. An `"T":"error"` line with a code means news is not included in the plan.
-4. **Historical quotes on Basic (fact 5):**
+   Entitled means one `success` per connection and authentication, one `subscription`, and at least one `n`. An `error` line means not entitled, or a malformed request; rerun once before concluding.
+3. **Pattern-day-trader rule on paper (§11 item 1).** No probe can prove enforcement is gone. Ask Alpaca support in writing. This does not affect the test.
+4. **Historical quotes on Basic: entitlement and volume (§11 item 5; feeds Proposal 1).** Downloads one full pre-window session of AAPL quotes for each feed, keeping only counts:
    ```bash
    for feed in iex sip; do
-     curl -s -H "APCA-API-KEY-ID: $APCA_API_KEY_ID" -H "APCA-API-SECRET-KEY: $APCA_API_SECRET_KEY" \
-       "https://data.alpaca.markets/v2/stocks/AAPL/quotes?feed=$feed&start=2026-10-15T14:00:00Z&end=2026-10-15T14:00:10Z&limit=100" \
-       | jq --arg f "$feed" '{feed: $f, quotes: (.quotes | length // 0), message}'
-   done
+     start=$(date +%s); n=0; pages=0; tok=""; code=200
+     while :; do
+       code=$(curl -s -o "${TMPDIR:-/tmp}"/tb5k-q.json -w '%{http_code}' -H "APCA-API-KEY-ID: $APCA_API_KEY_ID" -H "APCA-API-SECRET-KEY: $APCA_API_SECRET_KEY" \
+         "https://data.alpaca.markets/v2/stocks/AAPL/quotes?feed=$feed&start=2026-10-15T13:30:00Z&end=2026-10-15T20:00:00Z&limit=10000${tok:+&page_token=$tok}")
+       [ "$code" = 200 ] || break
+       pages=$((pages + 1)); n=$((n + $(jq '.quotes | length' "${TMPDIR:-/tmp}"/tb5k-q.json)))
+       tok=$(jq -r '.next_page_token // empty' "${TMPDIR:-/tmp}"/tb5k-q.json); [ -z "$tok" ] && break
+       sleep 0.3
+     done
+     echo "$feed HTTP $code quotes=$n pages=$pages seconds=$(( $(date +%s) - start ))"
+   done; rm -f "${TMPDIR:-/tmp}"/tb5k-q.json
    ```
-   The plan needs `iex` > 0; `sip` > 0 would allow a cost sensitivity run on national quotes.
-5. **Free-model tier (fact 6), free of charge:**
-   ```bash
-   curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $OPENROUTER_API_KEY" | jq '.data.free_model_daily_requests.limit'
-   ```
-   50 or 1000. Either way the free model cannot cover the plan (3,490 calls per day).
-6. **Publishing aggregates (fact 7):** ask Alpaca support in writing: "May I publish aggregate statistics from a personal paper-trading research project (mean profit per trade in basis points, trade counts, p-values), with no prices, quotes, timestamps or headlines?" Record the answer in `docs/decisions/` or `OPEN.md`.
-7. **CAT fee rate:** read Alpaca's current fee schedule at https://alpaca.markets/disclosures and record the per-share CAT rate.
+   `sip` with HTTP 200 and a full count makes `EXEC_FEED = sip` possible. Its pages and seconds, scaled by 10 symbols and about 60 window sessions, show the download burden.
+5. **Free-model tier:** `curl -s https://openrouter.ai/api/v1/key -H "Authorization: Bearer $OPENROUTER_API_KEY" | jq '.data.free_model_daily_requests.limit'`. It is free and settles 50 vs 1,000; neither is enough (Proposal 3).
+6. **CAT fee rate (run gate):** read the equity CAT rate in https://files.alpaca.markets/disclosures/library/BrokFeeSched.pdf and record it.
+7. **Publishing permission (gate for committing results):** ask Alpaca in writing: "May I publish aggregate statistics from a personal paper-trading research project (mean profit per trade in basis points, trade counts, p-values), with no prices, quotes, timestamps or headlines?" Record the answer.
 
 ## Limitations and follow-ups
 
-- **The IEX spread may overstate costs.** IEX quotes are never tighter than the national best quotes and can be much wider when IEX is thinly quoted. That is conservative, but it could hide a small real edge. If fact 5 shows historical SIP quotes are available, a v2 plan could use national quotes for costs. The founder should decide this before merge, not after results.
-- **Bar-level fills are approximate:** the same-bar stop/target case, gaps and partial fills are resolved pessimistically or ignored. Paper fills would differ (D-0001 already notes paper ignores slippage).
-- **B4-news is trained on judgments of pre-window headlines that the models may already "know"**, which tends to favor the decision models in the news comparison (plan §9). The no-news comparison is unaffected.
-- The trades-per-day, token and headline estimates are assumptions. T-0002 should log the real values from the calibration run so the founder can check the budget before the replay.
-- **Power:** 300 trades detect roughly 3.6 bps per trade uncorrected and 5.5 bps corrected (plan §7.7). Smaller real edges will read as "no edge".
-- **Contract scope wording:** the contract asks for the "threshold method" as a proposal; the plan also fixes `q = 1%` and the calibration dates, which the founder may want to change.
-- T-0002 (harness) must adopt §2–§5 definitions, as the contract notes.
+- Replay uses Alpaca's final historical bars, while shadow uses bars as first received, so late corrections can make them differ (§1.6). Replay and shadow results are reported separately.
+- The `model` and `provider` strings are not documented as immutable build fingerprints. A silent change that keeps the same strings cannot be detected (§3.4).
+- B4-news is trained on judgments of headlines from before the models' release, and the models may "know" how those turned out. This biases B4-news in an **unknown direction**.
+- Power (§7.7) is an illustration under stated assumptions. With 20 days, real edges below about 4 bps per trade uncorrected, or 6 bps corrected, will probably not be detected. Correlated days or higher variance make that worse.
+- Trade rates, tokens per call, headline volume and news-bar share are assumptions. The token gate (§8.4) stops spend if the first 1,000 calls show a higher burn.
+- The CAT rate could not be read from Alpaca's fee-schedule PDF; it is a run gate.
+- T-0002 (harness) must implement §1–§7 and test against Appendix A.
 
 ## Proposals
 
-Decisions the plan needs. Each has a default already written into the plan; merging the PR unchanged accepts all of them.
+Founder decisions, in priority order. **Must be settled before merge: 1.** The others have defaults written in the plan, and merging unchanged accepts them.
 
-1. **Stop-loss and take-profit distances** (OPEN.md). *Recommend* a symmetric bracket at `max(1.5 × trailing 5-minute volatility, 2 × spread, $0.02)`. *Tradeoff:* about 87% of trades end at the 5-minute time exit, so the test mostly measures the model's actual question, and the bracket only cuts tails. Tighter brackets (1.0×) cut more losses but make results depend on intrabar ordering, which 1-minute bars can't resolve. Wider ones offer little protection.
-2. **Threshold method** (OPEN.md). *Recommend* the fixed-rate quantile: each strategy trades its top `q = 1%` of scores, set on 2026-10-16 to 2026-11-13 using every third bar. *Tradeoff:* it never looks at outcomes, so it can't be overfitted or fooled by contaminated data, and all strategies trade about equally often. It does not choose the threshold that would have been most profitable. Higher `q` reaches 300 trades sooner but dilutes a weak signal. Lower `q` takes longer.
-3. **Replace the free model** (OPEN.md, D-0004). Verified cap: 50 or 1,000 requests per day; the plan needs 3,490 per day. *Recommend* `perplexity/pplx-decider-v1.2` (paid, $0.02 per million input tokens, released 2026-10-16, so the window still starts 2026-11-16), about $1.17 per month in shadow mode. *Tradeoff:* it is the previous Perplexity version, not the newest. *Alternative:* drop to three models, which saves money and loosens the correction (24 comparisons, smallest Holm threshold 0.0021). Keeping the free model on a subset of bars would break the "same cases" comparison.
-4. **Which result releases paper orders.** *Recommend* the Holm-corrected result over 32 comparisons. *Tradeoff:* uncorrected, with 8 model-variant tries, the chance that some strategy passes by luck is much higher than 5%. Corrected is stricter and needs a larger true edge (about 5.5 bps per trade instead of 3.6).
-5. **Run timing.** *Recommend* requiring at least 20 observed trading days as well as 300 trades, and running anyway at day 60 (about 2027-02-11), marking any strategy under 300 trades "not tested". *Tradeoff:* the day minimum can delay the run past the 300th trade, but a day-level bootstrap on 13 days is unreliable. The deadline stops the test waiting forever on a model that rarely trades.
-6. **December budget.** All one-time work plus December shadow is estimated at $15.01, against the $15 cap. *Recommend* running the B4-news training-headline judgments ($1.87) on or after 2027-01-01. *Tradeoff:* if the 20-day minimum is met by 2026-12-14, the run waits for that January batch, a delay of a few weeks. *Alternative:* a one-time December cap of $20, which keeps the earliest run date and has room for estimate error.
-7. **FINRA TAF during its pause** (2026-10-01 to 2026-12-31, rate $0). *Recommend* charging the regular $0.000195 per share anyway. *Tradeoff:* slightly understates the P&L actually achievable this quarter, but an edge that depends on a temporary fee holiday isn't one. Either way it is about 0.01 bps per trade.
-8. **CAT fee.** D-0001 says "regulatory fees on sells", but Alpaca charges the CAT fee on buys and sells. *Recommend* charging it on both sides once the rate is confirmed (founder action 7). *Tradeoff:* none of substance; it is tiny.
-9. **Historical news arrival delay of 120 s** after `updated_at`. *Recommend* as written. *Tradeoff:* too short a delay credits news too early (look-ahead); too long throws away real information. Shadow mode measures the true delay; the plan reports the gap but does not change.
-10. **Design choices that interpret decisions.** Confirm them by merging, or change them before merge:
-    - (a) IEX data for all features, including backtest periods (D-0010 allows historical bars; this uses IEX historical bars so history matches live);
-    - (b) the with-news model is called only on bars with a headline in the last 60 minutes and otherwise reuses the no-news answer (D-0018's "with and without news" holds; it halves cost);
-    - (c) buy-and-hold matched to each trade's dollars and minutes, intraday only, because D-0006 forbids overnight holding;
-    - (d) the random baseline averaged over 1,000 seeded draws;
-    - (e) fixed $100,000 equity reset daily;
-    - (f) no decisions in the first 30 minutes or the last 11 minutes before the close;
-    - (g) a build-string change freezes that model's count.
-11. **Publishing results** (D-0016). The plan commits only aggregates, but Alpaca's terms are restrictive and silent on derived statistics. *Recommend* asking Alpaca (founder action 6) before the first results PR, and keeping results in the gitignored `data/` directory until they answer. *Tradeoff:* it may delay publishing; it avoids a terms breach in a public repository.
+1. **Execution and cost feed (`EXEC_FEED`, plan §4.6). Must be settled before merge.**
+   - *Recommendation:* run founder probe 4 first. If historical SIP quotes download with HTTP 200 at a manageable volume, choose **`sip`**. Otherwise choose **`iex`** and accept its known bias.
+   - *Tradeoff:* `sip` simulates fills against the same national best quotes Alpaca's paper engine uses, so costs are realistic. But the free plan may not allow it, and the data is large. `iex` is certainly available and the same feed live decisions see. But IEX quotes are usually wider than the national ones, so it usually overstates costs, possibly enough to hide a small real edge, and that isn't guaranteed either way.
+   - *Other alternatives:* a fixed assumed spread per symbol, which is simple but made up; or pay for Algo Trader Plus, $99 a month, which is an OPEN.md spending decision.
+   - *Why before merge:* choosing it after seeing results would let the cost model be picked to get a pass.
+2. **Stop and target distances** (OPEN.md).
+   - *Recommendation:* symmetric, at `max(1.5 × trailing 5-minute volatility, 2 × spread, $0.02)`.
+   - *Tradeoff:* in an idealized random walk about 73% of trades end at the 5-minute time exit and 27% at the stop or target. So the test mostly measures the question the model was asked, while the bracket cuts tails. Tighter brackets protect more but turn the test into a test of bracket placement. Wider ones barely protect.
+3. **Replace the free model** (OPEN.md, D-0004). Verified cap: 50 or 1,000 requests a day, plus 20 a minute, against 3,490 price calls a day.
+   - *Recommendation:* `perplexity/pplx-decider-v1.2`, which is paid at $0.02 per million tokens (about $1.17 a month in shadow: `7.011 × 0.02/0.12`) and was released 2026-10-16, so the window start doesn't move.
+   - *Tradeoff:* it is the previous Perplexity version.
+   - *Alternative:* three models. That is cheaper, gives a smaller correction (24 comparisons), and leaves one fewer model to learn about.
+4. **Threshold method** (OPEN.md).
+   - *Recommendation:* each strategy trades its top `q = 1%` of scores, set on 2026-10-16 to 2026-11-13 (every third bar), with the frozen tie rule.
+   - *Tradeoff:* it never looks at returns, so it can't be overfitted or fooled by data the models saw in training. But it doesn't choose the most profitable threshold, and if a model's probabilities shift in the window, its real trade rate (and so cost and timeline) can be far from 1%. A higher `q` gets to 300 trades sooner but dilutes a weak signal.
+5. **Window start** (D-0017).
+   - *Recommendation:* the first session opening after the newest model's release, which makes 2026-11-17 the first day.
+   - *Tradeoff:* it loses the last 11 decision minutes of 2026-11-16. Including them would meet the strict rule too, but adds a one-hour day to a day-based test.
+6. **News scored on shadow sessions only** (D-0018).
+   - *Recommendation:* as written.
+   - *Tradeoff:* it is the only way to know when the bot would really have had a headline. It delays the earliest run from about 2026-12-15 to **2027-01-05**, because news variants need 20 shadow days. The alternative, assuming a delivery delay for historical news, risks crediting news before it arrived.
+7. **Which result releases paper orders.**
+   - *Recommendation:* the Holm-corrected result over 32 comparisons.
+   - *Tradeoff:* uncorrected, the chance that one of 8 strategies passes by luck is well above 5%. Corrected needs a larger real edge (illustratively 6.3 bps instead of 4.1 bps per trade).
+8. **Run timing.**
+   - *Recommendation:* at least 20 sample days in addition to 300 trades, with a deadline at session 60 (2027-02-12) that marks unfinished strategies "not tested".
+   - *Tradeoff:* the day minimum delays the run a little but keeps the day-level bootstrap meaningful. The deadline stops it waiting forever.
+9. **December budget.** The new estimate is $13.30 against $15.
+   - *Recommendation:* run the B4-news training-headline batch ($1.87) on 2027-01-01 to 2027-01-04, giving December $11.43 and January $8.22. It still finishes before the earliest run.
+   - *Tradeoff:* none for the timeline, and it leaves room for a 30% token overrun.
+   - *Alternative:* run everything in December, which leaves only $1.70 of headroom.
+10. **Fees.**
+    - *Recommendation:* charge the regular FINRA TAF during its Oct–Dec 2026 pause. It's conservative, about 0.04 bps per trade.
+    - *Recommendation:* charge the CAT fee on buys and sells. D-0001 says sells only, but Alpaca charges both. Hold the run until its rate is recorded.
+    - *Tradeoff:* both are tiny and slightly pessimistic.
+11. **Design interpretations.** Confirm by merging, or change before merge:
+    - (a) IEX for all features, including history (D-0010);
+    - (b) the with-news question is sent only on bars with news in the last 60 minutes, and otherwise the no-news answer is reused;
+    - (c) B1 is buy-and-hold at the same average exposure as the model, intraday only (D-0006);
+    - (d) B2 matches count and duration exactly, has no bracket, and is averaged over 1,000 replicates;
+    - (e) B1 and B2 skip the daily-loss halt, which would need about a 10% intraday fall and is reported;
+    - (f) B3 has no news variant (5.6);
+    - (g) fixed $100,000 equity, exposure measured at cost;
+    - (h) no decisions in the first 30 or last 11 minutes of a session (narrows D-0003's cadence);
+    - (i) the 120 s historical news delay, used for calibration and training only;
+    - (j) any identity change freezes the model.
+12. **Publishing** (D-0016).
+    - *Recommendation:* keep the report in gitignored `data/` until Alpaca gives written permission (founder action 7).
+    - *Tradeoff:* it delays public results but avoids a possible terms breach in a public repository.
