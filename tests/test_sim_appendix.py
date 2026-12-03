@@ -5,6 +5,7 @@ and says why; the passing test next to it shows what the procedure gives.
 """
 
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
 from sim_helpers import (
@@ -24,7 +25,7 @@ from sim_helpers import (
     tick,
 )
 
-from tradebot.costs import Costs
+from tradebot.costs import Costs, dec
 from tradebot.sessions import SEC
 from tradebot.simulator import CANCELLED, CLOSED, CLOSING, OPEN, PENDING, Case, Copy
 from tradebot.strategies import (
@@ -120,14 +121,13 @@ def test_a4_stop_and_time_exit_at_the_same_timestamp():
     assert (p.reason, p.exit_price, p.exit_time) == ("stop", 49.94, at("10:20:04"))
     assert p.duration == 300 * SEC
     account = result.accounts[(M1, name(), DAY)]
-    assert account.realized == pytest.approx(-3.12)
-    costs = Costs(cat_per_share=0.0)
-    assert 39 * 49.94 == pytest.approx(1947.66)
-    assert 1947.66 * 20.6e-6 == pytest.approx(0.04012, abs=5e-6)
-    assert 39 * 0.000195 == pytest.approx(0.00761, abs=5e-6)
-    assert account.fees == pytest.approx(costs.sell_fees(DAY, 39, 39 * 49.94))
-    assert account.fees == pytest.approx(0.04012 + 0.00761, abs=1e-5)
-    assert round(account.net_pnl(), 10) == -3.17
+    assert account.realized == Decimal("-3.12")
+    assert 39 * Decimal("49.94") == Decimal("1947.66")
+    sec, taf = Decimal("1947.66") * Decimal("20.6e-6"), 39 * Decimal("0.000195")
+    shown = [v.quantize(Decimal("0.00001"), ROUND_HALF_UP) for v in (sec, taf)]
+    assert shown == [Decimal("0.04012"), Decimal("0.00761")]
+    assert account.fees == sec + taf == Costs(0).sell_fees(DAY, 39, Decimal("1947.66"))
+    assert account.net_pnl() == Decimal("-3.17")
 
 
 # --- A5 ---------------------------------------------------------------------------------
@@ -160,6 +160,7 @@ def a6(fill_quote):
 
 
 def test_a6_imputed_close_valuation():
+    # PLAN APPENDIX ERRATUM (A6): the values here are the §4.1-correct ones.
     # The appendix's fill quote (bid 50.02) cannot have an ask of 50.00; use bid 49.98.
     sim, ticks = a6(tick("15:47:10", 49.98, 50.00))
     p = one(sim.run(until=at("15:52:10")))
@@ -171,11 +172,11 @@ def test_a6_imputed_close_valuation():
     assert (p.state, p.imputed, p.reason) == (CLOSED, True, "time")
     assert (p.exit_price, p.exit_time) == (49.97, at("16:00"))
     assert p.duration == 300 * SEC
-    assert p.exit_quote.mid == pytest.approx(49.98)
+    assert (p.exit_quote.bid, p.exit_quote.ask) == (49.97, 49.99)  # mid 49.98
     parts = p.cost_parts()
-    entry_part = p.entry - p.fill_quote.mid
-    assert parts["spread"] / p.shares - entry_part == pytest.approx(0.01)
-    assert parts["imputation_gap"] / p.shares == pytest.approx(p.close_quote.mid - 49.98)
+    entry_part = Decimal("50.00") - Decimal("49.99")  # entry less the fill quote's mid
+    assert parts["spread"] / p.shares - entry_part == Decimal("0.01")
+    assert parts["imputation_gap"] / p.shares == Decimal("50.02") - Decimal("49.98")
     assert not execution_coverage(SESSION, ["FAKE"], QuoteBook(ticks), {"FAKE": True})
 
 
@@ -222,7 +223,7 @@ def test_a7_b2_exact_duration():
     (accepted,) = b2_replicate([trade], [options], book, Offers(order))
     assert (accepted.entry, accepted.exit - accepted.entry) == (at("10:41:01.500"), 300 * SEC)
     assert (accepted.shares, accepted.ask, accepted.bid) == (39, 50.10, 50.06)
-    assert accepted.shares * (accepted.bid - accepted.ask) == pytest.approx(-1.56)
+    assert accepted.shares * (dec(accepted.bid) - dec(accepted.ask)) == Decimal("-1.56")
 
 
 # --- A8 ---------------------------------------------------------------------------------
@@ -240,10 +241,10 @@ def test_a8_loss_halt_with_a_stale_mark_at_a_boundary():
     # The position is 40 shares at 49.00 with S = 47.50; the earlier day is invented.
     sim.run(until=at("14:01:59"))
     account = sim.account(M1, name(), DAY)
-    account.realized, account.fees = -960.0, 0.40
+    account.realized, account.fees = Decimal("-960"), Decimal("0.40")
     (p,) = account.positions
     assert (p.shares, p.entry, p.stop, p.state) == (40, 49.00, 47.50, OPEN)
-    assert sim.day_pnl(account, at("14:02:00")) == pytest.approx(-1020.40)
+    assert sim.day_pnl(account, at("14:02:00")) == Decimal("-1020.40")
     sim.run(until=at("14:02:00"))
     assert account.halted
     assert (p.state, p.reason, p.g) == (CLOSING, "halt", at("14:02:00"))
@@ -297,6 +298,7 @@ def a10_in_support():
 
 
 def test_a10_excluded_session():
+    # PLAN APPENDIX ERRATUM (A10): 1,400 is the §4.1-correct count, not 1,340.
     supported, eligible = a10_in_support()
     assert eligible == 3490
     assert supported == 1400  # kappa 13:30:00.500 is the first after the outage

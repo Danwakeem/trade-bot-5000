@@ -23,13 +23,42 @@ Files:
   - `schedule.py`: §6.2 M1 sealing and §7.6 stopping, needed by fixtures 18–24
 - `decision.py`: only the `PINNED_MODELS` constant (D-0021)
 - `broker.py`, `engine.py`, `cli.py`: marked as not part of the plan (§4.5); `cli.py` prints one note
-- tests: `sim_helpers.py`, `test_sim_fixtures.py`, `test_sim_appendix.py`, `test_sim_properties.py`
+- tests: `sim_helpers.py`, `test_sim_fixtures.py`, `test_sim_appendix.py`, `test_sim_properties.py`,
+  `test_sim_boundaries.py`
 - `pyproject.toml`, `uv.lock`: `numpy>=2` (the plan names NumPy's generator)
 - `README.md`
 
+## Review round 1 (verdict: fail), four blockers fixed
+
+The defect class was loose numeric and ordering comparisons. `test_sim_boundaries.py` sweeps
+values at and around each threshold against oracles that don't share the implementation's
+arithmetic. Reintroducing each of the old behaviours (and dropping the `kappa <= sent` bound)
+makes it fail.
+
+1. **Pre-rounding.** Money is now `Decimal` (`costs.dec` takes a quoted float's shortest
+   form). `S`, `T` and a day's fees are rounded once, from exact values. `D`'s `sqrt(5)` term
+   uses 28-digit decimal arithmetic. Shares are an exact floor; exposure has no tolerance.
+2. **Halt boundary.** Halts exactly when day P&L `<= -1000`; the tolerance is gone.
+3. **Threshold near tie.** Shares are exact rationals and distances are compared without
+   logarithms (`|ln y| = ln(max(y, 1/y))`). `math.isclose` is gone. Non-finite scores are
+   rejected. Scores and theta stay float64, compared exactly.
+4. **Early responses.** A price answer is eligible only if its case has a snapshot record,
+   `kappa <= sent <= kappa + 100 ms`, `kappa < received <= sigma` and latency within
+   0-1,000 ms. A receipt at exactly `kappa` is ineligible, because step 1 precedes that
+   timestamp's dispatch (step 6). Ineligible answers stay in telemetry, and an ineligible
+   mismatch still schedules a deferred freeze. Headline calls need only their latency.
+
+Note: plan §0 says "arithmetic is float64". Features, scores and thresholds follow it. Money
+uses exact decimals, as the review required, so that cent rounding and limits are exact.
+
+**Open readings are now required parameters** (`OpenReadings`, no defaults): `exit_check`,
+`check_taus`, `deferred_freeze`, `imputed_sell_fees`. B2's `first_replicate` was already
+required. The tests use `account`, `all_bars`, `scheduled`, `True` (`sim_helpers.READINGS`);
+that is not a decision.
+
 ## Acceptance criteria
 
-1. **Tests and CI.** `uv run pytest`: `281 passed, 1 skipped, 2 xfailed`. `scripts/ci-local`
+1. **Tests and CI.** `uv run pytest`: `345 passed, 1 skipped, 2 xfailed`. `scripts/ci-local`
    passes locally; the GitHub check is on the PR.
 2. **Fixtures and examples. Met except as listed.**
    - Fixtures 1–24 are `test_fixture_NN_*`. Fixtures 12–14 test the `support.py` functions (plus
@@ -75,6 +104,9 @@ none
 - `support.snapshot_quote`, `decidable` and `news_covered` may duplicate logic in T-0004's
   runner. They should be reconciled after both merge.
 - A2 needs a test against T-0004's news features once merged.
+- Reviewer suggestion, not done: §1.5 replay runs only no-news strategies, but
+  `replay=True` with `model_copy` and a news threshold still runs the news strategy. Callers
+  must pass `None` for it until the replay path is wired.
 - §3.4 "mismatch before the first shadow snapshot means not tested" is left to the caller
   (pass `models={m: "not tested"}`); the simulator itself freezes at the mismatch.
 - §6.1's 1,000-valid-score minimum is not in `choose_threshold` (calibration, T-0005).
@@ -86,6 +118,9 @@ none
 ## Proposals
 
 ### Findings for the executive: the plan's numbers
+
+These are errors in the plan's appendix, for the architect task. The tests keep the
+§4.1-correct values, marked `PLAN APPENDIX ERRATUM`.
 
 - **A6** says a position filled at 50.00 has a fill quote with bid 50.02. The fill price is that
   quote's ask, so the quote is crossed, invalid by §0 and skipped by step 2a. Every other A6
@@ -102,15 +137,13 @@ The first needs a decision before the run; the code takes no default.
 - **B2 replicate numbering:** `default_rng(20261202 + r)` does not say whether `r` starts at 0
   or 1. `run_b2(first_replicate=...)` is required.
 
-The rest I had to read one way to implement the procedure. Please confirm or send back:
+The rest are required `OpenReadings` parameters, awaiting the executive's answers:
 
-- Step 4 "any exit happened at `x`": read as an exit of that account (strategy in that copy),
-  since accounts are independent. A broader reading could halt at different times.
-- Step 4 "`x` is some `τ_i`": every bar's `τ_i`, including after the last decision. A deferred
-  freeze's "first snapshot time `κ_j`": eligible bars only, where cases exist.
-- An imputed close valuation is charged sell fees like any other closed trade.
-- Cent rounding of `S`, `T` and daily fees first rounds to 1e-6 cent, so float64 noise cannot
-  move a cent. A tied threshold comparison uses `math.isclose`.
+- `exit_check`: step 4 "any exit happened at `x`": that account's own exit, or any exit.
+- `check_taus`: step 4 "`x` is some `τ_i`": every bar's `τ_i`, or eligible bars only.
+- `deferred_freeze`: "first snapshot time `κ_j`": the next eligible bar's, or the next one
+  with a written record.
+- `imputed_sell_fees`: whether an imputed close valuation is charged sell fees.
 
 ### Findings: the contract
 

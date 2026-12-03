@@ -7,24 +7,26 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from decimal import ROUND_FLOOR, Decimal
+from fractions import Fraction
 from typing import Protocol
 
 import numpy as np
 
-from tradebot.costs import Costs, ceil_cent
+from tradebot.costs import ZERO, Costs, ceil_cent, dec
 from tradebot.support import QuoteBook
 
 NO_NEWS, WITH_NEWS = "no_news", "news"  # price-call variants
 
-EQUITY = 100_000.0  # §0: per strategy, reset every session
-POSITION_CAP = 0.02 * EQUITY  # D-0006
+EQUITY = Decimal(100_000)  # §0: per strategy, reset every session
+POSITION_CAP = EQUITY * Decimal("0.02")  # D-0006
 MAX_POSITIONS = 5
-MAX_EXPOSURE = 0.10 * EQUITY
+MAX_EXPOSURE = EQUITY * Decimal("0.10")
 B2_SEED = 20261202
 
 
 def shares_for(price: float) -> int:
-    return math.floor(POSITION_CAP / price)
+    return int((POSITION_CAP / dec(price)).to_integral_value(rounding=ROUND_FLOOR))
 
 
 @dataclass(frozen=True)
@@ -37,16 +39,26 @@ class Threshold:
 
 
 def choose_threshold(scores: Sequence[float], q: float = 0.01) -> Threshold | None:
-    """§6.1 steps 1-5. None means degenerate. The 1,000-score minimum is the caller's."""
+    """§6.1 steps 1-5. None means degenerate. The 1,000-score minimum is the caller's.
+
+    Scores and theta are float64, as in the plan. Shares are exact rationals, so no
+    rounding can create or hide a tie.
+    """
     values = np.asarray(scores, dtype=float)
+    if not np.isfinite(values).all():
+        raise ValueError("calibration scores must be finite")
     theta = float(np.quantile(values, 1 - q, method="higher"))
-    at_least = float(np.mean(values >= theta))
-    above = float(np.mean(values > theta))
+    at_least = Fraction(int(np.count_nonzero(values >= theta)), values.size)
+    above = Fraction(int(np.count_nonzero(values > theta)), values.size)
+    target = Fraction(repr(float(q)))
     if above == 0:
-        return None if at_least > 10 * q else Threshold(theta, strict=False)
-    over, under = abs(math.log(above / q)), abs(math.log(at_least / q))
-    strict = over < under or math.isclose(over, under)  # a tie goes to ">"
-    return Threshold(theta, strict)
+        return None if at_least > 10 * target else Threshold(theta, strict=False)
+
+    def distance(share: Fraction) -> Fraction:
+        """Orders shares exactly as |ln(share / q)| does: |ln y| = ln(max(y, 1/y))."""
+        return max(share / target, target / share)
+
+    return Threshold(theta, strict=distance(above) <= distance(at_least))  # a tie: ">"
 
 
 class CaseInputs(Protocol):
@@ -120,7 +132,7 @@ class B2Result:
     accepted: int
     tried: int
     # session -> mean over accepted replicates. P&L: never printed or logged (§6.2).
-    daily: dict[date, float] = field(default_factory=dict, repr=False)
+    daily: dict[date, Decimal] = field(default_factory=dict, repr=False)
 
     @property
     def computable(self) -> bool:
@@ -147,8 +159,8 @@ def _fits(held: Sequence[RandomTrade], new: RandomTrade) -> bool:
     # The count and the cost only rise at an entry, so those instants are enough.
     for instant in [new.entry] + [p.entry for p in overlapping if p.entry > new.entry]:
         open_then = [p for p in overlapping if p.entry <= instant <= p.exit]
-        cost = new.shares * new.ask + sum(p.shares * p.ask for p in open_then)
-        if len(open_then) + 1 > MAX_POSITIONS or cost > MAX_EXPOSURE + 1e-9:
+        cost = new.shares * dec(new.ask) + sum(p.shares * dec(p.ask) for p in open_then)
+        if len(open_then) + 1 > MAX_POSITIONS or cost > MAX_EXPOSURE:
             return False
     return True
 
@@ -179,13 +191,14 @@ def b2_replicate(
     return held
 
 
-def daily_pnl(trades: Sequence[RandomTrade], costs: Costs) -> dict[date, float]:
-    gross: dict[date, float] = {}
-    fees: dict[date, float] = {}
+def daily_pnl(trades: Sequence[RandomTrade], costs: Costs) -> dict[date, Decimal]:
+    gross: dict[date, Decimal] = {}
+    fees: dict[date, Decimal] = {}
     for t in trades:
-        gross[t.session] = gross.get(t.session, 0.0) + t.shares * (t.bid - t.ask)
-        fee = costs.buy_fees(t.shares) + costs.sell_fees(t.session, t.shares, t.shares * t.bid)
-        fees[t.session] = fees.get(t.session, 0.0) + fee
+        gross[t.session] = gross.get(t.session, ZERO) + t.shares * (dec(t.bid) - dec(t.ask))
+        proceeds = t.shares * dec(t.bid)
+        fee = costs.buy_fees(t.shares) + costs.sell_fees(t.session, t.shares, proceeds)
+        fees[t.session] = fees.get(t.session, ZERO) + fee
     return {day: gross[day] - ceil_cent(fees[day]) for day in gross}
 
 
@@ -208,7 +221,7 @@ def run_b2(
     """
     ordered = sorted(trades, key=lambda t: (t.session, t.f, t.symbol))
     candidates = [b2_candidates(t, sigmas, flats, cutoff) for t in ordered]
-    totals: dict[date, float] = {t.session: 0.0 for t in ordered}
+    totals: dict[date, Decimal] = {t.session: ZERO for t in ordered}
     accepted = tried = 0
     while accepted < wanted and tried < max_tries:
         rng = np.random.default_rng(B2_SEED + first_replicate + tried)

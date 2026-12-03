@@ -4,6 +4,8 @@ Unless a test says otherwise: FAKE, decision at 10:15:00, Q_i 49.98 / 50.02, vol
 an order has L = 50.02 and N = 39, and a fill at 50.02 gives S = 49.94 and T = 50.10.
 """
 
+from decimal import Decimal
+
 import pytest
 from sim_helpers import (
     ABOVE_HALF,
@@ -100,7 +102,7 @@ def test_fixture_06_no_quote_until_the_close_is_an_imputed_valuation():
     assert (p.exit_price, p.exit_time, p.duration) == (49.97, SESSION.close, 300 * 1000 * MS)
     assert p.exit_quote.t == at("10:17:00")
     assert p.close_quote.t == at("10:18:00")
-    assert p.cost_parts()["imputation_gap"] == pytest.approx(39 * (50.02 - 49.98))
+    assert p.cost_parts()["imputation_gap"] == 39 * Decimal("0.04")
 
 
 def test_fixture_07_a_closing_position_keeps_its_reason_at_the_flat_time():
@@ -117,7 +119,7 @@ def test_fixture_07_a_closing_position_keeps_its_reason_when_the_halt_arrives():
     sim = filled_at_sigma(tick("10:22:00", 49.99, 50.01))
     sim.run(until=at("10:20:01.500"))
     account = sim.account(M1, name(), DAY)
-    account.realized = -1000.0  # invented earlier losses, seen at the next tau
+    account.realized = Decimal("-1000.0")  # invented earlier losses, seen at the next tau
     p = one(sim.run(until=at("10:21:00")))
     assert account.halted
     assert (p.state, p.reason, p.g) == (CLOSING, "time", at("10:20:01.500"))
@@ -130,7 +132,7 @@ def test_fixture_08_a_halt_and_a_submission_at_the_same_boundary():
     new = case("14:02:00")
     ticks = [tick("14:01:01", 48.99, 49.00, "HELD"), tick("14:01:54", 48.10, 48.12, "HELD")]
     sim = simulator(ticks + [tick("14:02:01", 50.00, 50.02)], [held, new])
-    sim.account(M1, name(), DAY).realized = -960.0
+    sim.account(M1, name(), DAY).realized = Decimal("-960.0")
     result = sim.run(until=at("14:02:01.500"))
     assert result.accounts[(M1, name(), DAY)].halted
     assert [(p.symbol, p.state, p.reason) for p in positions(result)] == [("HELD", CLOSING, "halt")]

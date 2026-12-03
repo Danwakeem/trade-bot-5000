@@ -6,6 +6,7 @@ may be stamped before it. That one quote is therefore the only earlier quote all
 
 import random
 from datetime import date
+from decimal import Decimal
 
 import numpy as np
 import pytest
@@ -27,7 +28,7 @@ from sim_helpers import (
 )
 
 from tradebot import strategies
-from tradebot.costs import Costs, ceil_cent
+from tradebot.costs import Costs, ceil_cent, dec
 from tradebot.sessions import FRESH, MS, SEC, is_fresh
 from tradebot.simulator import CANCELLED, CLOSED, CLOSING, OPEN, Copy
 from tradebot.strategies import (
@@ -138,8 +139,8 @@ def test_d0006_limits_hold_at_every_event():
                 live = account.live()
                 assert len(live) <= 5
                 assert len({p.symbol for p in live}) == len(live)
-                assert sum(p.cost_basis for p in live) <= 10_000
-                assert all(p.shares * p.limit <= 2000 for p in live)
+                assert sum(p.cost_basis for p in live) <= 10_000  # exact: no tolerance
+                assert all(p.shares * dec(p.limit) <= 2000 for p in live)
 
 
 def test_nothing_is_open_after_the_flat_time_when_quotes_continue():
@@ -150,11 +151,11 @@ def test_nothing_is_open_after_the_flat_time_when_quotes_continue():
     assert p.state == CLOSED and p.exit_time <= SESSION.flat
 
 
-@pytest.mark.parametrize("loss,halted", [(999.99, False), (1000.00, True)])
+@pytest.mark.parametrize("loss,halted", [("999.99", False), ("1000.00", True)])
 def test_the_daily_loss_halt_boundary_and_reset(loss, halted):
     sim = simulator(cases=[case()])
     account = sim.account(M1, name(), DAY)
-    account.realized = -loss
+    account.realized = -Decimal(loss)
     sim.run()
     assert account.halted is halted
     assert (account.positions == []) is halted
@@ -170,7 +171,7 @@ def test_a_halt_cancels_pending_orders_and_closes_open_positions_at_a_fresh_bid(
     ]
     sim = simulator(ticks, cases)
     sim.run(until=at("10:15:01.500"))
-    sim.account(M1, name(), DAY).realized = -1000.0
+    sim.account(M1, name(), DAY).realized = Decimal("-1000.0")
     opened, waiting = positions(sim.run(until=at("10:16:00")))
     assert (opened.state, opened.reason, opened.exit_price) == (CLOSED, "halt", 49.99)
     assert (waiting.state, waiting.reason) == (CANCELLED, "halt")
@@ -185,7 +186,7 @@ def test_an_exit_triggers_the_loss_check_between_decision_times():
     ]
     sim = simulator(ticks, cases)
     sim.run(until=at("10:15:01.500"))
-    sim.account(M1, name(), DAY).realized = -700.0
+    sim.account(M1, name(), DAY).realized = Decimal("-700.0")
     sim.run(until=at("10:15:30"))
     account = sim.account(M1, name(), DAY)
     assert account.halted
@@ -248,14 +249,12 @@ def test_threshold_prefers_strict_on_a_tie_and_falls_back_to_at_least():
 
 def test_fee_example_and_limits():
     costs = Costs(cat_per_share=0.0)
-    assert 2000 * 20.6e-6 == pytest.approx(0.0412)
-    assert costs.sell_fees(DAY, 40, 2000) == pytest.approx(0.0412 + 0.0078)
-    assert costs.sell_fees(DAY, 1_000_000, 0) == pytest.approx(9.79)
-    assert Costs(0.001).sell_fees(DAY, 40, 2000) == pytest.approx(0.0412 + 0.0078 + 0.04)
-    changed = Costs(0.0, sec_rates=((date.min, 20.6e-6), (date(2027, 1, 1), 30e-6)))
-    assert changed.sell_fees(date(2026, 12, 31), 0, 1e6) == pytest.approx(20.6)
-    assert changed.sell_fees(date(2027, 1, 1), 0, 1e6) == pytest.approx(30.0)
-    assert ceil_cent(0.05) == 0.05 and ceil_cent(0.0500001) == 0.06
+    assert costs.sell_fees(DAY, 40, Decimal(2000)) == Decimal("0.0412") + Decimal("0.0078")
+    assert costs.sell_fees(DAY, 1_000_000, Decimal(0)) == Decimal("9.79")
+    assert Costs("0.001").sell_fees(DAY, 40, Decimal(2000)) == Decimal("0.089")
+    changed = Costs(0.0, sec_rates=((date.min, "20.6e-6"), (date(2027, 1, 1), "30e-6")))
+    assert changed.sell_fees(date(2026, 12, 31), 0, Decimal(10**6)) == Decimal("20.6")
+    assert changed.sell_fees(date(2027, 1, 1), 0, Decimal(10**6)) == Decimal(30)
     for missing in (None, float("nan"), -1.0):
         with pytest.raises(ValueError):
             Costs(cat_per_share=missing)
@@ -266,11 +265,11 @@ def test_fee_example_and_limits():
 def test_cat_is_charged_on_both_sides_and_daily_fees_round_up_once():
     cases = [case(symbol="A"), case(symbol="B")]
     ticks = [tick("10:15:01", 50.00, 50.02, s) for s in "AB"]
-    result = simulator(ticks, cases, costs=Costs(cat_per_share=0.001)).run()
+    result = simulator(ticks, cases, costs=Costs(cat_per_share="0.001")).run()
     account = result.accounts[(M1, name(), DAY)]
-    sell = Costs(0.0).sell_fees(DAY, 39, 39 * 50.00)
-    assert account.fees == pytest.approx(2 * (sell + 2 * 39 * 0.001))
-    assert account.net_pnl() == pytest.approx(2 * 39 * -0.02 - ceil_cent(account.fees))
+    sell = Costs(0).sell_fees(DAY, 39, 39 * Decimal("50.00"))
+    assert account.fees == 2 * (sell + 2 * 39 * Decimal("0.001"))
+    assert account.net_pnl() == 2 * 39 * Decimal("-0.02") - ceil_cent(account.fees)
 
 
 def test_spread_fees_and_gap_add_up_to_the_cost_against_mids():
@@ -285,9 +284,9 @@ def test_spread_fees_and_gap_add_up_to_the_cost_against_mids():
         ).run()
     )
     parts = p.cost_parts()
-    at_mids = p.shares * (p.close_quote.mid - p.fill_quote.mid)
-    gross = p.shares * (p.exit_price - p.entry)
-    assert gross == pytest.approx(at_mids - parts["spread"] - parts["imputation_gap"])
+    at_mids = p.shares * (Decimal("50.02") - Decimal("50.01"))  # close mid - fill mid
+    gross = p.shares * (dec(p.exit_price) - dec(p.entry))
+    assert gross == at_mids - parts["spread"] - parts["imputation_gap"]
 
 
 def test_nothing_shown_before_the_run_contains_pnl():

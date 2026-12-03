@@ -4,7 +4,7 @@ from datetime import date
 
 from tradebot.costs import Costs
 from tradebot.sessions import MS, SEC, Session, et_ns
-from tradebot.simulator import MATCH, MISMATCH, Answer, Case, Copy, Simulator
+from tradebot.simulator import MATCH, MISMATCH, Answer, Case, Copy, OpenReadings, Simulator
 from tradebot.strategies import NO_NEWS, ModelStrategy, Momentum, Threshold
 from tradebot.support import Tick
 
@@ -13,6 +13,13 @@ SESSION = Session(DAY)
 M1, M2 = "typesafe/jev-1.14", "cloudflare/clef-flash"
 ABOVE_HALF = Threshold(0.5, strict=True)
 FREE_CAT = Costs(cat_per_share=0.0)
+# The tests' choice for the points the plan leaves open; not a decision.
+READINGS = OpenReadings(
+    exit_check="account",
+    check_taus="all_bars",
+    deferred_freeze="scheduled",
+    imputed_sell_fees=True,
+)
 
 
 def at(clock: str) -> int:
@@ -76,6 +83,7 @@ def simulator(
     costs=FREE_CAT,
     models=(M1, M2),
     sessions=(SESSION,),
+    readings=READINGS,
     **options,
 ) -> Simulator:
     """Without `answers`, every case gets a passing answer from every copy's model."""
@@ -90,6 +98,7 @@ def simulator(
         answers=answers,
         copies=copies,
         costs=costs,
+        readings=readings,
         models=models,
         **options,
     )
