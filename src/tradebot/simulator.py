@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from tradebot.costs import CENT, ZERO, Costs, ceil_cent, exact, floor_cent, money
+from tradebot.costs import CENT, ZERO, Costs, ceil_cent, exact, floor_cent, money, size
 from tradebot.sessions import MS, SEC, Session, is_fresh
 from tradebot.strategies import (
     EQUITY,
@@ -92,8 +92,55 @@ class Answer:
         return self.case is not None
 
 
+def _of(*types):
+    def check(value, what):
+        if value is not None and type(value) not in types:
+            raise TypeError(f"{what} cannot be a {type(value).__name__}")
+
+    return check
+
+
+def _optional_money(value, what):
+    if value is not None:
+        money(value, what)
+
+
+# What a position's fields accept, on creation and on every later write.
+_POSITION_CHECKS = {
+    "symbol": _of(str),
+    "case": _of(tuple),
+    "sigma": _of(int),
+    "limit": money,
+    "shares": size,
+    "window_end": _of(int),
+    "vol_1m_bps": lambda value, what: None,  # a float64 feature, fixed with the order
+    "quote_spread": money,
+    "state": _of(str),
+    "f": _of(int),
+    "entry": _optional_money,
+    "stop": _optional_money,
+    "target": _optional_money,
+    "fill_quote": _of(Tick),
+    "reason": _of(str),
+    "g": _of(int),
+    "exit_time": _of(int),
+    "exit_price": _optional_money,
+    "exit_quote": _of(Tick),
+    "close_quote": _of(Tick),
+    "low_quote": _of(Tick),
+    "imputed": _of(bool),
+    "fees": money,
+}
+# The order itself never changes; what an event establishes is written once.
+_FIXED = {"symbol", "case", "sigma", "limit", "shares", "window_end", "vol_1m_bps", "quote_spread"}
+_ONCE = {"f", "entry", "stop", "target", "fill_quote", "g", "exit_time", "exit_price",
+         "exit_quote", "close_quote"}  # fmt: skip
+
+
 @dataclass
 class Position:
+    """A live order or position. Writes are checked: see `__setattr__`."""
+
     symbol: str
     case: CaseKey
     sigma: int
@@ -118,13 +165,15 @@ class Position:
     imputed: bool = False
     fees: Decimal = ZERO
 
-    def __post_init__(self):
-        money(self.limit, "a limit price")
-        money(self.quote_spread, "a spread")
-        money(self.fees, "a position's fees")
-        for value in (self.entry, self.stop, self.target, self.exit_price):
-            if value is not None:
-                money(value, "a position's price")
+    def __setattr__(self, name, value):
+        if name in self.__dict__ and (
+            name in _FIXED or (name in _ONCE and self.__dict__[name] is not None)
+        ):
+            raise AttributeError(f"a position's {name} cannot be changed once set")
+        if name not in _POSITION_CHECKS:
+            raise AttributeError(f"a position has no field {name}")
+        _POSITION_CHECKS[name](value, f"a position's {name}")
+        super().__setattr__(name, value)
 
     @property
     @exact
@@ -161,9 +210,12 @@ class Account:
     fees: Decimal = field(default=ZERO, repr=False)  # unrounded
     halted: bool = False
 
-    def __post_init__(self):
-        money(self.realized, "realized P&L")
-        money(self.fees, "accrued fees")
+    def __setattr__(self, name, value):
+        if name in ("realized", "fees"):
+            money(value, f"an account's {name}")
+        elif name == "positions" and name in self.__dict__:
+            raise AttributeError("an account's position list cannot be replaced")
+        super().__setattr__(name, value)
 
     def live(self) -> list[Position]:
         return [p for p in self.positions if p.state in LIVE]

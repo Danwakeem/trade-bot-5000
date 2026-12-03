@@ -2,7 +2,7 @@
 the fill prices.
 
 Prices, sizes and money are `Decimal` from the moment they enter (`money`): a float is
-refused, never converted. Recovering a stored float64 price (rule C5) is the loader's job.
+refused, never converted. There is no float path for a price or a size (rule C5).
 Features and scores stay float64. A value is rounded only where the plan says so (the stop,
 the target, a day's fees), and only once. Inexact intermediates use a 50-digit, half-even
 context (rule C5): see `exact`.
@@ -44,6 +44,17 @@ def money(value: Decimal, what: str) -> Decimal:
     return value
 
 
+def size(value, what: str = "a share count"):
+    """`value` itself if it is an int or a finite Decimal; floats of any kind are refused.
+    Which of the two sizes must be is not settled yet, so neither is converted.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | Decimal):
+        raise TypeError(f"{what} must be an int or a Decimal, not {type(value).__name__}")
+    if isinstance(value, Decimal) and not value.is_finite():
+        raise TypeError(f"{what} must be finite")
+    return value
+
+
 @exact
 def floor_cent(value: Decimal) -> Decimal:
     money(value, "a value to round")
@@ -63,6 +74,7 @@ class Costs:
     sec_rates: tuple[tuple[date, Decimal], ...] = ((date.min, SEC_RATE),)
 
     def __post_init__(self):
+        object.__setattr__(self, "sec_rates", tuple((day, rate) for day, rate in self.sec_rates))
         if self.cat_per_share is None:
             raise ValueError("the CAT per-share rate is required (manifest M2, plan §4.3)")
         rates = [self.cat_per_share, *(rate for _, rate in self.sec_rates)]
@@ -72,12 +84,13 @@ class Costs:
 
     @exact
     def buy_fees(self, shares: int) -> Decimal:
-        return shares * self.cat_per_share
+        return size(shares) * self.cat_per_share
 
     @exact
     def sell_fees(self, day: date, shares: int, proceeds: Decimal) -> Decimal:
         """Unrounded. A strategy's daily total is rounded up to the cent (`ceil_cent`)."""
         money(proceeds, "sale proceeds")
+        size(shares)
         sec_rate = max(r for r in self.sec_rates if r[0] <= day)[1]
         taf = min(shares * TAF_PER_SHARE, TAF_MAX)
         return proceeds * sec_rate + taf + shares * self.cat_per_share

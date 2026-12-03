@@ -3,15 +3,16 @@ enter, floats are refused, and values that differ only beyond float precision st
 Also the hard caps of rule C1.
 """
 
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, fields, replace
 from decimal import Decimal
 
+import numpy as np
 import pytest
 from sim_helpers import DAY, M1, D, at, case, name, one, simulator
 
 from tradebot.costs import Costs, ceil_cent, floor_cent
 from tradebot.simulator import CLOSED, OPEN, PENDING, Account, Position
-from tradebot.strategies import RandomTrade, run_b2, shares_for
+from tradebot.strategies import B2Result, RandomTrade, run_b2, shares_for
 from tradebot.support import QuoteBook, Tick
 
 EPS = Decimal("1e-20")  # far below float64 spacing at these prices
@@ -38,6 +39,7 @@ ENTRY_POINTS = {
     "position fees": lambda v: position(fees=v),
     "account P&L": lambda v: Account(realized=v),
     "account fees": lambda v: Account(fees=v),
+    "B2 daily P&L": lambda v: B2Result(1, 1, {DAY: v}),
     "CAT rate": lambda v: Costs(cat_per_share=v),
     "SEC rate": lambda v: Costs(D(0), sec_rates=((DAY, v),)),
     "sale proceeds": lambda v: Costs(D(0)).sell_fees(DAY, 39, v),
@@ -51,6 +53,99 @@ def test_a_float_is_refused_not_converted(enter):
     for value in (50.0, float("nan")):
         with pytest.raises(TypeError, match="must be a Decimal"):
             enter(value)
+
+
+SIZE_ENTRY_POINTS = {
+    "order shares": lambda n: position(shares=n),
+    "B2 shares": lambda n: RandomTrade(DAY, "FAKE", 0, 1, n, OK, OK),
+    "buy fees": lambda n: Costs(D(0)).buy_fees(n),
+    "sell fees": lambda n: Costs(D(0)).sell_fees(DAY, n, OK),
+}
+
+
+@pytest.mark.parametrize("enter", SIZE_ENTRY_POINTS.values(), ids=SIZE_ENTRY_POINTS.keys())
+def test_a_float_size_is_refused(enter):
+    for value in (39.0, float("nan"), np.float64(39), np.float32(39), D("NaN"), "39", True):
+        with pytest.raises(TypeError):
+            enter(value)
+    enter(39)
+
+
+# --- nothing written later can change an order ------------------------------------------
+
+
+def live_order():
+    """A pending order at L = 50.02: nothing marketable yet."""
+    sim = simulator([Tick(at("10:15:01"), "FAKE", D("50.01"), D("50.04"))], [case()])
+    p = one(sim.run(until=at("10:15:01.500")))
+    assert (p.state, p.limit, p.shares) == (PENDING, D("50.02"), 39)
+    return sim, p
+
+
+@pytest.mark.parametrize("field", [f.name for f in fields(Position)])
+def test_a_float_cannot_be_written_into_any_field_of_a_live_order(field):
+    _, p = live_order()
+    before = getattr(p, field)
+    for value in (50.02, np.float64(50.02), float("nan")):
+        with pytest.raises((TypeError, AttributeError)):
+            setattr(p, field, value)
+    assert getattr(p, field) is before
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("limit", D("60")), ("limit", 50.02), ("shares", 400), ("quote_spread", D(0)),
+     ("window_end", 2**62), ("sigma", 0), ("symbol", "OTHER")],
+)  # fmt: skip
+def test_the_order_is_fixed_even_for_well_typed_writes(field, value):
+    sim, p = live_order()
+    with pytest.raises(AttributeError):
+        setattr(p, field, value)
+    with pytest.raises(AttributeError):
+        p.extra = value
+    assert (p.limit, p.shares) == (D("50.02"), 39)
+
+
+def test_the_bracket_cannot_be_moved_after_the_fill():
+    sim, p = live_order()
+    sim._ticks[at("10:15:03")] = [Tick(at("10:15:03"), "FAKE", D("50.00"), D("50.02"))]
+    sim._schedule(at("10:15:03"))
+    sim.run(until=at("10:15:03"))
+    assert p.state == OPEN
+    for field in ("entry", "stop", "target", "f", "fill_quote"):
+        with pytest.raises(AttributeError):
+            setattr(p, field, getattr(p, field))
+
+
+def test_no_fill_ever_goes_above_the_original_limit():
+    limit = D("50.02")
+    for ask in [limit + EPS, D("50.02000000000000000001"), limit + D("0.01"), limit]:
+        sim, p = live_order()
+        for value in (50.02, float(ask) + 1, ask + 1):
+            with pytest.raises((TypeError, AttributeError)):
+                p.limit = value
+        sim._ticks[at("10:15:03")] = [Tick(at("10:15:03"), "FAKE", D("50.00"), ask)]
+        sim._schedule(at("10:15:03"))
+        sim.run(until=at("10:15:03"))
+        assert (p.state == OPEN) is (ask <= limit)
+        assert p.entry is None or p.entry <= limit
+
+
+def test_accounts_cases_quotes_and_rates_cannot_be_rewritten_with_floats():
+    sim, p = live_order()
+    account = sim.account(M1, name(), DAY)
+    for field in ("realized", "fees"):
+        with pytest.raises(TypeError):
+            setattr(account, field, 1.0)
+    with pytest.raises(AttributeError):
+        account.positions = []
+    for frozen, field in [(case(), "quote"), (case().quote, "ask"), (Costs(D(0)), "sec_rates")]:
+        with pytest.raises(FrozenInstanceError):
+            setattr(frozen, field, 1.0)
+    rates = [[DAY, D("0.0000206")]]
+    costs = Costs(D(0), sec_rates=rates)
+    rates[0][1] = 1.0
+    assert costs.sec_rates == ((DAY, D("0.0000206")),)
 
 
 def test_no_price_in_a_finished_position_is_a_float():

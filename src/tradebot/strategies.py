@@ -13,7 +13,7 @@ from typing import Protocol
 
 import numpy as np
 
-from tradebot.costs import ZERO, Costs, ceil_cent, exact, money
+from tradebot.costs import ZERO, Costs, ceil_cent, exact, money, size
 from tradebot.support import QuoteBook
 
 NO_NEWS, WITH_NEWS = "no_news", "news"  # price-call variants
@@ -130,16 +130,21 @@ class RandomTrade:
     bid: Decimal
 
     def __post_init__(self):
+        size(self.shares)
         money(self.ask, "an entry price")
         money(self.bid, "an exit price")
 
 
-@dataclass
+@dataclass(frozen=True)
 class B2Result:
     accepted: int
     tried: int
     # session -> mean over accepted replicates. P&L: never printed or logged (§6.2).
     daily: dict[date, Decimal] = field(default_factory=dict, repr=False)
+
+    def __post_init__(self):
+        for value in self.daily.values():
+            money(value, "a day's P&L")
 
     @property
     def computable(self) -> bool:

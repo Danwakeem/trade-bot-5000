@@ -41,6 +41,21 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
 - **C7:** replay raises on any news strategy; `replay_copy` builds replay copies.
 - A6 and A10 tests use v1.1's values; the ERRATUM markers and strict xfails are gone.
 
+## Review round 3 (verdict: fail), fixes
+
+1. **Sizes:** `Position`, `RandomTrade`, `buy_fees` and `sell_fees` refuse floats (including
+   NumPy), NaN, strings and bools. `B2Result` refuses non-`Decimal` P&L.
+2. **Live state:** a `Position`'s order fields (symbol, case, `σ`, limit, shares, window end,
+   volatility, spread) can't be rewritten at all. Fill and exit facts are written once, and
+   every write is type-checked. `Account` money is type-checked. `Case`, `Tick`, `Costs` and
+   `Answer` are frozen. This guards ordinary assignment; Python's `object.__setattr__` can
+   still bypass it.
+3. **Stored floats:** the recommendation to recover prices from float64 is removed.
+
+**Held for plan v1.1's C5 rewrite, deliberately unchanged:** whether share counts are `int`
+or `Decimal` (both are accepted now; the simulator produces `int`), and whether inexact
+`Decimal` addition stops the run or rounds (it still rounds at 50 digits).
+
 ## Review round 2 (verdict: fail), two blockers fixed
 
 1. **Mixed `Decimal`/float (C5), fixed at the type boundary.** The converting helper `dec` is
@@ -51,9 +66,9 @@ All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parame
    written decimal. `test_sim_types.py` feeds floats to each entry point and sweeps prices
    differing by `1e-20` (limit, bracket levels and rounding, imputed reference, loss mark,
    size floor, locked quote).
-   - **For T-0004 and the wiring:** quotes must be parsed from API text into `Decimal`
-     (`json.loads(..., parse_float=Decimal)`), and stored float64 prices recovered with
-     `Decimal(repr(value))` by the loader. A float now raises `TypeError`.
+   - **For T-0004 and the wiring:** prices and sizes must be parsed from source text directly
+     into `Decimal`, stored losslessly and read back as `Decimal`. C5 allows no float path,
+     and a float price now raises `TypeError`.
 2. **B2 caps (C1).** `run_b2` raises on `wanted > 1000` or `max_tries > 10000` (or below 1).
 
 The reviewer also noted the generated comparator sweep alone did not catch a reintroduced
@@ -73,7 +88,7 @@ oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI:** `uv run pytest`: `410 passed, 1 skipped`. `scripts/ci-local` passes; the
+1. **Tests and CI:** `uv run pytest`: `448 passed, 1 skipped`. `scripts/ci-local` passes; the
    GitHub check is on the PR.
 2. **Fixtures and examples:** fixtures 1–31 and A1, A3–A10 reproduce the plan's outcomes.
    - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the
