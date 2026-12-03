@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-from tradebot.costs import CENT, ZERO, Costs, ceil_cent, dec, floor_cent
+from tradebot.costs import CENT, ZERO, Costs, ceil_cent, dec, exact, floor_cent
 from tradebot.sessions import MS, SEC, Session, is_fresh
 from tradebot.strategies import (
     EQUITY,
@@ -38,7 +38,6 @@ LATENCY_LIMIT = 1000 * MS
 TIME_EXIT = 300 * SEC
 ENTRY_WINDOW = 60 * SEC  # after tau
 DAILY_LOSS_LIMIT = EQUITY * Decimal("0.01")  # D-0006
-VOL_MULTIPLE = Decimal("1.5") * Decimal(5).sqrt() / 10_000  # §4.2: 1.5 sigma_5 per bp of vol_1m
 MIN_DISTANCE = Decimal("0.02")  # §4.2
 
 PENDING, OPEN, CLOSING, CLOSED, CANCELLED = "PENDING", "OPEN", "CLOSING", "CLOSED", "CANCELLED"
@@ -47,27 +46,6 @@ ACTIVE, FROZEN, NOT_TESTED = "active", "frozen", "not tested"
 FAILURE, MISMATCH, MATCH = "failure", "mismatch", "match"  # §3.3 classes
 
 CaseKey = tuple[date, int, str]  # session, bar index, symbol
-
-
-@dataclass(frozen=True)
-class OpenReadings:
-    """Points the plan leaves open (T-0003 findings). None has a default: whoever runs
-    the simulator must state each one.
-    """
-
-    exit_check: str  # step 4 "any exit": "account" (that account's own) or "any"
-    check_taus: str  # step 4 "some tau_i": "all_bars" or "eligible"
-    deferred_freeze: str  # next kappa: "scheduled" (eligible bar) or "written" (a record)
-    imputed_sell_fees: bool  # charge sell fees on an imputed close valuation
-
-    def __post_init__(self):
-        if (
-            self.exit_check not in ("account", "any")
-            or self.check_taus not in ("all_bars", "eligible")
-            or self.deferred_freeze not in ("scheduled", "written")
-            or not isinstance(self.imputed_sell_fees, bool)
-        ):
-            raise ValueError("unknown reading")
 
 
 @dataclass(frozen=True)
@@ -141,6 +119,7 @@ class Position:
     fees: Decimal = ZERO
 
     @property
+    @exact
     def cost_basis(self) -> Decimal:
         return self.shares * dec(self.limit if self.state == PENDING else self.entry)
 
@@ -149,6 +128,7 @@ class Position:
         """h_n (§5.1)."""
         return (self.g if self.imputed else self.exit_time) - self.f
 
+    @exact
     def cost_parts(self) -> dict[str, Decimal]:
         """§4.3, in dollars: spread, fees and imputation gap, none overlapping."""
 
@@ -178,6 +158,7 @@ class Account:
     def live(self) -> list[Position]:
         return [p for p in self.positions if p.state in LIVE]
 
+    @exact
     def net_pnl(self) -> Decimal:
         """The day's result: daily fees are summed and rounded up to the cent."""
         return self.realized - ceil_cent(self.fees)
@@ -264,7 +245,6 @@ class Simulator:
         answers: Iterable[Answer],
         copies: Sequence[Copy],
         costs: Costs,
-        readings: OpenReadings,
         models: Mapping[str, str] | Sequence[str] = (),  # in panel order
         replay: bool = False,
         news_entitled: bool = True,
@@ -275,7 +255,6 @@ class Simulator:
         if replay and any(getattr(s, "news", False) for c in self.copies for s in c.strategies):
             raise ValueError("replay runs no news strategy (§1.5): use `replay_copy`")
         self.costs = costs
-        self.readings = readings
         self.replay = replay
         self.news_entitled = news_entitled
         status = models if isinstance(models, Mapping) else dict.fromkeys(models, ACTIVE)
@@ -307,14 +286,9 @@ class Simulator:
                 raise ValueError("an answer cannot be received before its call was sent")
             self._answers.setdefault(answer.received, []).append(answer)
 
-        every_bar = readings.check_taus == "all_bars"
-        self._taus = {  # the times of step 4
-            s.tau(i) for s in self.sessions for i in (s.bars if every_bar else s.eligible_bars)
-        }
-        if readings.deferred_freeze == "scheduled":
-            self._kappas = sorted(s.kappa(i) for s in self.sessions for i in s.eligible_bars)
-        else:
-            self._kappas = sorted(self._snapshots)
+        self._taus = {s.tau(i) for s in self.sessions for i in s.bars}  # step 4: every bar
+        # Scheduled eligible snapshot times, whether or not a record is written (rule C3).
+        self._kappas = sorted(s.kappa(i) for s in self.sessions for i in s.eligible_bars)
         self._flats = {s.flat for s in self.sessions}
         self._closes = {s.close for s in self.sessions}
         self._close_times = [s.close for s in self.sessions]
@@ -375,6 +349,7 @@ class Simulator:
             self._queued.add(x)
             heapq.heappush(self._queue, x)
 
+    @exact
     def run(self, until: int | None = None) -> Result:
         """Process every timestamp in increasing order (up to `until`, inclusive)."""
         while self._queue and (until is None or self._queue[0] <= until):
@@ -480,21 +455,26 @@ class Simulator:
         for position, account in live:  # 2c
             if position.state != OPEN:
                 continue
-            if tick.bid <= position.stop:
+            if dec(tick.bid) <= dec(position.stop):
                 position.reason = "stop"
                 self._close(position, account, x, tick.bid, tick)
-            elif tick.bid >= position.target:
+            elif dec(tick.bid) >= dec(position.target):
                 position.reason = "target"
                 self._close(position, account, x, position.target, tick)
         for position, account in live:  # 2d
-            if position.state == PENDING and position.sigma <= x and tick.ask <= position.limit:
+            if (
+                position.state == PENDING
+                and position.sigma <= x
+                and dec(tick.ask) <= dec(position.limit)
+            ):
                 self._fill(position, account, x, tick)
         self._live[tick.symbol] = [(p, a) for p, a in live if p.state in LIVE]
 
     def _fill(self, position: Position, account: Account, x: int, tick: Tick) -> None:
         price = tick.ask
-        distance = max(  # §4.2
-            VOL_MULTIPLE * dec(position.vol_1m_bps) * dec(price),
+        sigma_5 = Decimal(5).sqrt() * dec(position.vol_1m_bps) / 10_000
+        distance = max(  # §4.2, at the context's full precision (rule C5)
+            Decimal("1.5") * sigma_5 * dec(price),
             2 * position.quote_spread,
             MIN_DISTANCE,
         )
@@ -519,11 +499,10 @@ class Simulator:
         position.exit_time = x
         position.exit_price = price
         position.exit_quote = reference
-        if self.readings.imputed_sell_fees or not position.imputed:
-            proceeds = position.shares * dec(price)
-            fee = self.costs.sell_fees(position.case[0], position.shares, proceeds)
-            position.fees += fee
-            account.fees += fee
+        proceeds = position.shares * dec(price)  # also on an imputed close (rule C4)
+        fee = self.costs.sell_fees(position.case[0], position.shares, proceeds)
+        position.fees += fee
+        account.fees += fee
         account.realized += position.shares * (dec(price) - dec(position.entry))
         self._exited.add(id(account))
 
@@ -574,26 +553,26 @@ class Simulator:
         i = bisect_left(self._close_times, x)
         return self.sessions[i].date if i < len(self.sessions) else None
 
+    @exact
     def day_pnl(self, account: Account, x: int) -> Decimal:
         total = account.realized - account.fees
         for p in account.positions:
             if p.state not in (OPEN, CLOSING):
                 continue
             tick = self._fresh(p.symbol, x)
-            mark = tick.bid if tick else min(p.stop, self._book[p.symbol].bid)
-            total += p.shares * (dec(mark) - dec(p.entry))
+            mark = dec(tick.bid) if tick else min(dec(p.stop), dec(self._book[p.symbol].bid))
+            total += p.shares * (mark - dec(p.entry))
         return total
 
     def _step4_daily_loss(self, x: int) -> None:
-        """Check at every tau_i, and on an exit at `x` (see `OpenReadings`)."""
+        """Rule C2: per account, at every bar's tau, and at that account's own exits."""
         day, at_tau = self._day(x), x in self._taus
         if not (at_tau or self._exited):
             return
-        any_exit = self.readings.exit_check == "any" and bool(self._exited)
         for (_, _, session), account in self.accounts.items():
             if session != day or account.halted:
                 continue
-            if not (at_tau or any_exit or id(account) in self._exited):
+            if not (at_tau or id(account) in self._exited):
                 continue
             if self.day_pnl(account, x) > -DAILY_LOSS_LIMIT:  # halt at <= -1,000 exactly
                 continue
@@ -671,5 +650,5 @@ class Simulator:
         self._window_ends.setdefault(window_end, []).append(position)
         self._schedule(window_end)
         tick = self._fresh(case.symbol, x)
-        if tick is not None and tick.ask <= limit:
+        if tick is not None and dec(tick.ask) <= dec(limit):
             self._fill(position, account, x, tick)

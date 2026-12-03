@@ -9,7 +9,6 @@ import pytest
 from sim_helpers import (
     DAY,
     M1,
-    READINGS,
     SESSION,
     answer,
     at,
@@ -22,7 +21,7 @@ from sim_helpers import (
     tick,
 )
 
-from tradebot.costs import Costs, ceil_cent
+from tradebot.costs import ceil_cent
 from tradebot.sessions import MS
 from tradebot.simulator import (
     CLOSED,
@@ -30,12 +29,10 @@ from tradebot.simulator import (
     MISMATCH,
     OPEN,
     Answer,
-    OpenReadings,
     model_copy,
     replay_copy,
 )
 from tradebot.strategies import Threshold, choose_threshold, shares_for
-from tradebot.support import Tick
 
 ENTRIES = [100, 101, 997, 2000, 4999, 5000, 5002, 12345, 33333, 199999]  # cents
 CENT = Decimal("0.01")
@@ -276,67 +273,3 @@ def test_a_replay_copy_runs_only_the_strategies_without_news():
     assert [s.name for s in copy.strategies] == [name(), "B3"]
     result = simulator(cases=[case()], copies=[copy], replay=True).run()
     assert len(positions(result)) == 1
-
-
-# --- the readings the plan leaves open --------------------------------------------------
-
-
-def reading(**changes) -> OpenReadings:
-    values = dict(
-        exit_check=READINGS.exit_check,
-        check_taus=READINGS.check_taus,
-        deferred_freeze=READINGS.deferred_freeze,
-        imputed_sell_fees=READINGS.imputed_sell_fees,
-    )
-    return OpenReadings(**(values | changes))
-
-
-def test_no_reading_has_a_default_or_accepts_an_unknown_value():
-    with pytest.raises(TypeError):
-        OpenReadings()
-    with pytest.raises(ValueError):
-        reading(exit_check="copy")
-
-
-@pytest.mark.parametrize("scope,halted", [("account", False), ("any", True)])
-def test_exit_check_reading(scope, halted):
-    other = case(symbol="OTHER")
-    ticks = [tick("10:15:01", 50.00, 50.02, "OTHER"), tick("10:15:30", 40.0, 40.02, "OTHER")]
-    sim = simulator(ticks, [other], readings=reading(exit_check=scope))
-    idle = sim.account("elsewhere", "idle", DAY)
-    sim.run(until=at("10:15:01.500"))
-    idle.realized = Decimal(-1000)
-    sim.run(until=at("10:15:30"))
-    assert idle.halted is halted
-
-
-@pytest.mark.parametrize("taus,halted", [("all_bars", True), ("eligible", False)])
-def test_check_taus_reading(taus, halted):
-    sim = simulator(readings=reading(check_taus=taus), cases=[case()])
-    sim.run(until=at("15:50"))
-    account = sim.account(M1, name(), DAY)
-    account.realized = Decimal(-1000)
-    sim.run()
-    assert account.halted is halted
-
-
-@pytest.mark.parametrize("rule,when", [("scheduled", "10:16:00.500"), ("written", "10:20:00.500")])
-def test_deferred_freeze_reading(rule, when):
-    cases = [case(), case("10:20:00", symbol="FAKF")]  # nothing written in between
-    late = Answer(at("10:15:02"), KAPPA, 0, M1, MISMATCH, None, cases[0].key, "no_news")
-    sim = simulator(cases=cases, answers=[late], readings=reading(deferred_freeze=rule))
-    assert sim.run().freezes == {M1: at(when)}
-
-
-@pytest.mark.parametrize("charged", [True, False])
-def test_imputed_sell_fee_reading(charged):
-    sim = simulator(
-        [Tick(at("10:15:01"), "FAKE", 50.00, 50.02)],
-        [case()],
-        costs=Costs("0.001"),
-        readings=reading(imputed_sell_fees=charged),
-    )
-    p = one(sim.run())
-    buy = 39 * Decimal("0.001")
-    sell = Costs("0.001").sell_fees(DAY, 39, 39 * Decimal("50.00"))
-    assert p.imputed and p.fees == (buy + sell if charged else buy)

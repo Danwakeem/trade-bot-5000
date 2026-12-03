@@ -13,7 +13,7 @@ from typing import Protocol
 
 import numpy as np
 
-from tradebot.costs import ZERO, Costs, ceil_cent, dec
+from tradebot.costs import ZERO, Costs, ceil_cent, dec, exact
 from tradebot.support import QuoteBook
 
 NO_NEWS, WITH_NEWS = "no_news", "news"  # price-call variants
@@ -23,8 +23,11 @@ POSITION_CAP = EQUITY * Decimal("0.02")  # D-0006
 MAX_POSITIONS = 5
 MAX_EXPOSURE = EQUITY * Decimal("0.10")
 B2_SEED = 20261202
+B2_ACCEPTED = 1000
+B2_TRIES = 10_000
 
 
+@exact
 def shares_for(price: float) -> int:
     return int((POSITION_CAP / dec(price)).to_integral_value(rounding=ROUND_FLOOR))
 
@@ -165,6 +168,7 @@ def _fits(held: Sequence[RandomTrade], new: RandomTrade) -> bool:
     return True
 
 
+@exact
 def b2_replicate(
     trades: Sequence[Completed],
     candidates: Sequence[Sequence[int]],
@@ -191,6 +195,7 @@ def b2_replicate(
     return held
 
 
+@exact
 def daily_pnl(trades: Sequence[RandomTrade], costs: Costs) -> dict[date, Decimal]:
     gross: dict[date, Decimal] = {}
     fees: dict[date, Decimal] = {}
@@ -202,6 +207,7 @@ def daily_pnl(trades: Sequence[RandomTrade], costs: Costs) -> dict[date, Decimal
     return {day: gross[day] - ceil_cent(fees[day]) for day in gross}
 
 
+@exact
 def run_b2(
     trades: Sequence[Completed],
     sigmas: Mapping[tuple[date, str], Sequence[int]],
@@ -210,22 +216,19 @@ def run_b2(
     book: QuoteBook,
     costs: Costs,
     *,
-    first_replicate: int,
-    wanted: int = 1000,
-    max_tries: int = 10_000,
+    wanted: int = B2_ACCEPTED,
+    max_tries: int = B2_TRIES,
 ) -> B2Result:
-    """Replicate r uses default_rng(20261202 + r).
-
-    The plan does not say whether r starts at 0 or 1, so the caller must: there is
-    deliberately no default for `first_replicate`.
+    """Replicates are r = 1, 2, ... with default_rng(20261202 + r) (rule C1). A discarded
+    replicate still uses up its r.
     """
     ordered = sorted(trades, key=lambda t: (t.session, t.f, t.symbol))
     candidates = [b2_candidates(t, sigmas, flats, cutoff) for t in ordered]
     totals: dict[date, Decimal] = {t.session: ZERO for t in ordered}
     accepted = tried = 0
     while accepted < wanted and tried < max_tries:
-        rng = np.random.default_rng(B2_SEED + first_replicate + tried)
-        tried += 1
+        tried += 1  # this is r
+        rng = np.random.default_rng(B2_SEED + tried)
         replicate = b2_replicate(ordered, candidates, book, rng)
         if replicate is None:
             continue

@@ -346,14 +346,17 @@ def test_b2_replicates_are_reproducible_and_match_count_and_exact_durations():
 
     def run(**options):
         cutoff = float("inf")
-        return run_b2(trades, sigmas, flats, cutoff, book, costs, first_replicate=1, **options)
+        return run_b2(trades, sigmas, flats, cutoff, book, costs, **options)
 
     first, again = run(wanted=50), run(wanted=50)
     assert (first.accepted, first.tried, first.daily) == (again.accepted, again.tried, again.daily)
     assert first.accepted == 50 and "daily" not in repr(first)
     candidates = [strategies.b2_candidates(t, sigmas, flats, float("inf")) for t in trades]
     replicate = strategies.b2_replicate(
-        trades, candidates, book, np.random.default_rng(20261202 + 1)
+        trades,
+        candidates,
+        book,
+        np.random.default_rng(20261202 + 1),  # r = 1
     )
     assert [t.exit - t.entry for t in replicate] == [t.h for t in trades]
     assert len(replicate) == len(trades)
@@ -363,9 +366,7 @@ def test_b2_replicates_are_reproducible_and_match_count_and_exact_durations():
     only = run(wanted=1)
     assert only.daily == strategies.daily_pnl(replicate, costs)
     assert (
-        run_b2(
-            trades[::-1], sigmas, flats, float("inf"), book, costs, first_replicate=1, wanted=50
-        ).daily
+        run_b2(trades[::-1], sigmas, flats, float("inf"), book, costs, wanted=50).daily
         == first.daily
     )
 
@@ -386,7 +387,6 @@ def test_b2_discards_a_replicate_with_no_acceptable_candidate():
         float("inf"),
         book,
         Costs(0.0),
-        first_replicate=0,
         wanted=5,
         max_tries=20,
     )

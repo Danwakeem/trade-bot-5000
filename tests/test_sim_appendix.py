@@ -1,10 +1,8 @@
 """The plan's Appendix A ledger, one test (or group) per example, with its numbers.
 
-Where the plan's numbers cannot be reproduced, a strict xfail states the plan's claim
-and says why; the passing test next to it shows what the procedure gives.
+A6 and A10 follow plan version 1.1.
 """
 
-from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
 import pytest
@@ -36,7 +34,13 @@ from tradebot.strategies import (
     b2_replicate,
     choose_threshold,
 )
-from tradebot.support import QuoteBook, Tick, execution_coverage, sample_day
+from tradebot.support import (
+    QuoteBook,
+    Tick,
+    execution_coverage,
+    news_covered,
+    sample_day,
+)
 
 # --- A1 ---------------------------------------------------------------------------------
 
@@ -146,48 +150,40 @@ def test_a5_two_signals_for_one_slot():
 # --- A6 ---------------------------------------------------------------------------------
 
 
-def a6(fill_quote):
-    # D = 0.10 (2 x Q_i's 0.05 spread) gives S = 49.90 at an entry of 50.00.
+def a6():
+    # D = 0.10 (twice Q_i's 0.05 spread) gives S = 49.90 and T = 50.10 at 50.00.
     subject = case("15:47:00", bid=49.95, ask=50.00, vol=1.0)
     ticks = [
-        tick("15:47:05", 50.02, 50.04),  # in force at sigma, above the limit
-        fill_quote,  # at 15:47:10
-        tick("15:50:00", 49.97, 49.99),
+        tick("15:47:01", 50.02, 50.04),  # in force at sigma, above the limit
+        tick("15:47:10", 49.98, 50.00),
+        tick("15:49:30", 49.97, 49.99),
         tick("15:52:03", 50.01, 50.03),
-        # q_X(16:00): arrives in no update before the close, so nothing exits on it
     ]
     return simulator(ticks, [subject]), ticks
 
 
 def test_a6_imputed_close_valuation():
-    # PLAN APPENDIX ERRATUM (A6): the values here are the §4.1-correct ones.
-    # The appendix's fill quote (bid 50.02) cannot have an ask of 50.00; use bid 49.98.
-    sim, ticks = a6(tick("15:47:10", 49.98, 50.00))
+    sim, ticks = a6()
+    assert one(sim.run(until=at("15:47:01.500"))).state == PENDING
     p = one(sim.run(until=at("15:52:10")))
-    assert (p.entry, p.stop, p.f) == (50.00, 49.90, at("15:47:10"))
+    assert (p.limit, p.shares, p.entry, p.f) == (50.00, 40, 50.00, at("15:47:10"))
+    assert (p.stop, p.target, p.fill_quote) == (49.90, 50.10, ticks[1])
     assert (p.state, p.reason, p.g) == (CLOSING, "time", at("15:52:10"))
     p = one(sim.run(until=SESSION.flat))
     assert (p.state, p.reason) == (CLOSING, "time")
-    p = one(sim.run())
+    result = sim.run()
+    p = one(result)
     assert (p.state, p.imputed, p.reason) == (CLOSED, True, "time")
-    assert (p.exit_price, p.exit_time) == (49.97, at("16:00"))
+    assert (p.exit_price, p.exit_time, p.exit_quote) == (49.97, at("16:00"), ticks[2])
     assert p.duration == 300 * SEC
-    assert (p.exit_quote.bid, p.exit_quote.ask) == (49.97, 49.99)  # mid 49.98
     parts = p.cost_parts()
-    entry_part = Decimal("50.00") - Decimal("49.99")  # entry less the fill quote's mid
-    assert parts["spread"] / p.shares - entry_part == Decimal("0.01")
-    assert parts["imputation_gap"] / p.shares == Decimal("50.02") - Decimal("49.98")
+    assert parts["spread"] == 40 * (Decimal("0.01") + Decimal("0.01"))
+    assert parts["imputation_gap"] == 40 * Decimal("0.04")
+    account = result.accounts[(M1, name(), DAY)]
+    assert account.realized == Decimal("-1.20")
+    assert account.fees == Decimal("0.04117528") + Decimal("0.0078")
+    assert account.net_pnl() == Decimal("-1.25")
     assert not execution_coverage(SESSION, ["FAKE"], QuoteBook(ticks), {"FAKE": True})
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="plan A6: a fill at 50.00 with a fill-quote bid of 50.02 is a crossed quote, "
-    "which §0 makes invalid and step 2a skips, so no fill happens",
-)
-def test_a6_with_the_appendix_fill_quote_as_stated():
-    sim, _ = a6(tick("15:47:10", 50.02, 50.00))
-    assert one(sim.run()).entry == 50.00
 
 
 # --- A7 ---------------------------------------------------------------------------------
@@ -284,34 +280,35 @@ def test_a9_freeze_late_and_unsent_calls():
 # --- A10 --------------------------------------------------------------------------------
 
 
-def a10_in_support():
-    """Offline from 10:01 to 13:30: no snapshot record for those snapshots."""
+def a10_in_support(first_record="13:30:00.500", reconnected=None):
+    """No snapshot record from before 10:01:00.500 until `first_record`. With
+    `reconnected`, news is entitled and its subscription is acknowledged again then.
+    """
     symbols = [f"S{n}" for n in range(10)]
     cases = []
     for i in SESSION.eligible_bars:
-        online = not at("10:01") <= SESSION.kappa(i) <= at("13:30")
+        tau = SESSION.tau(i)
+        online = SESSION.kappa(i) >= at(first_record)
+        covered = reconnected is None or news_covered(SESSION, tau, [(at(reconnected), None)])
         for symbol in symbols:
-            quote = Tick(SESSION.tau(i), symbol, 49.98, 50.02)
-            cases.append(Case(date(2026, 11, 17), i, symbol, quote, 4.0, recorded=online))
-    result = simulator(cases=cases, answers=[]).run()
+            quote = Tick(tau, symbol, 49.98, 50.02)
+            cases.append(Case(DAY, i, symbol, quote, 4.0, recorded=online, news_covered=covered))
+    result = simulator(cases=cases, answers=[], news_entitled=reconnected is not None).run()
     return sum(map(len, result.sigmas.values())), len(cases)
 
 
-def test_a10_excluded_session():
-    # PLAN APPENDIX ERRATUM (A10): 1,400 is the §4.1-correct count, not 1,340.
-    supported, eligible = a10_in_support()
-    assert eligible == 3490
-    assert supported == 1400  # kappa 13:30:00.500 is the first after the outage
-    assert not sample_day(True, supported, eligible)
-
-
-@pytest.mark.xfail(
-    strict=True,
-    reason="plan A10 says 1,340 cases are in support; an outage 10:01-13:30 leaves 1,400 "
-    "(1,390 if back by 13:30:00.000), or 800 after the news condition's 60 minutes",
+@pytest.mark.parametrize(
+    "options,supported",
+    [
+        ({}, 1400),
+        ({"first_record": "13:31:00.500"}, 1390),  # the 13:30 snapshot is missed too
+        ({"reconnected": "13:30:00"}, 800),  # news entitled: first covered at 14:30
+    ],
 )
-def test_a10_count_as_stated():
-    assert a10_in_support()[0] == 1340
+def test_a10_excluded_session(options, supported):
+    count, eligible = a10_in_support(**options)
+    assert (count, eligible) == (supported, 3490)
+    assert not sample_day(True, count, eligible)
 
 
 # --- A11 --------------------------------------------------------------------------------

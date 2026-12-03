@@ -5,88 +5,80 @@ author: worker
 
 ## Summary
 
-The pre-registered plan's simulator is implemented offline in new modules. It has no CLI and
-no data wiring.
-
-**Not everything reproduces.** One Appendix A example is untested (A2), and two of the plan's
-stated numbers cannot be reproduced (A6, A10). The plan and the code were not adjusted to hide
-this; see "Findings for the executive".
+The edge-test plan's simulator is implemented offline in new modules, against **plan
+version 1.1** (PR #11, branch `t-0005-plan-clarifications`, read at `bf5842a`; not merged
+into this branch). It has no CLI and no data wiring. This branch's copy of the plan is still
+v1.0, so PR #11 should merge for the tests' fixture numbers 25–31 to have their source.
 
 Files:
 
 - new in `src/tradebot/`:
-  - `simulator.py`: §4.1, plus §4.2 distances and §4.3 attribution
-  - `strategies.py`: decision models, B3, §6.1 threshold rule, B2
-  - `costs.py`: §4.3 fees
+  - `simulator.py`: §4.1 with rules C2–C7, §4.2 distances, §4.3 attribution
+  - `strategies.py`: decision models, B3, §6.1 threshold rule, B2 (C1)
+  - `costs.py`: exact money (C5) and §4.3 fees
   - `sessions.py`: timeline, integer nanoseconds
   - `support.py`: `Q_i`, §1.7 support, coverage, sample day
   - `schedule.py`: §6.2 M1 sealing and §7.6 stopping, needed by fixtures 18–24
 - `decision.py`: only the `PINNED_MODELS` constant (D-0021)
-- `broker.py`, `engine.py`, `cli.py`: marked as not part of the plan (§4.5); `cli.py` prints one note
-- tests: `sim_helpers.py`, `test_sim_fixtures.py`, `test_sim_appendix.py`, `test_sim_properties.py`,
-  `test_sim_boundaries.py`
-- `pyproject.toml`, `uv.lock`: `numpy>=2` (the plan names NumPy's generator)
-- `README.md`
+- `broker.py`, `engine.py`, `cli.py`: marked as not part of the plan (§4.5)
+- tests: `sim_helpers.py`, `test_sim_fixtures.py` (1–24), `test_sim_v11.py` (25–31),
+  `test_sim_appendix.py`, `test_sim_properties.py`, `test_sim_boundaries.py`
+- `pyproject.toml`, `uv.lock`: `numpy>=2`; `README.md`
+
+## Plan v1.1 adoption
+
+All are fixed behaviour; the earlier `OpenReadings` and `first_replicate` parameters are gone.
+
+- **C1:** B2 replicates `r = 1…10,000`, seed `20261202 + r`; a discarded one uses its `r`.
+- **C2:** per account, at every bar's `τ` and its own exits; exact `<= -1000` with unrounded
+  fees; mark `min(S, bid)` when stale.
+- **C3:** deferred freeze at the next scheduled eligible `κ`, whatever was recorded.
+- **C4:** an imputed close pays SEC, TAF and CAT on the valuation sale.
+- **C5:** `Decimal`, 50 digits, half-even, set by the code itself (`costs.exact`), so a
+  caller's context doesn't matter. Rounding only for `S`, `T` and the day's fees. Price
+  comparisons stay exact when quotes are `Decimal`. Threshold shares are rationals.
+- **C6:** execution quotes are ordered and aged by `t` only.
+- **C7:** replay raises on any news strategy; `replay_copy` builds replay copies.
+- A6 and A10 tests use v1.1's values; the ERRATUM markers and strict xfails are gone.
 
 ## Review round 1 (verdict: fail), four blockers fixed
 
-The defect class was loose numeric and ordering comparisons. `test_sim_boundaries.py` sweeps
-values at and around each threshold against oracles that don't share the implementation's
-arithmetic. Reintroducing each of the old behaviours (and dropping the `kappa <= sent` bound)
-makes it fail.
-
-1. **Pre-rounding.** Money is now `Decimal` (`costs.dec` takes a quoted float's shortest
-   form). `S`, `T` and a day's fees are rounded once, from exact values. `D`'s `sqrt(5)` term
-   uses 28-digit decimal arithmetic. Shares are an exact floor; exposure has no tolerance.
-2. **Halt boundary.** Halts exactly when day P&L `<= -1000`; the tolerance is gone.
-3. **Threshold near tie.** Shares are exact rationals and distances are compared without
-   logarithms (`|ln y| = ln(max(y, 1/y))`). `math.isclose` is gone. Non-finite scores are
-   rejected. Scores and theta stay float64, compared exactly.
-4. **Early responses.** A price answer is eligible only if its case has a snapshot record,
+1. **Pre-rounding:** exact decimals, rounded once.
+2. **Halt boundary:** no tolerance.
+3. **Threshold near tie:** exact rational comparison; `math.isclose` removed.
+4. **Early responses:** a price answer is eligible only if its case has a snapshot record,
    `kappa <= sent <= kappa + 100 ms`, `kappa < received <= sigma` and latency within
-   0-1,000 ms. A receipt at exactly `kappa` is ineligible, because step 1 precedes that
-   timestamp's dispatch (step 6). Ineligible answers stay in telemetry, and an ineligible
-   mismatch still schedules a deferred freeze. Headline calls need only their latency.
+   0–1,000 ms. Ineligible answers stay in telemetry.
 
-Note: plan §0 says "arithmetic is float64". Features, scores and thresholds follow it. Money
-uses exact decimals, as the review required, so that cent rounding and limits are exact.
-
-**Open readings are now required parameters** (`OpenReadings`, no defaults): `exit_check`,
-`check_taus`, `deferred_freeze`, `imputed_sell_fees`. B2's `first_replicate` was already
-required. The tests use `account`, `all_bars`, `scheduled`, `True` (`sim_helpers.READINGS`);
-that is not a decision.
+`test_sim_boundaries.py` sweeps values at and around each threshold against independent
+oracles. Reintroducing the old behaviours made it fail.
 
 ## Acceptance criteria
 
-1. **Tests and CI.** `uv run pytest`: `348 passed, 1 skipped, 2 xfailed`. `scripts/ci-local`
-   passes locally; the GitHub check is on the PR.
-2. **Fixtures and examples. Met except as listed.**
-   - Fixtures 1–24 are `test_fixture_NN_*`. Fixtures 12–14 test the `support.py` functions (plus
-     the simulator for 13 and 14). Fixtures 18–21, 23 and 24 test the `schedule.py` rules; only
-     18 takes its counts from a real simulation.
-   - A1, A3, A3′, A3″, A4, A5, A7, A8, A9 pass with the plan's numbers.
-   - **A2: skipped** (§2.1–2.2 news features belong to T-0004).
-   - **A6:** passes with a corrected fill quote; the stated one is a strict xfail.
-   - **A10:** passes with 1,400; the stated 1,340 is a strict xfail.
-   - **A11:** arithmetic checked in the test only; §7 statistics are a non-goal.
-3. **Property tests** (`test_no_fill_or_exit_uses_an_earlier_or_unquoted_price`, 60 seeded
-   streams): every fill and exit quote is a real, valid update; exit price is that quote's bid,
-   or `T` with `bid ≥ T`; imputed exits are flagged and equal the lowest candidate bid. **One
-   exception the plan requires:** step 7.4 may fill at `σ` on the quote in force, stamped before
-   `σ` (fixture 16), and that same quote may then value the exit. The test allows exactly that.
-4. **D-0006 and the halt:** limits checked after every timestamp over 20 streams; halt boundary
-   (−999.99 / −1000.00), daily reset, cancel and close on halt, check on an exit between `τ`s,
-   flat time (`test_sim_properties.py`, fixtures 7, 8, A5, A8).
-5. **B2:** reproducible from the seed, matches count and exact durations (to the ns), discards,
-   cutoff and flat limits, trade order independent of input order.
-6. **Panel:** `PINNED_MODELS` matches D-0021 in panel order; no `:free` model.
+1. **Tests and CI:** `uv run pytest`: `353 passed, 1 skipped`. `scripts/ci-local` passes; the
+   GitHub check is on the PR.
+2. **Fixtures and examples:** fixtures 1–31 and A1, A3–A10 reproduce the plan's outcomes.
+   - Fixtures 12–14 test `support.py` (13 and 14 also the simulator). 18–21, 23, 24 test the
+     `schedule.py` rules; only 18 takes counts from a real simulation.
+   - Fixture 31: the strategies this task implements. B1 and B4-no-news don't exist yet.
+   - **A2 is skipped:** the §2.1–2.2 news features belong to T-0004.
+   - **A11:** arithmetic only; §7 statistics are a non-goal.
+3. **Property tests** (60 seeded streams): every fill and exit quote is a real, valid update;
+   exit price is its bid, or `T` with `bid >= T`; imputed exits are flagged and use the lowest
+   candidate bid. The one quote allowed from before `σ` is the fresh one in force at
+   submission (step 7.4, rule C6).
+4. **D-0006 and the halt:** limits checked after every timestamp over 20 streams; halt
+   boundary and sweeps, fixtures 7, 8, 25, A5, A8.
+5. **B2:** reproducible, matched count, exact durations, discards, cutoff and flat limits.
+6. **Panel:** `PINNED_MODELS` matches D-0021; no `:free` model.
 7. `scripts/work-check lint` passes.
 
 ## How to verify
 
 ```bash
 uv run pytest
-uv run pytest tests/test_sim_fixtures.py tests/test_sim_appendix.py -rsx -v
+uv run pytest tests/test_sim_fixtures.py tests/test_sim_v11.py tests/test_sim_appendix.py -rs -v
+git show origin/t-0005-plan-clarifications:docs/research/edge-test-plan.md
 scripts/work-check lint
 scripts/ci-local
 ```
@@ -97,59 +89,30 @@ none
 
 ## Limitations and follow-ups
 
-- Inputs are `Case`, `Answer` (already classified per §3.3) and `Tick` objects. Nothing builds
-  them from recorded data yet. T-0004's classifier, identity check, features and news-bar flag
-  have to supply them: `Case.vol_1m_bps`, `ret_15m_bps`, `news_bar`, `quote`; `Answer.sent`,
-  `received`, `order`, `kind`, `score`.
-- `support.snapshot_quote`, `decidable` and `news_covered` may duplicate logic in T-0004's
-  runner. They should be reconciled after both merge.
+- **Where the code goes beyond v1.1's text:** §4.1 step 1 states no lower bound on a price
+  call's send or receipt time. The code requires `sent >= κ`, `received > κ` and a snapshot
+  record (review blocker 4; step 6 dispatches at `κ`, after step 1). Consider stating it.
+- C5's "parse prices from JSON text into `Decimal`" belongs to the data wiring, which doesn't
+  exist yet. The simulator accepts `Decimal` or float quotes.
+- `run_b2` keeps `wanted` and `max_tries` keyword arguments, defaulting to the plan's 1,000
+  and 10,000, for tests.
+- Inputs are `Case`, `Answer` (already classified per §3.3) and `Tick` objects. T-0004's
+  classifier, identity check, features and news-bar flag have to supply them.
+- `support.snapshot_quote`, `decidable` and `news_covered` may duplicate T-0004's logic.
 - A2 needs a test against T-0004's news features once merged.
-- Replay (§1.5) fails closed: `Simulator(replay=True)` raises on any news strategy, with or
-  without a threshold. Replay callers build copies with `replay_copy`
-  (`test_sim_boundaries.py`).
-- §3.4 "mismatch before the first shadow snapshot means not tested" is left to the caller
-  (pass `models={m: "not tested"}`); the simulator itself freezes at the mismatch.
-- §6.1's 1,000-valid-score minimum is not in `choose_threshold` (calibration, T-0005).
+- §3.4 "mismatch before the first shadow snapshot means not tested" is left to the caller.
+- §6.1's 1,000-valid-score minimum is not in `choose_threshold` (calibration).
 - B1 and B4 are not implemented.
+- The caller must pass the full session calendar, or a deferred freeze past the last given
+  session never takes effect.
 - `engine.py`/`broker.py` still drive `tradebot replay`. Retiring them is a follow-up.
-- Pure Python; ticks are held in memory. Not yet measured on full SIP quote volumes.
-- Merge risk with T-0004: `pyproject.toml`/`uv.lock` (numpy), `README.md`, `PINNED_MODELS`.
+- Pure Python; ticks held in memory; not measured on full SIP volumes.
+- Merge risk with T-0004: `pyproject.toml`/`uv.lock`, `README.md`, `PINNED_MODELS`.
 
 ## Proposals
 
-### Findings for the executive: the plan's numbers
-
-These are errors in the plan's appendix, for the architect task. The tests keep the
-§4.1-correct values, marked `PLAN APPENDIX ERRATUM`.
-
-- **A6** says a position filled at 50.00 has a fill quote with bid 50.02. The fill price is that
-  quote's ask, so the quote is crossed, invalid by §0 and skipped by step 2a. Every other A6
-  number reproduces with fill quote 49.98 / 50.00.
-- **A10** says 1,340 of 3,490 cases are in support after an outage from 10:01 to 13:30. The
-  procedure gives 1,400 (1,390 if not back until after `κ` of 13:30:00), or 800 if the news
-  condition's 60-minute lookback also applies after the reconnect. The conclusion (session
-  excluded) holds in every reading.
-
-### Findings: where the plan is silent or ambiguous
-
-The first needs a decision before the run; the code takes no default.
-
-- **B2 replicate numbering:** `default_rng(20261202 + r)` does not say whether `r` starts at 0
-  or 1. `run_b2(first_replicate=...)` is required.
-
-The rest are required `OpenReadings` parameters, awaiting the executive's answers:
-
-- `exit_check`: step 4 "any exit happened at `x`": that account's own exit, or any exit.
-- `check_taus`: step 4 "`x` is some `τ_i`": every bar's `τ_i`, or eligible bars only.
-- `deferred_freeze`: "first snapshot time `κ_j`": the next eligible bar's, or the next one
-  with a written record.
-- `imputed_sell_fees`: whether an imputed close valuation is charged sell fees.
-
-### Findings: the contract
-
-- The contract asks for `PINNED_MODELS`, which lives in `decision.py`, a file it also assigns
-  to T-0004. I changed that one constant and nothing else.
-- Criterion 2 includes fixtures 18–24 and A11, while non-goals exclude readiness evaluation,
-  M0–M2 and statistics. I implemented only the pure sealing and stopping rules, no statistics.
-- Criterion 3's wording ("no fill or exit uses a quote stamped before submission") conflicts
-  with §4.1 step 7.4. I followed the plan.
+- The contract asks for `PINNED_MODELS`, which lives in `decision.py`, also assigned to
+  T-0004. Only that constant changed.
+- Criterion 2 includes fixtures 18–24 and A11 while non-goals exclude readiness evaluation and
+  statistics. Only the pure sealing and stopping rules were implemented.
+- Criterion 3's wording is narrower than §4.1 step 7.4 and C6; the plan was followed.
