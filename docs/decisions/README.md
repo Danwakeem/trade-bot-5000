@@ -33,3 +33,4 @@ Facts in these files were checked on the date shown. Re-verify them before relyi
 | [D-0021](D-0021-replace-free-panel-model.md) | Replace the free panel model with `perplexity/pplx-decider-v1.2` (amends D-0004) |
 | [D-0022](D-0022-fills-simulated-from-quotes.md) | Simulate fills from quotes, not 1-minute bars (refines D-0003) |
 | [D-0023](D-0023-execution-feed-rule.md) | Execution and cost feed: SIP if available, else IEX |
+| [D-0025](D-0025-edge-test-plan-defaults.md) | Approve the edge-test plan's 18 defaults (stop and target, thresholds, paper-order gate, run timing, publication) |
