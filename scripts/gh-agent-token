@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Print an installation access token of the trade-bot-5000-agents GitHub App,
+# restricted to this repository. stdout is the token and nothing else.
+set +x # never trace the key signature or the token, even under 'bash -x'
+set -euo pipefail
+umask 077
+
+REPO=Danwakeem/trade-bot-5000
+API=https://api.github.com
+
+die() {
+  echo "gh-agent-token: $*" >&2
+  exit 1
+}
+
+[ $# -eq 0 ] || die "takes no arguments"
+for tool in openssl curl jq; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool not found on PATH"
+done
+
+conf=${HOME:?}/.config/trade-bot-5000
+app=$conf/github-app.json
+key=$conf/github-app.pem
+cache=$conf/github-token-cache.json
+
+# Checked before the cache: without the App's credentials nothing is handed out.
+[ -r "$app" ] || die "cannot read $app (the App is set up by the founder)"
+[ -r "$key" ] || die "cannot read $key (the App is set up by the founder)"
+app_id=$(jq -er '.app_id | numbers' "$app" 2>/dev/null) || die "no numeric app_id in $app"
+
+# Reuse the cached token until 5 minutes before it expires. TZ=UTC works around
+# jq builds whose fromdateiso8601 applies the local DST offset.
+if [ -r "$cache" ] && token=$(TZ=UTC jq -er --argjson id "$app_id" \
+  'select(.app_id == $id and (.expires_at | fromdateiso8601) - now > 300) | .token | strings | select(. != "")' \
+  "$cache" 2>/dev/null); then
+  printf '%s\n' "$token"
+  exit 0
+fi
+
+b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+
+now=$(jq -n 'now | floor')
+header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+claims=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' $((now - 60)) $((now + 540)) "$app_id" | b64url)
+signature=$(printf '%s.%s' "$header" "$claims" | openssl dgst -sha256 -sign "$key" 2>/dev/null | b64url) ||
+  die "openssl could not sign with $key"
+jwt=$header.$claims.$signature
+
+# api METHOD PATH WANT-STATUS [curl args]: sets $body. The JWT goes to curl on
+# stdin (printf is a builtin), so it never appears in a process argument list.
+# -q (which must come first) ignores ~/.curlrc, which could enable tracing.
+api() {
+  local method=$1 path=$2 want=$3 response status
+  shift 3
+  response=$(printf 'header = "Authorization: Bearer %s"\n' "$jwt" |
+    curl -q --silent --show-error --max-time 30 --config - --request "$method" \
+      --header 'Accept: application/vnd.github+json' --write-out '\n%{http_code}' \
+      "$@" "$API$path") || die "$method $path: request failed"
+  status=${response##*$'\n'}
+  body=${response%$'\n'*}
+  # Only GitHub's message is shown, never the response body.
+  [ "$status" = "$want" ] ||
+    die "$method $path: HTTP $status: $(printf '%s' "$body" | jq -r '.message // empty' 2>/dev/null || true)"
+}
+
+api GET "/repos/$REPO/installation" 200
+installation=$(printf '%s' "$body" | jq -er '.id | numbers' 2>/dev/null) || die "no installation id in the response"
+
+api POST "/app/installations/$installation/access_tokens" 201 --data "{\"repositories\":[\"${REPO#*/}\"]}"
+# Refuse a token that GitHub does not report as limited to exactly this repository.
+printf '%s' "$body" | jq -e --arg repo "$REPO" '[.repositories[]?.full_name] == [$repo]' >/dev/null 2>&1 ||
+  die "the token is not restricted to $REPO; discarding it"
+token=$(printf '%s' "$body" | jq -er '.token | strings | select(test("^[A-Za-z0-9._-]+$"))' 2>/dev/null) ||
+  die "no usable token in the response"
+
+# mktemp creates the file 0600; the rename makes the update atomic.
+new=$(mktemp "$conf/.token-cache.XXXXXX") || die "cannot write in $conf"
+trap 'rm -f "$new"' EXIT
+printf '%s' "$body" | jq --argjson id "$app_id" '{app_id: $id, token, expires_at}' >"$new"
+mv "$new" "$cache"
+
+printf '%s\n' "$token"

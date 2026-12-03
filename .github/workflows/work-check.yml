@@ -1,0 +1,26 @@
+name: work-check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  work-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest] # Linux only; keep the matrix so the required check name stays "work-check (ubuntu-latest)"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # push runs need the merge-base with origin/main
+          persist-credentials: false
+
+      # All checks live in the script, so CI and local runs cannot drift.
+      - name: Checks
+        run: scripts/ci-local --no-merge

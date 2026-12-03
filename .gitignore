@@ -1,0 +1,29 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+
+# Per-task git worktrees used by agents
+.worktrees/
+
+# Market data, decision logs and bot state stay local (D-0016)
+data/
+state/
+*.duckdb
+*.duckdb.wal
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Dashboard
+node_modules/
+dist/
+
+# OS
+.DS_Store

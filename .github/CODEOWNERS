@@ -1,0 +1,17 @@
+# PRs that touch these paths need the founder's approval (D-0015), enforced by the
+# "Require review from Code Owners" branch rule. Last matching pattern wins.
+#
+# When code for order placement, the broker client, endpoint configuration, risk limits,
+# the kill switch, key handling, the tunnel or the dashboard login is added, add its paths
+# here in the same PR (which the founder then reviews).
+
+/AGENTS.md          @Danwakeem
+/opencode.jsonc     @Danwakeem
+/.opencode/         @Danwakeem
+/.github/           @Danwakeem
+/docs/decisions/    @Danwakeem
+/scripts/agent-git  @Danwakeem
+/scripts/agent-gh   @Danwakeem
+/scripts/gh-agent-token @Danwakeem
+/scripts/ci-local   @Danwakeem
+/.gitignore         @Danwakeem

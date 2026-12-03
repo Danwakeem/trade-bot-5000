@@ -1,0 +1,80 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // The executive agent is the default entry point for founder requests.
+  "default_agent": "executive",
+  // Organization-wide guardrails. Last matching rule wins; agent rules in .opencode/agents/*.md are appended after these.
+  // Text matching, not a sandbox. No "ask" rules: routine, reversible work is allowed; anything reserved for the
+  // founder (spending, provisioning, publishing, live trading, keys, repo administration) is denied, so the agent
+  // stops and reports the need, and the executive escalates it.
+  "permissions": [
+    // Agents act on GitHub only as trade-bot-5000-agents[bot], through scripts/agent-git and scripts/agent-gh.
+    // Raw git commit/network commands and raw gh would use the founder's identity, so they are denied.
+    { "action": "shell", "resource": "git push*", "effect": "deny" },
+    { "action": "shell", "resource": "git commit*", "effect": "deny" },
+    { "action": "shell", "resource": "git merge*", "effect": "deny" },
+    { "action": "shell", "resource": "git rebase*", "effect": "deny" },
+    { "action": "shell", "resource": "git cherry-pick*", "effect": "deny" },
+    { "action": "shell", "resource": "git revert*", "effect": "deny" },
+    { "action": "shell", "resource": "git tag*", "effect": "deny" },
+    { "action": "shell", "resource": "gh *", "effect": "deny" },
+    { "action": "shell", "resource": "*scripts/agent-git *", "effect": "allow" },
+    { "action": "shell", "resource": "*scripts/agent-gh *", "effect": "allow" },
+    { "action": "shell", "resource": "*scripts/agent-gh *--admin*", "effect": "deny" },
+    // Pushes to main are blocked by GitHub's ruleset on main (PR required, the App is never a bypass actor),
+    // not here: the founder removed the harness rules on 2026-12-02 (D-0015).
+    // Running the token minter directly would put a live token into the agent's context; only the wrappers call it.
+    { "action": "shell", "resource": "*gh-agent-token*", "effect": "deny" },
+    { "action": "shell", "resource": "*scripts/gh-agent-token", "effect": "deny" },
+    { "action": "shell", "resource": "*scripts/gh-agent-token *", "effect": "deny" },
+    { "action": "shell", "resource": "bash *gh-agent-token*", "effect": "deny" },
+    { "action": "shell", "resource": "sh *gh-agent-token*", "effect": "deny" },
+    // Credentials: the GitHub App key, token cache and the bot's API keys live in ~/.config/trade-bot-5000/.
+    // Never readable by agents (the wrappers and the bot read them internally).
+    { "action": "shell", "resource": "*.config/trade-bot-5000*", "effect": "deny" },
+    { "action": "shell", "resource": "*.config/spectral-plane*", "effect": "deny" },
+    { "action": "shell", "resource": "*github-app.pem*", "effect": "deny" },
+    { "action": "read", "resource": "~/.config/trade-bot-5000/*", "effect": "deny" },
+    { "action": "edit", "resource": "~/.config/trade-bot-5000/*", "effect": "deny" },
+    { "action": "read", "resource": "~/.config/spectral-plane/*", "effect": "deny" },
+    // Never change the source factory.
+    { "action": "edit", "resource": "/Users/danwakeem/projects/spectral-plane/*", "effect": "deny" },
+    // Notion stays off (D-0013).
+    { "action": "notion_*", "resource": "*", "effect": "deny" },
+    // Paper trading only. The live trading host is denied; paper-api.alpaca.markets does not match these.
+    { "action": "shell", "resource": "*://api.alpaca.markets*", "effect": "deny" },
+    { "action": "shell", "resource": "* api.alpaca.markets*", "effect": "deny" },
+    // Agents may use OpenTunnel and must remove tunnels after use (D-0019). Other tunnel tools stay denied.
+    { "action": "shell", "resource": "cloudflared *", "effect": "deny" },
+    { "action": "shell", "resource": "ngrok *", "effect": "deny" },
+    // Catastrophic deletes (best-effort text matching, not a sandbox). Other local cleanup is allowed.
+    { "action": "shell", "resource": "sudo *", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf /", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf ~", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf ~/", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf $HOME", "effect": "deny" },
+    { "action": "shell", "resource": "rm -rf $HOME/", "effect": "deny" },
+    // Spending, cloud provisioning and publishing are founder decisions.
+    { "action": "shell", "resource": "aws *", "effect": "deny" },
+    { "action": "shell", "resource": "wrangler *", "effect": "deny" },
+    { "action": "shell", "resource": "npx wrangler *", "effect": "deny" },
+    { "action": "shell", "resource": "terraform *", "effect": "deny" },
+    { "action": "shell", "resource": "tofu *", "effect": "deny" },
+    { "action": "shell", "resource": "pulumi *", "effect": "deny" },
+    { "action": "shell", "resource": "cdk *", "effect": "deny" },
+    { "action": "shell", "resource": "sst *", "effect": "deny" },
+    { "action": "shell", "resource": "npm publish*", "effect": "deny" },
+    { "action": "shell", "resource": "pnpm publish*", "effect": "deny" },
+    { "action": "shell", "resource": "uv publish*", "effect": "deny" },
+    { "action": "cloudflare-api_*", "resource": "*", "effect": "deny" },
+    { "action": "aws-mcp_*", "resource": "*", "effect": "deny" },
+    { "action": "posthog_*", "resource": "*", "effect": "deny" },
+    // Secrets (denied, so never prompts).
+    { "action": "read", "resource": "*.env", "effect": "deny" },
+    { "action": "read", "resource": "*.env.*", "effect": "deny" },
+    { "action": "edit", "resource": "*.env", "effect": "deny" },
+    { "action": "edit", "resource": "*.env.*", "effect": "deny" },
+    { "action": "shell", "resource": "*cat *.env*", "effect": "deny" },
+    { "action": "read", "resource": "*.env.example", "effect": "allow" },
+    { "action": "edit", "resource": "*.env.example", "effect": "allow" }
+  ]
+}

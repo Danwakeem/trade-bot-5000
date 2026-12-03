@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Run git as trade-bot-5000-agents[bot]. Fails closed: without a bot
+# token git does not run.
+#
+# Only push, fetch and ls-remote reach GitHub. They run in a throwaway git
+# directory that shares the repository's objects but none of its configuration
+# (nor the user's or the system's), against the URL below. No stored header,
+# helper, netrc entry, remote or URL rewrite can apply to them.
+# Every other command runs in the repository with all transports disabled.
+#
+#   agent-git [-C DIR] push [-q] [-u] [origin [BRANCH|SRC:DST]]
+#   agent-git [-C DIR] fetch [-q] [origin]
+#   agent-git [-C DIR] ls-remote [--exit-code|--heads|--tags|-q] [origin [PATTERN...]]
+#   agent-git ANY-OTHER-GIT-COMMAND
+set +x # never trace the token, even under 'bash -x'
+set -euo pipefail
+umask 077
+
+URL=https://github.com/Danwakeem/trade-bot-5000.git
+
+die() {
+  echo "agent-git: $*" >&2
+  exit 1
+}
+
+here=$(cd "$(dirname "$0")" && pwd)
+token=$("$here/gh-agent-token") && [ -n "$token" ] ||
+  die "no bot token; not running git (there is no fallback to another identity)"
+
+app=${HOME:?}/.config/trade-bot-5000/github-app.json
+slug=$(jq -er '.slug | strings | select(test("^[A-Za-z0-9-]+$"))' "$app" 2>/dev/null) || die "no slug in $app"
+bot_id=$(jq -r '.bot_user_id // empty' "$app")
+if [ -z "$bot_id" ]; then
+  # Looked up once, then kept in the App's json.
+  bot_id=$("$here/agent-gh" api "users/$slug%5Bbot%5D" --jq .id) || die "cannot look up the user id of ${slug}[bot]"
+  [[ $bot_id =~ ^[0-9]+$ ]] || die "unexpected user id for ${slug}[bot]"
+  new=$(mktemp "${app%/*}/.app.XXXXXX") || die "cannot write next to $app"
+  { jq --argjson id "$bot_id" '.bot_user_id = $id' "$app" >"$new" && mv "$new" "$app"; } || die "cannot update $app"
+fi
+[[ $bot_id =~ ^[0-9]+$ ]] || die "bot_user_id in $app is not a number"
+
+export GIT_AUTHOR_NAME="${slug}[bot]" GIT_COMMITTER_NAME="${slug}[bot]"
+export GIT_AUTHOR_EMAIL="$bot_id+${slug}[bot]@users.noreply.github.com"
+export GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+export GIT_SSH_COMMAND=false GIT_TERMINAL_PROMPT=0
+
+dirs=()
+while [ "${1-}" = -C ] && [ $# -ge 2 ]; do
+  dirs+=(-C "$2")
+  shift 2
+done
+
+case ${1-} in
+  push | fetch | ls-remote) command=$1 && shift ;;
+  *)
+    # An empty allow-list beats any protocol.*.allow setting, so pull, clone,
+    # aliases and the like cannot reach a remote with the founder's credentials.
+    export GIT_ALLOW_PROTOCOL=none
+    exec git ${dirs[@]+"${dirs[@]}"} -c credential.helper= -c core.askPass= \
+      -c commit.gpgSign=false -c tag.gpgSign=false "$@"
+    ;;
+esac
+
+# repo ARGS...: local git in the repository the caller chose.
+repo() { git ${dirs[@]+"${dirs[@]}"} "$@"; }
+
+flags=() args=() upstream=0
+while [ $# -gt 0 ]; do
+  case $command:$1 in
+    push:-u | push:--set-upstream) upstream=1 ;;
+    *:-q | *:--quiet) flags+=(--quiet) ;;
+    ls-remote:--exit-code | ls-remote:--heads | ls-remote:--branches | ls-remote:--tags) flags+=("$1") ;;
+    *:-*) die "$command: option '$1' is not supported" ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+set -- ${args[@]+"${args[@]}"}
+# The repository may be named, but the URL used is always $URL.
+if [ $# -gt 0 ]; then
+  [ "$1" = origin ] || [ "$1" = "$URL" ] || die "$command: only 'origin' ($URL) is supported, not '$1'"
+  shift
+fi
+
+objects=$(repo rev-parse --path-format=absolute --git-path objects) || die "not inside a git repository"
+
+case $command in
+  fetch) [ $# -eq 0 ] || die "fetch: it always fetches all branches; give no refspec" ;;
+  push)
+    [ $# -le 1 ] || die "push: one branch at a time"
+    current=$(repo symbolic-ref --quiet --short HEAD || true)
+    spec=${1-$current}
+    [[ $spec != +* ]] || die "push: forced updates are not allowed"
+    src=${spec%%:*}
+    dst=${spec#*:} # the whole spec when there is no colon
+    [ "$dst" != HEAD ] || dst=$current
+    dst=${dst#refs/heads/}
+    { [ -n "$src" ] && git check-ref-format "refs/heads/$dst"; } ||
+      die "push: need a branch or SRC:DST (deleting is not supported), got '$spec'"
+    sha=$(repo rev-parse --verify --quiet "$src^{commit}") || die "push: '$src' is not a commit"
+    ;;
+esac
+
+iso=$(mktemp -d "${TMPDIR:-/tmp}/agent-git.XXXXXX") || die "cannot create a temporary directory"
+trap 'rm -rf "$iso"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# The helper reads the token from the environment, so only the variable's name is
+# in git's argument list.
+# shellcheck disable=SC2016 # expanded by the helper's shell, not here
+helper='!f() { test "$1" = get && printf "username=x-access-token\npassword=%s\n" "$AGENT_GIT_TOKEN"; }; f'
+
+# isolated ARGS...: git with no configuration but what is given here.
+isolated() (
+  exec_path=${GIT_EXEC_PATH-}
+  unset "${!GIT_@}" XDG_CONFIG_HOME NETRC
+  [ -z "$exec_path" ] || export GIT_EXEC_PATH="$exec_path" # where git is installed
+  export HOME="$iso" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  export GIT_DIR="$iso/git" GIT_OBJECT_DIRECTORY="$objects"
+  export GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0 AGENT_GIT_TOKEN="$token"
+  exec git -c "credential.https://github.com.helper=$helper" "$@"
+)
+# An empty template: no hooks.
+isolated init --quiet --bare --template= || die "cannot prepare the isolated git directory"
+
+case $command in
+  ls-remote) isolated ls-remote ${flags[@]+"${flags[@]}"} "$URL" "$@" ;;
+  push)
+    isolated push ${flags[@]+"${flags[@]}"} "$URL" "$sha:refs/heads/$dst"
+    # What a push to the remote would have recorded locally.
+    repo update-ref "refs/remotes/origin/$dst" "$sha"
+    if [ "$upstream" -eq 1 ]; then
+      [ "$src" != HEAD ] || src=$current
+      if repo show-ref --verify --quiet "refs/heads/$src"; then
+        repo config "branch.$src.remote" origin
+        repo config "branch.$src.merge" "refs/heads/$dst"
+      fi
+    fi
+    ;;
+  fetch)
+    # Start from what is already known, so only new objects are downloaded.
+    repo for-each-ref --format='%(if)%(symref)%(then)%(else)create %(refname) %(objectname)%(end)' refs/remotes/origin |
+      sed '/^$/d' | isolated update-ref --stdin
+    isolated fetch ${flags[@]+"${flags[@]}"} --no-tags --no-write-fetch-head "$URL" '+refs/heads/*:refs/remotes/origin/*'
+    isolated for-each-ref --format='update %(refname) %(objectname)' refs/remotes/origin | repo update-ref --stdin
+    ;;
+esac

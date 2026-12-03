@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Run gh as trade-bot-5000-agents[bot]; all arguments are passed through.
+# Fails closed: without a bot token gh does not run, so it never uses the
+# founder's login.
+set +x
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+token=$("$here/gh-agent-token") && [ -n "$token" ] || {
+  echo "agent-gh: no bot token; not running gh (there is no fallback to another identity)" >&2
+  exit 1
+}
+
+unset GITHUB_TOKEN GH_DEBUG DEBUG
+export GH_TOKEN=$token GH_HOST=github.com GH_PROMPT_DISABLED=1
+# gh runs git for some commands. That git gets no transport at all, so it cannot
+# reach GitHub with a key, header or credential of the founder's.
+export GIT_ALLOW_PROTOCOL=none GIT_SSH_COMMAND=false GIT_TERMINAL_PROMPT=0
+exec gh "$@"

@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+# The CI checks, run identically by GitHub Actions and locally (see work/README.md).
+# Targets Linux bash (as on the CI runners). The /bin/bash 3.x step is opt-in: CI_LOCAL_BASH32=1.
+# Functions run indirectly (trap, step "$@") look unused to shellcheck.
+# shellcheck disable=SC2317,SC2329
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: ci-local [--base REF] [--no-merge [--context CONTEXT]]
+
+Default: merge HEAD into REF (default origin/main) in a temporary worktree and
+run the checks there. Only committed changes are tested. Fetch first.
+
+  --base REF   merge target and contract-diff base
+  --no-merge   check the current tree (used by CI)
+  --context C  with --no-merge, picks the base: pull_request or main use HEAD^1,
+               branch uses the merge-base with origin/main. Default: from
+               GITHUB_EVENT_NAME and GITHUB_REF_NAME, else the checked-out branch
+  -h, --help
+
+Exit codes: 0 all steps pass, 1 a step or the merge failed, 2 usage error,
+129/130/143 interrupted
+EOF
+}
+
+die() {
+  echo "ci-local: $*" >&2
+  exit 2
+}
+
+exec 2>&1 # one ordered log, ready to post on a PR
+
+base='' head='' context='' no_merge=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --no-merge) no_merge=1 ;;
+    --context)
+      case ${2-} in
+        pull_request | main | branch) context=$2 ;;
+        *) die "--context must be pull_request, main or branch" ;;
+      esac
+      shift
+      ;;
+    --base | --head) # --head is internal: it labels the header of the inner run
+      [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
+      case $2 in -*) die "not a commit: '$2'" ;; esac
+      if [ "$1" = --base ]; then base=$2; else head=$2; fi
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage
+      die "unknown argument '$1'"
+      ;;
+  esac
+  shift
+done
+[ -z "$context" ] || [ "$no_merge" -eq 1 ] || die "--context needs --no-merge"
+
+command -v git >/dev/null 2>&1 || {
+  echo "FAIL: git not found on PATH (install: brew install git, or apt-get install git)"
+  exit 1
+}
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE # set when run from a git hook
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+cd "$repo" || die "cannot enter $repo"
+
+sha() { git rev-parse --verify --quiet "$1^{commit}"; }
+
+trap 'echo "ci-local: interrupted"; exit 129' HUP
+trap 'echo "ci-local: interrupted"; exit 130' INT
+trap 'echo "ci-local: interrupted"; exit 143' TERM
+
+# --- default mode: build the merge commit, then run this script inside it ---
+
+tmp=''
+# EXIT trap: runs on success, failure and interrupt. A checkout that cannot be
+# removed turns a passing run into a failure.
+cleanup() {
+  local status=$?
+  trap '' HUP INT TERM # a second signal must not stop the cleanup
+  [ -n "$tmp" ] || return
+  cd "$repo" || cd /
+  chmod -R u+rwX "$tmp" # test output may be read-only; symlinks are not followed
+  git worktree remove -f -f "$tmp/merge" >/dev/null 2>&1
+  rm -rf "$tmp"
+  # If git could not delete it, drop the registration now that the files are gone.
+  [ -e "$tmp" ] || git worktree remove -f -f "$tmp/merge" >/dev/null 2>&1
+  if [ -e "$tmp" ] || git worktree list --porcelain | grep -q "/${tmp##*/}/merge\$"; then
+    echo "FAIL: cleanup: could not remove the temporary checkout $tmp/merge"
+    echo "Remove $tmp by hand, then run: git worktree prune"
+    echo "ci-local: FAIL"
+    [ "$status" -ne 0 ] || status=1
+  fi
+  exit "$status"
+}
+
+if [ "$no_merge" -eq 0 ]; then
+  base=${base:-origin/main}
+  base_sha=$(sha "$base") || die "not a commit: '$base' (is it fetched? try: git fetch origin)"
+  head_sha=$(sha HEAD) || die "HEAD has no commit"
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "ci-local: WARNING: uncommitted changes are NOT tested"
+  fi
+  trap cleanup EXIT
+  # An explicit template: macOS 'mktemp -d' alone ignores TMPDIR.
+  tmp_root=${TMPDIR:-/tmp}
+  tmp=$(mktemp -d "${tmp_root%/}/ci-local.XXXXXX") || die "cannot create a temporary directory"
+  git -c core.hooksPath=/dev/null worktree add --quiet --detach "$tmp/merge" "$base_sha" ||
+    die "cannot create a temporary worktree"
+  cd "$tmp/merge" || die "cannot enter the temporary worktree"
+  if ! git -c core.hooksPath=/dev/null -c user.name=ci-local -c user.email=ci-local@localhost \
+    -c commit.gpgsign=false merge --no-ff --no-edit --quiet "$head_sha"; then
+    echo "FAIL: merge of $head_sha into $base ($base_sha) failed. Conflicting files:"
+    git -c core.quotePath=false diff --name-only --diff-filter=U | sed 's/^/  /'
+    echo "Merge or rebase $base into your branch, resolve, commit and run again."
+    exit 1
+  fi
+  if [ ! -f scripts/ci-local ]; then
+    echo "FAIL: scripts/ci-local does not exist in the merged tree"
+    exit 1
+  fi
+  # The merged tree's copy runs the steps, exactly as on GitHub.
+  "$BASH" scripts/ci-local --no-merge --base "$base_sha" --head "$head_sha"
+  exit
+fi
+
+# --- the checks ---
+
+# The base follows from the context (the event and ref), never from where HEAD is.
+#   pull_request: HEAD is the merge commit, so HEAD^1 is the PR base
+#   main:         HEAD^1 is the previous main
+#   branch:       the merge-base with origin/main covers the whole branch
+if [ -z "$base" ]; then
+  if [ -z "$context" ]; then
+    if [ "${GITHUB_EVENT_NAME-}" = pull_request ]; then
+      context=pull_request
+    else
+      if [ -n "${GITHUB_EVENT_NAME-}" ]; then
+        ref=${GITHUB_REF_NAME-}
+      else
+        ref=$(git symbolic-ref --quiet --short HEAD) # empty when detached
+      fi
+      if [ "$ref" = main ]; then context=main; else context=branch; fi
+    fi
+  fi
+  case $context in
+    branch) base=$(git merge-base HEAD origin/main) || base='' ;;
+    *) base='HEAD^1' ;;
+  esac
+fi
+base_sha=''
+[ -z "$base" ] || base_sha=$(sha "$base") || base_sha=''
+merge_sha=none
+if [ -z "$head" ]; then
+  if head=$(sha 'HEAD^2'); then merge_sha=$(sha HEAD); else head=$(sha HEAD); fi
+elif [ "$(sha HEAD)" != "$head" ] && [ "$(sha HEAD)" != "$base_sha" ]; then
+  merge_sha=$(sha HEAD)
+fi
+
+old_bash=0
+# shellcheck disable=SC2016 # expanded by /bin/bash, not here
+if [ "${CI_LOCAL_BASH32:-0}" = 1 ] && [ -x /bin/bash ] && [ "$(/bin/bash -c 'echo "${BASH_VERSINFO[0]}"')" = 3 ]; then old_bash=1; fi
+
+echo "== ci-local =="
+echo "base:       ${base_sha:-unknown}"
+echo "head:       $head"
+echo "merge:      $merge_sha"
+# shellcheck disable=SC2016
+echo "bash:       $(bash -c 'echo "$BASH_VERSION"')"
+# shellcheck disable=SC2016
+[ -x /bin/bash ] && echo "/bin/bash:  $(/bin/bash -c 'echo "$BASH_VERSION"')"
+if command -v shellcheck >/dev/null 2>&1; then
+  echo "shellcheck: $(shellcheck --version | sed -n 's/^version: //p')"
+else
+  echo "shellcheck: not found"
+fi
+
+summary=''
+failed=0
+
+record() { # record RESULT NAME
+  summary="$summary$1  $2
+"
+  echo "-- $1: $2"
+  [ "$1" != FAIL ] || failed=1
+}
+
+step() { # step NAME COMMAND...
+  local name=$1
+  shift
+  echo
+  echo "== $name =="
+  if "$@"; then record PASS "$name"; else record FAIL "$name"; fi
+}
+
+# run_tests BASH: run every test suite; finding none is a failure.
+run_tests() {
+  local suite status=0
+  for suite in scripts/*.test.sh; do
+    [ -f "$suite" ] || { echo "no test suites match scripts/*.test.sh"; return 1; }
+    "$1" "$suite" || status=1
+  done
+  return "$status"
+}
+
+old_bash_checks() {
+  local status=0
+  /bin/bash scripts/work-check lint || status=1
+  run_tests /bin/bash || status=1
+  return "$status"
+}
+
+lint_scripts() {
+  command -v shellcheck >/dev/null 2>&1 || {
+    echo "shellcheck not found on PATH (install: brew install shellcheck, or apt-get install shellcheck)"
+    return 1
+  }
+  shellcheck scripts/*
+}
+
+contract_guard() {
+  # The repository's first commit has no earlier contracts it could have changed.
+  if [ -z "$base_sha" ] && [ "$(git rev-list --parents -n 1 HEAD)" = "$(sha HEAD)" ]; then
+    echo "first commit of the repository: no earlier contracts to compare"
+    return 0
+  fi
+  [ -n "$base_sha" ] || {
+    echo "no base commit: fetch origin/main with full history (CI: fetch-depth: 0)"
+    return 1
+  }
+  bash scripts/work-check contract-diff "$base_sha"
+}
+
+step "1 lint (default bash)" bash scripts/work-check lint
+step "2 tests (default bash)" run_tests bash
+if [ "$old_bash" -eq 1 ]; then
+  step "3 lint and tests (/bin/bash 3.x)" old_bash_checks
+else
+  echo
+  echo "step 3 is not applicable: opt-in with CI_LOCAL_BASH32=1 when /bin/bash is bash 3.x"
+  record N/A "3 lint and tests (/bin/bash 3.x)"
+fi
+step "4 shellcheck" lint_scripts
+step "5 contract-diff" contract_guard
+
+echo
+echo "== summary (head $head) =="
+printf '%s' "$summary"
+if [ "$failed" -eq 0 ]; then echo "ci-local: PASS"; else echo "ci-local: FAIL"; fi
+exit "$failed"

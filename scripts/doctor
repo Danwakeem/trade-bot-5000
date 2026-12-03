@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Check that this machine has the tools and local files this repository needs
+# (see README, "Set up a machine"). Reads no secrets: credential files are
+# checked for existence and permissions only, never opened.
+# Must run on bash 3.2: no associative arrays, mapfile or ${var,,}.
+set -u
+
+usage() {
+  cat <<'EOF'
+Usage: doctor [-h|--help]
+
+Checks the tools and local files this repository needs on this machine.
+  FAIL  required and missing or wrong (agents or CI tooling will not work)
+  WARN  not needed yet, needed later for bot or dashboard work
+Reads no secrets: credential files are checked for existence and permissions.
+
+Exit codes: 0 nothing required is missing, 1 something required is missing,
+2 usage error
+EOF
+}
+
+case ${1-} in
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  '') ;;
+  *)
+    usage >&2
+    echo "doctor: unknown argument '$1'" >&2
+    exit 2
+    ;;
+esac
+
+if [ "$(uname -s)" = Darwin ]; then mac=1; else mac=0; fi
+fails=0
+warns=0
+
+pass() { echo "PASS  $1"; }
+fail() {
+  echo "FAIL  $1"
+  fails=$((fails + 1))
+}
+warn() {
+  echo "WARN  $1"
+  warns=$((warns + 1))
+}
+
+# tool NAME LEVEL WHY MAC_HINT LINUX_HINT
+tool() {
+  local name=$1 level=$2 why=$3 hint
+  if [ "$mac" -eq 1 ]; then hint=$4; else hint=$5; fi
+  if command -v "$name" >/dev/null 2>&1; then
+    pass "$name ($(command -v "$name"))"
+  elif [ "$level" = required ]; then
+    fail "$name: not found ($why). Install: $hint"
+  else
+    warn "$name: not found ($why). Install: $hint"
+  fi
+}
+
+# mode FILE: print the permission string, e.g. -rw-------. ls is used because
+# stat's flags differ between macOS and Linux; FILE is one of our fixed names.
+# shellcheck disable=SC2012
+mode() { ls -l "$1" | awk '{ print substr($1, 1, 10) }'; }
+
+# secret FILE LEVEL WHY HINT: must exist and be readable by its owner only.
+secret() {
+  local file=$1 level=$2 why=$3 hint=$4 name m
+  name=${file##*/}
+  if [ ! -f "$file" ]; then
+    if [ "$level" = required ]; then
+      fail "$name: missing ($why). $hint"
+    else
+      warn "$name: missing ($why). $hint"
+    fi
+    return
+  fi
+  m=$(mode "$file")
+  case $m in
+    -rw------- | -r--------) pass "$name (exists, $m)" ;;
+    *) fail "$name: permissions are $m, must be owner-only. Run: chmod 600 $file" ;;
+  esac
+}
+
+echo "== tools: repository, CI tooling and agent GitHub identity =="
+tool git required "everything" "brew install git" "apt-get install git"
+tool gh required "agents' GitHub calls via scripts/agent-gh" "brew install gh" "see https://github.com/cli/cli#installation"
+tool jq required "scripts/agent-git and scripts/gh-agent-token" "brew install jq" "apt-get install jq"
+tool openssl required "minting the agent GitHub token" "brew install openssl" "apt-get install openssl"
+tool curl required "minting the agent GitHub token" "brew install curl" "apt-get install curl"
+tool shellcheck required "scripts/ci-local step 4" "brew install shellcheck" "apt-get install shellcheck"
+tool opencode required "running the agents" "see https://opencode.ai" "see https://opencode.ai"
+
+# The scripts run with the first bash on PATH (#!/usr/bin/env bash); macOS /bin/bash is 3.2.
+# shellcheck disable=SC2016 # expanded by the bash on PATH, not here
+major=$(bash -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)
+case $major in
+  '' | *[!0-9]*) fail "bash: cannot run 'bash' from PATH. Install: brew install bash (macOS)" ;;
+  *)
+    if [ "$major" -ge 5 ]; then
+      pass "bash $major.x on PATH"
+    else
+      fail "bash: the first bash on PATH is $major.x, need 5 or newer. Install: brew install bash, and put Homebrew's bin first on PATH"
+    fi
+    ;;
+esac
+
+echo
+echo "== tools: needed later (bot, dashboard, tunnels) =="
+tool uv later "Python 3.13 bot, D-0007" "brew install uv" "see https://docs.astral.sh/uv/getting-started/installation/"
+tool node later "dashboard build, D-0011" "brew install node" "see https://nodejs.org/en/download"
+tool pnpm later "dashboard build, D-0011" "brew install pnpm" "npm install -g pnpm"
+tool opentunnel later "remote dashboard access, D-0012" "brew install anomalyco/tap/opentunnel" "npm install -g opentunnel"
+
+dir=${HOME:?}/.config/trade-bot-5000
+echo
+echo "== local credentials in ~/.config/trade-bot-5000 (existence and permissions only) =="
+secret "$dir/github-app.json" required "agents cannot push or open PRs" \
+  "Copy it from a machine that has it (it holds the App ID, no secret)."
+secret "$dir/github-app.pem" required "agents cannot push or open PRs" \
+  "On GitHub: Settings > Developer settings > GitHub Apps > trade-bot-5000-agents > Private keys > Generate a private key; save it here with chmod 600."
+secret "$dir/bot.env" later "needed before recording data or calling models" \
+  "See README, 'Keys'."
+
+echo
+echo "Not checked: OpenCode sign-in to the claude-agent and openai providers (D-0014)."
+echo
+if [ "$fails" -eq 0 ]; then
+  echo "doctor: OK ($warns warning(s))"
+else
+  echo "doctor: $fails required item(s) missing or wrong, $warns warning(s)"
+fi
+[ "$fails" -eq 0 ]
