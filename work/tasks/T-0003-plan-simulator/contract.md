@@ -1,7 +1,7 @@
 ---
 id: T-0003
 title: Implement the pre-registered simulator and strategies offline
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: worker
 reviewer: reviewer

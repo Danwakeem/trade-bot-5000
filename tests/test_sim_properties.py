@@ -293,7 +293,8 @@ def test_spread_fees_and_gap_add_up_to_the_cost_against_mids():
 def test_nothing_shown_before_the_run_contains_pnl():
     result = simulator([tick("10:15:01", 50.00, 50.02)], [case()]).run()
     counts = result.counts()[(M1, name())]
-    assert counts["closed:time"] == counts["imputed"] == 1
+    assert counts["closed"] == counts["imputed"] == 1
+    assert set(counts) == {"closed", "imputed", "halted_days"}  # no stop or target split
     shown = repr(result) + repr(result.counts()) + repr(list(result.accounts.values())[0].halted)
     for secret in ("realized", "fees", "-0.78", "50.0"):
         assert secret not in shown
@@ -368,6 +369,12 @@ def test_b2_replicates_are_reproducible_and_match_count_and_exact_durations():
         ).daily
         == first.daily
     )
+
+
+def test_b2_takes_the_matched_trades_with_their_durations():
+    result = simulator([tick("10:15:01", 50.00, 50.02)], [case()]).run()
+    (trade,) = result.matched(M1, name())
+    assert trade == Completed(DAY, "FAKE", at("10:15:01.500"), 300 * SEC)  # imputed: g - f
 
 
 def test_b2_discards_a_replicate_with_no_acceptable_candidate():

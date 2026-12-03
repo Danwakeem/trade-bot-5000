@@ -23,6 +23,7 @@ from tradebot.strategies import (
     EQUITY,
     MAX_EXPOSURE,
     MAX_POSITIONS,
+    Completed,
     ModelStrategy,
     Momentum,
     Strategy,
@@ -195,15 +196,26 @@ class Result:
     def completed(self, copy: str, strategy: str) -> list[Position]:
         return [p for p in self.positions(copy, strategy) if p.state == CLOSED]
 
+    def matched(self, copy: str, strategy: str) -> list[Completed]:
+        """The completed trades of one strategy, as B2 takes them (§5.3)."""
+        return [
+            Completed(p.case[0], p.symbol, p.f, p.duration) for p in self.completed(copy, strategy)
+        ]
+
     def counts(self) -> dict[tuple[str, str], Counter]:
-        """Counts and statuses only: safe to expose before the run (§6.2)."""
+        """Counts only: safe to expose before the run (§6.2). Exits are deliberately not
+        split by reason, because stop or target counts are trade outcomes (§12).
+        """
         out: dict[tuple[str, str], Counter] = {}
         for (copy, strategy, _), account in self.accounts.items():
             tally = out.setdefault((copy, strategy), Counter())
             tally["halted_days"] += account.halted
             for p in account.positions:
-                tally[f"{p.state.lower()}:{p.reason}"] += 1
-                tally["imputed"] += p.imputed
+                if p.state == CANCELLED:
+                    tally[f"cancelled:{p.reason}"] += 1
+                else:
+                    tally[p.state.lower()] += 1
+                    tally["imputed"] += p.imputed
         return out
 
 
@@ -403,7 +415,8 @@ class Simulator:
         if not live:
             return
         for position, _ in live:  # the candidate set of step 3c: updates with f < t
-            if position.f is not None and position.f < tick.t and tick.bid < position.low_quote.bid:
+            held = position.state in (OPEN, CLOSING)
+            if held and position.f < tick.t and tick.bid < position.low_quote.bid:
                 position.low_quote = tick
         for position, account in live:  # 2b
             if position.state == CLOSING:
