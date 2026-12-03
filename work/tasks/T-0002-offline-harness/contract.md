@@ -1,7 +1,7 @@
 ---
 id: T-0002
 title: Build the offline replay harness on fixtures and fakes
-status: blocked
+status: in-review
 objective: INIT-001
 assignee: worker
 reviewer: founder

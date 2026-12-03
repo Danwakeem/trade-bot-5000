@@ -5,21 +5,11 @@ author: worker
 
 ## Summary
 
-**Blocked on one step.** The harness is built and passes locally, but the GitHub check fails because the runner has no `uv`, and the workflow step that installs it is not applied: the worker's permissions deny edits under `.github/`, although the contract expects the change. No other way of installing it was used. Apply this to `.github/workflows/work-check.yml` on the PR branch:
-
-```diff
-           persist-credentials: false
- 
-+      # ci-local step 6 needs uv; pipx is preinstalled on the runner.
-+      - name: Install uv
-+        run: pipx install uv==0.13.12
-+
-       # All checks live in the script, so CI and local runs cannot drift.
-```
-
-(`uv 0.13.12` exists on PyPI and is the version used here. uv downloads Python 3.13 itself. The step is untested on GitHub.)
+The harness is built, and `work-check (ubuntu-latest)` is green on PR #3, including the Python tests. The worker's permissions deny edits under `.github/`, so the executive added the `Install uv` workflow step (`pipx install uv==0.13.12`, commit `2c88d11`).
 
 Delivered:
+
+- `.github/workflows/work-check.yml`: pinned `uv` install step.
 
 - `pyproject.toml`, `uv.lock`, `.python-version`: package `tradebot`.
 - `src/tradebot/`: `clock`, `market` (Parquet schemas and loaders), `datasource`, `features`, `news`, `question`, `decision` (client), `broker` (fake), `engine`, `declog`, `config`, `fakes`, `cli`.
@@ -29,7 +19,7 @@ Delivered:
 
 ## Acceptance criteria
 
-1. **Partly met.** `uv run pytest` passes (conftest blocks sockets and removes key variables); `scripts/ci-local` includes the Python checks and passes. The GitHub run **fails** at step 6 (`uv not found on PATH`) until the patch above is applied.
+1. Met. `uv run pytest` passes (conftest blocks sockets and removes key variables); `scripts/ci-local` includes the Python checks and passes locally and on GitHub.
 2. Met. `features.py` filters bars and quotes by `asof` itself. `tests/test_features.py`: later bars and quotes rewritten or appended, features unchanged; a forming bar and a post-close quote are not used.
 3. Met. `tests/test_decision.py` covers timeout (hung call and clock), connection errors, 301/402/403/other non-2xx, malformed bodies, refusal, unknown choice, unpinned ID, unexpected and changed served model or provider; key absent from replies, logs and exception-derived reasons. `tests/test_engine.py::test_no_failure_becomes_a_trade_and_the_key_stays_out_of_the_log` checks the same end to end, including the DuckDB file bytes.
 4. Met. `tests/test_news.py`, and `test_news_appears_only_after_arrival_and_a_refusal_gives_none` over the replay.
@@ -67,7 +57,7 @@ PASS  6 python (ruff, pytest)
 ci-local: PASS
 ```
 
-GitHub, PR #3, same commit: steps 1, 2, 4, 5 PASS; `uv not found on PATH` / `FAIL 6 python (ruff, pytest)`.
+GitHub, PR #3, commit `2c88d11` (run 47036616218): `122 passed`; steps 1, 2, 4, 5 and 6 PASS, step 3 N/A; `ci-local: PASS`.
 
 Replay over the fixtures:
 
@@ -83,7 +73,7 @@ trades by exit: {'stop': 4, 'target': 4}
 
 ## Founder actions
 
-- Apply (or have applied) the workflow patch above, then merge once green. No keys, no spend: nothing here calls a real API.
+- Merge PR #3 after review. No keys, no spend: nothing here calls a real API.
 
 ## Limitations and follow-ups
 
