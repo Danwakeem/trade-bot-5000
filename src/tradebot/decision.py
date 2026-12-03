@@ -1,5 +1,10 @@
 """Fail-closed client for OpenRouter's Decisions API (D-0004, D-0006, D-0008).
 
+The edge test uses the second half of this file: response classification (plan §3.3),
+endpoint pin and identity (§3.4), eligibility (§4.1 step 1), the key check (§8.4) and a
+persistent-connection caller. `OpenRouterClient` is the T-0002 harness client, used only
+by `engine.py` and `cli.py`.
+
 Request and response shapes follow, as read on 2026-12-02:
   https://openrouter.ai/docs/guides/features/decisions
   https://openrouter.ai/docs/guides/features/decisions-schema
@@ -21,9 +26,12 @@ import logging
 import math
 import os
 import re
+import select
+import socket
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from tradebot.clock import Clock, elapsed_ms
@@ -46,7 +54,7 @@ PINNED_MODELS = (  # D-0004; changing the panel is a founder decision
     "typesafe/jev-1.14",
     "cloudflare/clef-flash",
     "liquid/d1.2",
-    "perplexity/pplx-decider-v1.3:free",
+    "perplexity/pplx-decider-v1.2",  # D-0021
 )
 
 log = logging.getLogger(__name__)
@@ -371,3 +379,285 @@ class OpenRouterClient:
         seen["alert"] = True
         self._blocked = True
         log.warning("%s for %s: served=%r provider=%r", what, self.model, served, provider)
+
+
+# --- The edge test (edge-test plan §3.3, §3.4, §4.1 step 1, §8.4) --------------------
+
+SEND_WINDOW = timedelta(milliseconds=100)  # a price call must be sent by kappa + 100 ms
+KEY_PATH = "/api/v1/key"
+SESSION_ESTIMATE_USD = {"full": 0.33386, "half": 0.16538}  # plan §8.4
+
+
+@dataclass(frozen=True)
+class Classified:
+    """`kind` is the plan's class: failure, mismatch or match. `answer` is set only for a
+    match whose answer passes every check. Names are stored only if plainly safe."""
+
+    kind: str
+    reason: str | None = None
+    served_model: str | None = None
+    provider: str | None = None
+    identity: tuple[str, str] | None = None  # raw served pair, for comparison only
+    answer: dict | None = None
+    usage: dict = field(default_factory=dict)
+
+
+def _number(value) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _probability(value) -> bool:
+    return _number(value) and 0 <= value <= 1
+
+
+def _choice(answer, options: tuple[str, ...]) -> dict[str, float] | None:
+    if not isinstance(answer, dict) or answer.get("type") != "choice":
+        return None
+    raw, choice = answer.get("probabilities"), answer.get("choice")
+    if not isinstance(raw, dict) or set(raw) != set(options):
+        return None
+    if not all(_probability(raw[k]) for k in options):
+        return None
+    if abs(sum(raw.values()) - 1) > 0.01 + 1e-9:
+        return None
+    if not isinstance(choice, str) or choice not in raw or raw[choice] != max(raw.values()):
+        return None
+    return {k: float(raw[k]) for k in options}
+
+
+def _price_answer(answers: dict) -> dict | None:
+    probabilities = _choice(answers.get("direction_5m"), DIRECTIONS)
+    if probabilities is None:
+        return None
+    return {"probabilities": probabilities, "score": probabilities["up"]}
+
+
+def _news_answer(answers: dict) -> dict | None:
+    material = answers.get("material")
+    tone = _choice(answers.get("tone"), TONES)
+    if not isinstance(material, dict) or material.get("type") != "noul" or tone is None:
+        return None
+    if not _probability(material.get("noul")):
+        return None
+    return {"noul": float(material["noul"]), "tone": tone}
+
+
+def _usage(data: dict) -> dict:
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return {}
+    keys = ("input_tokens", "output_tokens", "cost")
+    return {k: usage[k] for k in keys if _number(usage.get(k))}
+
+
+def classify(
+    kind: str,
+    status: int | None,
+    body: bytes | None,
+    identity: tuple[str, str] | None,
+    key: str = "",
+) -> Classified:
+    """Plan §3.3 for a `price` or `news` response. `identity` is I_m; None means no I_m is
+    established yet (smoke and calibration), so any complete pair matches."""
+    if status is None or body is None:
+        return Classified("failure", "no_body")
+    if status != 200:
+        return Classified("failure", f"http_{int(status)}")
+    if len(body) > MAX_BODY:
+        return Classified("failure", "unparsable_body")
+    try:
+        data = json.loads(body, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError, _Unusable):
+        return Classified("failure", "unparsable_body")
+    if not isinstance(data, dict):
+        return Classified("failure", "unparsable_body")
+    model, provider = data.get("model"), data.get("provider")
+    if not (isinstance(model, str) and model and isinstance(provider, str) and provider):
+        return Classified("failure", "missing_model_or_provider", usage=_usage(data))
+    safe = key or "\0" * _KEY_FRAGMENT
+    common = {
+        "served_model": _safe_name(model, safe),
+        "provider": _safe_name(provider, safe),
+        "identity": (model, provider),
+        "usage": _usage(data),
+    }
+    if identity is not None and (model, provider) != identity:
+        return Classified("mismatch", "identity_mismatch", **common)
+    answers = data.get("answers")
+    parse = _price_answer if kind == "price" else _news_answer
+    answer = parse(answers) if isinstance(answers, dict) else None
+    reason = None if answer is not None else "invalid_answer"
+    return Classified("match", reason, answer=answer, **common)
+
+
+def eligible(
+    kappa: datetime | None,
+    sigma: datetime | None,
+    sent_at: datetime | None,
+    received_at: datetime | None,
+    latency_ms: float | None,
+) -> tuple[bool, str | None]:
+    """Plan §4.1 step 1. News calls pass `kappa=None, sigma=None`."""
+    if sent_at is None:
+        return False, "unsent"
+    if kappa is not None and sent_at > kappa + SEND_WINDOW:
+        return False, "sent_late"
+    if received_at is None or latency_ms is None:
+        return False, "no_response"
+    if sigma is not None and received_at > sigma:
+        return False, "after_sigma"
+    if latency_ms > TIMEOUT_MS:
+        return False, "latency_over_1000ms"
+    return True, None
+
+
+def endpoints_path(model: str) -> str:
+    return f"/api/v1/models/{model}/endpoints"
+
+
+def pin_endpoint(status: int, body: bytes, model: str) -> tuple[str, str] | None:
+    """Plan §3.4: (tag, provider_name), or None for "not tested (no endpoint)"."""
+    if status != 200:
+        return None
+    try:
+        entries = json.loads(body)["data"]["endpoints"]
+        if not isinstance(entries, list) or not entries:
+            return None
+        pairs = [(e["tag"], e["provider_name"]) for e in entries]
+        if not all(isinstance(v, str) and v for pair in pairs for v in pair):
+            return None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    author = model.split("/")[0]
+    return next((p for p in pairs if p[0] == author), pairs[0])
+
+
+def key_allows(status: int, body: bytes, needed_usd: float) -> bool:
+    """True only if the key reports a credit limit with at least `needed_usd` left (D-0008).
+    The balance itself is never returned or logged (D-0016)."""
+    if status != 200:
+        return False
+    try:
+        remaining = json.loads(body)["data"]["limit_remaining"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+    return _number(remaining) and remaining >= needed_usd
+
+
+def api_get(path: str, key: str | None = None, timeout_s: float = 20) -> tuple[int, bytes]:
+    """GET from openrouter.ai, following no redirects."""
+    connection = http.client.HTTPSConnection(HOST, timeout=timeout_s)
+    try:
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        connection.request("GET", path, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read(MAX_BODY + 1)
+    finally:
+        connection.close()
+
+
+@dataclass(frozen=True)
+class CallOutcome:
+    """One attempt. `sent_at` is None if nothing was sent; `body` is None without a reply."""
+
+    sent_at: datetime | None
+    received_at: datetime | None
+    latency_ms: float | None
+    status: int | None
+    body: bytes | None
+    failure: str | None  # a fixed code
+
+
+class PersistentCaller:
+    """One keep-alive connection used by one thread: one request at a time, one attempt."""
+
+    def __init__(
+        self,
+        key: str,
+        clock: Clock,
+        connect: Callable[[], http.client.HTTPConnection] = lambda: http.client.HTTPSConnection(
+            HOST, timeout=TIMEOUT_MS / 1000
+        ),
+    ):
+        self._key = key
+        self._clock = clock
+        self._connect = connect
+        self._connection: http.client.HTTPConnection | None = None
+
+    def __repr__(self) -> str:  # never show the key
+        return "PersistentCaller()"
+
+    def close(self) -> None:
+        if self._connection is not None:
+            self._connection.close()
+        self._connection = None
+
+    def _dead(self) -> bool:
+        sock = getattr(self._connection, "sock", None)
+        if sock is None:
+            return True
+        # An idle connection with something to read has been closed by the server.
+        return bool(select.select([sock], [], [], 0)[0])
+
+    def warm(self) -> None:
+        """Open the connection ahead of the snapshot, so a send needs no handshake."""
+        try:
+            if self._connection is not None and not self._dead():
+                return
+            self.close()
+            self._connection = self._connect()
+            self._connection.connect()
+        except Exception:
+            self.close()
+
+    def call(self, body: bytes, not_after: datetime | None = None) -> CallOutcome:
+        """POST once. With `not_after`, nothing is sent later than that."""
+        sent_at = None
+        watchdog = None
+        try:
+            self.warm()
+            if self._connection is None:
+                return CallOutcome(None, None, None, None, None, "unsent_no_connection")
+            if not_after is not None and self._clock.now() > not_after:
+                return CallOutcome(None, None, None, None, None, "unsent_late")
+            sock = self._connection.sock
+            started = self._clock.monotonic_ns()
+            watchdog = threading.Timer(TIMEOUT_MS / 1000, _shutdown, [sock])
+            watchdog.daemon = True
+            watchdog.start()
+            headers = {
+                "Authorization": f"Bearer {self._key}",
+                "Content-Type": "application/json",
+            }
+            self._connection.request("POST", PATH, body=body, headers=headers)
+            sent_at = self._clock.now()
+            response = self._connection.getresponse()
+            data = response.read(MAX_BODY + 1)
+            received_at = self._clock.now()
+            latency = elapsed_ms(started, self._clock.monotonic_ns())
+            if len(data) > MAX_BODY or not response.isclosed():
+                self.close()
+            return CallOutcome(sent_at, received_at, latency, response.status, data, None)
+        except Exception as error:  # fail closed; messages are dropped
+            timed_out = isinstance(error, TimeoutError) or (
+                sent_at is not None and self._clock.now() - sent_at >= timedelta(milliseconds=990)
+            )
+            self.close()
+            if timed_out:
+                reason = "timeout"
+            elif isinstance(error, OSError | http.client.HTTPException):
+                reason = "connection_error"
+            else:
+                reason = f"client_error:{error_class(error)}"
+            return CallOutcome(sent_at, None, None, None, None, reason)
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+
+
+def _shutdown(sock) -> None:
+    """The total deadline: a socket timeout alone is per read."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, AttributeError):
+        pass
