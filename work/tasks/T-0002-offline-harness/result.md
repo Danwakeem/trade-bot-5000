@@ -7,6 +7,33 @@ author: worker
 
 The harness is built, and `work-check (ubuntu-latest)` is green on PR #3, including the Python tests. The worker's permissions deny edits under `.github/`, so the executive added the `Install uv` workflow step (`pipx install uv==0.13.12`, commit `2c88d11`).
 
+## Review round 3: time checks separated from their actions
+
+Fixed as a class: each check now shares one clock reading with the action it guards.
+
+- **Bar admission** (`Engine._refuse_bar`): one sample refuses a bar that is mismatched, drifted over 250 ms, closing in the future or over 5 s old, before the broker or features use it.
+- **One submit gate** (`Engine._submit_gate`, the only caller of `Broker.submit`): after the busy check, one `Clock.sample()` decides drift, data age and budget and stamps the order. Only the `Order` construction lies between it and `submit`; the bar's monotonic instants are computed beforehand.
+- **R3-1** (drift starting mid-decision still ordered): the gate checks drift. The test that expected an order after a 3 s in-call step now expects `clock_drift`, and checks elapsed times separately.
+- **R3-2** (future bar filled and stopped a pending order): admission runs before `broker.on_bar`.
+- **R3-3** (clock conversion after the last check): no clock read or conversion follows the gate's sample.
+- **Found by the generated test:** `sample()` read wall then monotonic, so a pause between them could cancel a forward step and hide drift over 250 ms. The wall read is now bracketed by two monotonic reads and the worse drift kept.
+
+**Generated tests** (`tests/test_time_invariants.py`, standard-library `random`, no new dependency): 300 seeded scenarios of 8 consecutive bars on the real `SystemClock`, about 3 s. Wall steps (both directions, any size) and pauses are injected at every clock read and conversion and every engine call (data, model, broker); bars arrive future, late, stale or swapped. Invariants:
+
+- no `submit` more than 1,500 ms of true elapsed time after the close;
+- no `submit` when drift at the gate's wall read exceeds 250 ms;
+- no `on_bar` (so no fill, stop or exit) with a future, over-5-s-old, drifted or wrong bar; every trade comes from admitted bars; no order on a bar that was not admitted;
+- the order stamp matches true elapsed time;
+- every bar is logged with a reason, matching what was returned.
+
+It also asserts that orders, fills, trades and each refusal occurred at least 20 times. Checked once by hand: 20,000 seeds pass, and re-introducing each of R3-1, R3-2 and R3-3 makes it fail. Violations are collected rather than raised in the fake broker, because the engine's fail-closed handler would swallow an `AssertionError`.
+
+**What these invariants do not cover:**
+
+- "No broker call after the budget" means no new order. A validated bar arriving after 1.5 s but within 5 s still manages existing positions, and a `submit` that itself overruns is followed by `cancel`.
+- A wall step landing after the gate's wall read cannot be seen by that gate, and Python cannot make a check and a call atomic.
+- A bar refused for drift or age is not used for exits either. The fake then holds the position until the next admitted bar. A real broker must hold the stop itself (D-0006).
+
 ## Review round 2: R2-1, elapsed time from the wall clock
 
 `SystemClock` combined wall and monotonic samples, so a pause between two reads could be lost. The fix removes the whole class:
@@ -38,7 +65,7 @@ Suggestion on a monotonic deadline: see round 2 above. Not taken: transport canc
 
 - `pyproject.toml`, `uv.lock`, `.python-version`: package `tradebot`.
 - `src/tradebot/`: `clock`, `market` (Parquet schemas and loaders), `datasource`, `features`, `news`, `question`, `decision` (client), `broker` (fake), `engine`, `declog`, `config`, `fakes`, `cli`.
-- `tests/`: 206 tests, synthetic fixtures (invented symbols `SYNA`, `SYNB`) and their generator.
+- `tests/`: 214 tests, synthetic fixtures (invented symbols `SYNA`, `SYNB`) and their generator.
 - `scripts/ci-local` step 6 (ruff, format check, pytest) with tests in `scripts/ci-local.test.sh`; `scripts/doctor` now requires `uv`.
 - `README.md`, `work/README.md`.
 
@@ -62,12 +89,12 @@ uv run tradebot replay --data tests/fixtures/market --config tests/fixtures/repl
 scripts/agent-git fetch origin && scripts/ci-local
 ```
 
-`scripts/ci-local` on this Mac, after the round 2 fix:
+`scripts/ci-local` on this Mac, after the round 3 fix:
 
 ```text
 All checks passed!
 24 files already formatted
-206 passed
+214 passed
 PASS  1 lint (default bash)
 PASS  2 tests (default bash)
 N/A  3 lint and tests (/bin/bash 3.x)
@@ -112,7 +139,7 @@ trades by exit: {'stop': 2, 'target': 2, 'time': 1}
 
 **Not done (later tasks):**
 
-- The 250 ms clock-drift tolerance is an engineering choice, not a decision. A legitimate clock correction, or drift accumulated by a long-running process, stops trading until restart; a live runner should start a new process each session. The anchor also assumes the wall clock was right at start-up.
+- The 250 ms clock-drift tolerance (accepted as a default) is not a founder decision. A legitimate clock correction, or drift accumulated by a long-running process, stops trading until restart; a live runner should start a new process each session. The anchor also assumes the wall clock was right at start-up.
 - Risk limits, kill switch, HALT. The engine must not be wired to a real broker before them.
 - One model per run; shadow mode needs all four on every bar.
 - The served-model block and identity baseline last one process. `baseline=` exists but nothing loads it from the log yet; persist it before evaluating or going live.

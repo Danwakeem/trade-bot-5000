@@ -133,8 +133,8 @@ def test_no_single_clock_read_can_hide_a_pause(tmp_path, jump, source):
     pytest.fail("raise the range: not every read was disturbed")
 
 
-@pytest.mark.parametrize("jump", [-3, 3])
-def test_a_wall_step_without_a_pause_does_not_reset_or_invent_time(tmp_path, jump):
+@pytest.mark.parametrize("jump,action", [(-3, "skipped"), (-0.2, "order"), (3, "skipped")])
+def test_a_wall_step_without_a_pause_does_not_reset_or_invent_time(tmp_path, jump, action):
     world = World()
     clock = SystemClock(world.wall, world.mono)
 
@@ -145,8 +145,13 @@ def test_a_wall_step_without_a_pause_does_not_reset_or_invent_time(tmp_path, jum
 
     broker = Broker(world)
     row = decide(tmp_path, world, clock, broker, transport=Stepping())
+    # Elapsed time is the true time...
     assert (row.model_ms, row.total_ms) == (300, 400)
-    assert broker.submitted_after_ms == [400]
+    # ...and, separately, a step beyond the tolerance during the decision stops the order.
+    assert row.action == action
+    assert broker.submitted_after_ms == ([400] if action == "order" else [])
+    if action == "skipped":
+        assert row.reason == "clock_drift"
 
 
 @pytest.mark.parametrize("jump", [-3, -1, 1, 3])
@@ -174,18 +179,39 @@ def test_the_client_timeout_ignores_the_wall_clock(jump):
     assert (reply.reason, reply.latency_ms) == ("timeout", 1200)
 
 
-def test_data_age_ignores_the_wall_clock(tmp_path):
+def test_data_that_ages_during_a_decision_is_not_traded_on(tmp_path):
     world = World()
     clock = SystemClock(world.wall, world.mono)
-    # After the drift check has passed: 5 s go by while the wall is stepped back 5 s.
-    broker = Broker(world, on_is_busy=lambda: world.disturb(-5, pause=5))
+    # 5 s go by just before the submit gate; the wall agrees, so only age can refuse.
+    broker = Broker(world, on_is_busy=lambda: world.disturb(0, pause=5))
     row = decide(tmp_path, world, clock, broker)
     assert (row.action, row.reason) == ("skipped", "stale_data")
     assert broker.submitted_after_ms == []
+
+
+@pytest.mark.parametrize("step", [-0.3, 0.3])
+@pytest.mark.parametrize("paused_read", [1, 2, 3])
+def test_a_pause_inside_a_sample_cannot_hide_drift(step, paused_read):
+    """Found by the generated test: a pause between reads cancelled out a forward step."""
+    world = World()
+    reads = []
+
+    def read(value):
+        reads.append(1)
+        if len(reads) == paused_read:
+            world.disturb(0, pause=0.1)
+        return value()
+
+    clock = SystemClock(world.wall, world.mono)
+    clock._wall, clock._monotonic_ns = lambda: read(world.wall), lambda: read(world.mono)
+    world.disturb(step, pause=0)
+    sample = clock.sample()
+    assert abs(sample.drift) >= timedelta(milliseconds=300)
+    assert sample.monotonic_ns == world.mono()  # the pause counted as elapsed
 
 
 def test_the_default_system_clock_runs():
     clock = SystemClock()
     started = clock.monotonic_ns()
     assert clock.monotonic_ns() >= started
-    assert abs(clock.wall_drift()) < timedelta(milliseconds=250)
+    assert abs(clock.sample().drift) < timedelta(milliseconds=250)
