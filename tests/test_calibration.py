@@ -683,6 +683,79 @@ def test_the_m0_writer_never_replaces_an_existing_m0(tmp_path):
     assert manifest.read_bytes() == b"already here"
 
 
+def a_manifest(tmp_path):
+    manifest = tmp_path / "manifest" / "M0.json"
+    manifest.parent.mkdir()
+    manifest.write_bytes(b"the frozen manifest")
+    return manifest
+
+
+WRITERS = {
+    "write_json": lambda permit, path: store.write_json(permit, path, {}),
+    "write_table": lambda permit, path: store.write_table(
+        permit, path, {"symbol": "s"}, [[("A",)]]
+    ),
+    "write_table_spill": lambda permit, path: store.write_table(
+        permit, path, {"symbol": "s"}, [[("A",)]], spill=True
+    ),
+    "write_once": lambda permit, path: store.write_once(permit, path, b"x"),
+    "recorder": lambda permit, path: store.Recorder(permit, path, "run"),
+}
+
+
+@pytest.mark.parametrize("writer", WRITERS)
+def test_no_general_writer_can_write_under_the_manifest(tmp_path, writer):
+    permit = permit_at(tmp_path)
+    manifest = a_manifest(tmp_path)
+    (tmp_path / "alias").symlink_to(manifest.parent)
+    before = tree(manifest.parent)
+    for target in [
+        manifest,
+        manifest.parent / "new.json",
+        manifest.parent / "superseded" / "x",
+        tmp_path / "MANIFEST" / "M0.json",  # the same folder on a case-blind file system
+        tmp_path / "calib" / ".." / "manifest" / "M0.json",
+        tmp_path / "alias" / "M0.json",
+    ]:
+        with pytest.raises(GateError):
+            WRITERS[writer](permit, target)
+    assert tree(manifest.parent) == before
+
+
+def test_discard_cannot_remove_a_manifest(tmp_path):
+    permit = authorize(tmp_path, smoke=True)
+    manifest = tmp_path / "smoke" / "manifest" / "M0.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(b"x")
+    with pytest.raises(GateError):
+        store.discard(permit, manifest)
+    assert manifest.read_bytes() == b"x"
+
+
+@pytest.mark.parametrize("writer", ["write_json", "write_table", "write_once"])
+def test_a_planted_partial_file_is_not_written_through(tmp_path, writer):
+    permit = permit_at(tmp_path)
+    manifest = a_manifest(tmp_path)
+    (tmp_path / "calib").mkdir()
+    (tmp_path / "calib" / "out.partial").hardlink_to(manifest)
+    WRITERS[writer](permit, tmp_path / "calib" / "out")
+    assert manifest.read_bytes() == b"the frozen manifest"
+
+
+def test_the_manifest_writer_takes_only_manifest_names_and_never_replaces(tmp_path):
+    permit = permit_at(tmp_path)
+    manifest = a_manifest(tmp_path)
+    with pytest.raises(FileExistsError):
+        store.write_manifest(permit, "M0.json", b"other")
+    for name in ["M1.json", "../M0.json", "superseded/M0.json"]:
+        with pytest.raises(GateError):
+            store.write_manifest(permit, name, b"x")
+    with pytest.raises(GateError):
+        store.write_manifest(authorize(tmp_path, smoke=True), "M0.json", b"x")
+    store.write_manifest(permit, "b4_no_news.json", b"{}")
+    assert manifest.read_bytes() == b"the frozen manifest"
+
+
 def test_failed_calls_give_no_score_and_a_run_of_them_stops(tmp_path):
     permit = permit_at(tmp_path)
     cases = cases_for(days=1, per_day=10)

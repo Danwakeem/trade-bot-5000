@@ -98,12 +98,11 @@ none
 - **Quote windows, not full quote history** (accepted by the executive): only the 5 s up to each decision and label time was fetched, using the same client, parser and validity rule.
 - **Download code.** It started before T-0004 merged, from a scratch merge with T-0004's head `2299464`, since removed. Main later changed size parsing and storage; bars had no invalid records, and the stored bars read the same under main's code. Calls and freeze ran on merged `main`.
 - **Warm-up and news range.** Bars include 25 full sessions before 2025-10-01 (feature inputs only); news starts 2026-10-09. The 2026-11-13 news request ends at 23:59:59Z, after that session's close, because of the cutoff.
-- **Other writers and the manifest.** The log functions cannot reach `data/manifest/`. The existing `write_json` and `write_table` still accept any path under the data directory, including the manifest; no caller passes one. Not changed here (out of scope).
+- **Manifest directory.** `require_path` refuses anything under `<data>/manifest/`, so no general writer can reach it. The one way in is `store.write_manifest`, which takes only `M0.json` or `b4_no_news.json` and never replaces a file. Writers also remove a leftover `.partial` before writing, so none is written through a link.
 - **B4 fit file.** M0 holds only the coefficient hash. The fit itself is `data/manifest/b4_no_news.json`, which later tasks need to score B4; it is gitignored and has no other copy.
 - **Interrupted calls.** A call in flight when the machine stopped is not recorded and was sent again on resume, so the provider may have billed a few more calls than are logged.
 - Running the gate check in the main checkout created its gitignored `.venv`.
 
 ## Proposals
 
-- Have the gate refuse `data/manifest/` to every writer except the M0 writer, `write_json` and `write_table` included.
 - Back up `data/manifest/` outside the worktree-and-checkout lifecycle: neither M0 nor the B4 fit can be remade once the window opens without re-checking they are identical.

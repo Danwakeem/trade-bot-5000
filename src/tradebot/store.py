@@ -125,6 +125,7 @@ def write_table(
     timed = [n for n, k in enumerate(columns.values()) if k == "t"]
     count = 0
     try:
+        partial.unlink(missing_ok=True)
         if scratch:
             scratch.unlink(missing_ok=True)
         with duckdb.connect(str(scratch or ":memory:"), config=DUCKDB_CONFIG) as db:
@@ -163,8 +164,19 @@ def read_array(path: Path, column: str, where: str = "TRUE") -> np.ndarray:
 def write_once(permit: Permit, path: Path, content: bytes) -> None:
     """Create `path` durably, or fail: an existing file is never replaced."""
     permit.require_path(path)
+    _create(permit, path, content)
+
+
+def write_manifest(permit: Permit, name: str, content: bytes) -> None:
+    """The only way into <data>/manifest/. It creates; it never replaces."""
+    _create(permit, permit.require_manifest_file(name), content)
+
+
+def _create(permit: Permit, path: Path, content: bytes) -> None:
+    """For the two writers above, which have checked `path`."""
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
+    partial.unlink(missing_ok=True)
     try:
         with open(partial, "wb") as handle:
             handle.write(content)
@@ -223,6 +235,7 @@ def discard(permit: Permit, path: Path) -> None:
     if not permit.smoke:
         raise GateError("evaluation files are never removed")
     permit.require_path(path.parent)
+    permit.require_path(path)
     path.unlink(missing_ok=True)
 
 
@@ -230,6 +243,7 @@ def write_json(permit: Permit, path: Path, value) -> None:
     permit.require_path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
+    partial.unlink(missing_ok=True)
     partial.write_text(json.dumps(redact.scrub_value(value), indent=1))
     os.replace(partial, path)
 

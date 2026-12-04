@@ -495,11 +495,11 @@ def m0_body(
     }
 
 
-def _write_once(permit: Permit, path: Path, text: str) -> None:
+def _write_manifest(permit: Permit, name: str, text: str) -> None:
     try:
-        store.write_once(permit, path, text.encode())
+        store.write_manifest(permit, name, text.encode())
     except FileExistsError:
-        raise GateError(f"{path.name} already exists; the manifest is append-only") from None
+        raise GateError(f"{name} already exists; the manifest is append-only") from None
 
 
 def write_m0(permit: Permit, body: dict) -> str:
@@ -511,9 +511,9 @@ def write_m0(permit: Permit, body: dict) -> str:
     # The gate reads only files, so a candidate is written and checked before the real one.
     candidate = permit.paths.base / "calib" / "candidates" / document["sha256"]
     if not (candidate / "manifest" / "M0.json").exists():
-        _write_once(permit, candidate / "manifest" / "M0.json", text)
+        store.write_once(permit, candidate / "manifest" / "M0.json", text.encode())
     load_m0(candidate)
-    _write_once(permit, permit.paths.base / "manifest" / "M0.json", text)
+    _write_manifest(permit, "M0.json", text)
     return load_m0(permit.paths.root).sha256
 
 
@@ -578,7 +578,7 @@ def freeze(
         path = permit.paths.base / "manifest" / "b4_no_news.json"
         text = json.dumps(document, allow_nan=False)
         if not path.exists():
-            _write_once(permit, path, text)
+            _write_manifest(permit, path.name, text)
         elif b4.document_hash(json.loads(path.read_text())) != b4.document_hash(document):
             raise GateError("a different B4 fit is already stored")
     body = m0_body(commit, lines, pins, identities, not_tested, thresholds, b4_entry)

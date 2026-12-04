@@ -63,6 +63,8 @@ PIN_RULE = (
     "- **Expected provider:** that entry's `provider_name`."
 )
 # An append-only log is named, never given as a path: `Permit.require_call_log`.
+# The only files that go into <data>/manifest/, and only through `store.write_manifest`.
+MANIFEST_FILES = ("M0.json", "b4_no_news.json")
 _CALL_LOG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
 
 
@@ -277,6 +279,19 @@ def open_paths(root: Path, smoke: bool) -> Paths:
     return paths
 
 
+def _in_manifest(path: Path, base: Path) -> bool:
+    """As written and as resolved, ignoring case (macOS file systems usually do)."""
+    for where, root in (
+        (Path(os.path.abspath(path)), Path(os.path.abspath(base))),
+        (path.resolve(), base.resolve()),
+    ):
+        parts = [p.casefold() for p in where.parts]
+        prefix = [p.casefold() for p in (*root.parts, "manifest")]
+        if parts[: len(prefix)] == prefix:
+            return True
+    return False
+
+
 _ISSUED = object()
 
 
@@ -327,10 +342,22 @@ class Permit:
         base = self.paths.base
         if not _inside(Path(path), base):
             raise GateError(f"refusing to write outside {base}")
+        if _in_manifest(Path(path), base):
+            raise GateError("only the manifest writer may write under the manifest directory")
         if self.smoke:
             real = Paths(self.paths.root, False)
             if _inside(Path(path), real.shadow) or _inside(Path(path), real.market):
                 raise GateError("smoke output resolves into the evaluation data")
+
+    def require_manifest_file(self, name: str) -> Path:
+        """For `store.write_manifest` alone, which only ever creates: never replaces."""
+        if self.smoke or name not in MANIFEST_FILES:
+            raise GateError("not a manifest file")
+        base = self.paths.base
+        folder = base / "manifest"
+        if base.is_symlink() or folder.is_symlink() or (folder / name).is_symlink():
+            raise GateError("the manifest is reached through a link")
+        return folder / name
 
     def require_call_log(self, name: str) -> Path:
         """The only place an append-only log may be opened: `<base>/calib/calls/<name>.jsonl`,

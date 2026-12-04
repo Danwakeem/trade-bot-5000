@@ -146,10 +146,43 @@ def test_store_writers_take_a_permit_first():
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     writing = {n for n, f in functions.items() if set(writes(ast.unparse(f))) - {"duckdb.connect"}}
     assert writing == {
-        "write_table", "write_once", "write_json", "append_line", "read_lines", "discard"
+        "write_table", "_create", "write_json", "append_line", "read_lines", "discard"
     }  # fmt: skip
+    writing |= {"write_once", "write_manifest"}  # both write through `_create`
     for name in writing:
         assert functions[name].args.args[0].arg == "permit", name
+
+
+def _calls(node) -> set[str]:
+    return {
+        getattr(n.func, "attr", getattr(n.func, "id", ""))
+        for n in ast.walk(node)
+        if isinstance(n, ast.Call)
+    }
+
+
+def _callers(name: str) -> set[tuple[str, str]]:
+    return {
+        (path.name, node.name)
+        for path in SRC.glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.FunctionDef) and name in _calls(node)
+    }
+
+
+def test_nothing_but_the_manifest_writer_can_reach_the_manifest():
+    tree = ast.parse((SRC / "store.py").read_text())
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    # Every writer asks the gate; `require_path` and `require_call_log` refuse the manifest.
+    checks = {"require_path", "require_call_log"}
+    for name, node in functions.items():
+        if set(writes(ast.unparse(node))) - {"duckdb.connect"} and name != "_create":
+            assert _calls(node) & checks, name
+    assert "require_path" in _calls(functions["write_once"])
+    assert "require_manifest_file" in _calls(functions["write_manifest"])
+    assert _callers("_create") == {("store.py", "write_once"), ("store.py", "write_manifest")}
+    assert _callers("require_manifest_file") == {("store.py", "write_manifest")}
+    assert _callers("write_manifest") == {("calibrate.py", "_write_manifest")}
 
 
 STATEMENTS = [
