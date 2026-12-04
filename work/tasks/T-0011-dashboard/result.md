@@ -52,7 +52,7 @@ PASS  7 dashboard frontend (types, tests, build)
 ci-local: PASS
 
 python: 1795 passed
-dashboard.test.sh: 38 passed, 0 failed
+dashboard.test.sh: 63 passed, 0 failed
 web: Tests 6 passed (6)
 ```
 
