@@ -7,9 +7,19 @@ author: worker
 
 Calibration ran, B4-no-news was fitted and **M0 is written** at `data/manifest/M0.json` in the main checkout (written 2026-12-04 about 02:19Z, before any evaluation-window download or shadow snapshot).
 
-**M0 sha256: `90a1b9246487e50a5067958bacf1ab67badae09d57ea5226c48f87cc9e291d20`**
+**M0 sha256: `1b465082f66a6a6162d8fe70ca08e3c0cab940487895e23655c18341939d06f4`**
 
-`tradebot.gate.load_m0` accepts it, run from the main checkout (`M0 ok`). It records plan commit `80ec42a` (v1.2). All 8 decision strategies, B3 and B4-no-news are `ok`.
+This branch's `tradebot.gate.load_m0` accepts it, run from the main checkout (`M0 ok`). It records plan commit `80ec42a` (v1.2) and the §3.4 `pin_rule`. All 8 decision strategies, B3 and B4-no-news are `ok`.
+
+**Until this PR merges, `main`'s gate rejects this M0** ("unknown or missing fields"), so shadow mode run from `main` would refuse to start.
+
+### Re-freeze after review (2026-12-04 about 04:00Z)
+
+The first M0 (`90a1b924…`) had no pin rule, which §3.4 requires. No shadow snapshot or window download had happened, so it was not in force.
+- It was moved, not deleted, to `data/manifest/superseded/M0-90a1b924.json`, read-only.
+- The new M0 was written by the same freeze, from the same stored data and calls, with no new model calls.
+- Compared field by field as canonical JSON: the only added field is `pin_rule`; every earlier body field (all thresholds, comparators and the B4 entry) is byte-identical; otherwise only the document's `sha256` differs. `b4_no_news.json` is unchanged.
+- The real file is byte-identical to a rehearsal's on a copy of `data/`.
 
 Files:
 - `src/tradebot/calibdata.py`: pre-window data, the request cutoff, cases and headline pairs.
@@ -17,7 +27,10 @@ Files:
 - `src/tradebot/b4.py`: the §5.5 fit.
 - `scripts/calibrate`: the one entry point; re-running resumes.
 - `tests/test_calibration.py`: synthetic tests.
-- Also changed: `pyproject.toml` and `uv.lock` (`scikit-learn==1.7.2`), `README.md`, `store.py` (adds `append_line`, `read_lines`) and `tests/test_findings_round2.py` (its list of writers includes `append_line`).
+- Also changed: `pyproject.toml` and `uv.lock` (`scikit-learn==1.7.2`) and `README.md`.
+- `gate.py`: `PIN_RULE`, the M0 field `pin_rule`, and `Permit.require_call_log`.
+- `store.py`: `append_line` and `read_lines` take a log name, never a path, and can open only `calib/calls/<name>.jsonl`, through no symlink or hard link.
+- Tests: `tests/plan_helpers.py`, `tests/test_findings_gate.py` (pin-rule mutations) and `tests/test_findings_round2.py` (the writer scan now sees truncation, and lists both log functions).
 
 ## Results (counts and statuses only)
 
@@ -45,7 +58,7 @@ Every other response was an identity match; there were no mismatches and no inva
 
 ## Acceptance criteria
 
-1. **Offline tests and CI:** `uv run pytest` passed and `scripts/ci-local` passed at `75ae2df` (last code change). The GitHub check is on the PR.
+1. **Offline tests and CI:** `uv run pytest` passed (1,477 tests) and `scripts/ci-local` passed. The GitHub check is on the PR.
 2. **M0 exists and passes the gate:** hash above; its contents are not reproduced here.
 3. **Per-model report:** the tables above. No thresholds, coefficients, prices or P&L.
 4. **Nothing from 2026-11-17 onward:**
@@ -71,7 +84,7 @@ The real M0 and B4 files are byte-identical to the rehearsal's.
 ```bash
 uv run pytest
 scripts/work-check lint && scripts/ci-local
-# from the main checkout
+# from the main checkout (before the merge, add: --project .worktrees/T-0006)
 uv run python -c 'from pathlib import Path; from tradebot.gate import load_m0; print(load_m0(Path("data")).sha256)'
 ```
 
@@ -81,16 +94,16 @@ none
 
 ## Limitations and follow-ups
 
-- **Sparse news.** 204 headline pairs against about 4,200 assumed in plan §8.4, and about 12% of cases are news bars against an assumed 30%. So each news strategy can differ from its no-news strategy only on that share. A few direct pre-window requests showed the source itself returns this little (one sample day: 6 AAPL, 0 SPY and 0 GOOGL articles).
+- **Sparse news: a statistical power note for the run.** 204 headline pairs against about 4,200 assumed in plan §8.4, and about 12% of cases are news bars against an assumed 30%. Each news strategy can differ from its no-news strategy only on news bars, so news-versus-no-news comparisons have less power than planned, and a null result there is weak evidence. Report realized news-bar coverage during shadow. Arrival rules and M0 are not changed to match the planning assumption. A few direct pre-window requests showed the source itself returns this little (one sample day: 6 AAPL, 0 SPY and 0 GOOGL articles).
 - **Quote windows, not full quote history** (accepted by the executive): only the 5 s up to each decision and label time was fetched, using the same client, parser and validity rule.
 - **Download code.** It started before T-0004 merged, from a scratch merge with T-0004's head `2299464`, since removed. Main later changed size parsing and storage; bars had no invalid records, and the stored bars read the same under main's code. Calls and freeze ran on merged `main`.
 - **Warm-up and news range.** Bars include 25 full sessions before 2025-10-01 (feature inputs only); news starts 2026-10-09. The 2026-11-13 news request ends at 23:59:59Z, after that session's close, because of the cutoff.
-- **Pin rule not in M0.** Plan §3.4 says the listing, tag and rule are written to M0, but the gate's field sets are exact. M0 records the listing and tag; the rule is identified by `plan_commit`.
+- **Other writers and the manifest.** The log functions cannot reach `data/manifest/`. The existing `write_json` and `write_table` still accept any path under the data directory, including the manifest; no caller passes one. Not changed here (out of scope).
 - **B4 fit file.** M0 holds only the coefficient hash. The fit itself is `data/manifest/b4_no_news.json`, which later tasks need to score B4; it is gitignored and has no other copy.
 - **Interrupted calls.** A call in flight when the machine stopped is not recorded and was sent again on resume, so the provider may have billed a few more calls than are logged.
 - Running the gate check in the main checkout created its gitignored `.venv`.
 
 ## Proposals
 
-- Record in the next plan version that the pin rule is identified by the plan commit, not stored in M0.
+- Have the gate refuse `data/manifest/` to every writer except the M0 writer, `write_json` and `write_table` included.
 - Back up `data/manifest/` outside the worktree-and-checkout lifecycle: neither M0 nor the B4 fit can be remade once the window opens without re-checking they are identical.
