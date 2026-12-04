@@ -121,6 +121,24 @@ Data lands under `data/` (gitignored, never commit it; `--data DIR` before the c
 | `stream.py`, `alpaca_data.py`, `download.py`, `store.py` | Alpaca streams and REST, Parquet files |
 | `afterclose.py`, `shadowlog.py` | execution coverage and the decision log |
 
+## Study dashboard (activity only)
+
+A password-protected page for following the shadow sessions ([D-0030](docs/decisions/D-0030-study-dashboard.md)). Before the final run it shows **activity only**: session status and recorded or missed days, per-model call and decision counts, latency, timeouts, refusals, served identity, headline judgment counts, sample days toward 20, and OpenRouter spend. It never shows P&L, returns, statistics, thresholds, scores or prices; `src/tradebot/dashboard/allow.py` lists the only fields a response may hold.
+
+```bash
+scripts/dashboard build            # frontend into web/dist (pnpm); rebuild after changing web/
+scripts/dashboard                  # serve on 127.0.0.1:8787; needs DASHBOARD_PASSWORD (8+ characters) in bot.env
+scripts/dashboard install          # launchd job that keeps it up (also: status, remove)
+scripts/dashboard-tunnel up        # one OpenTunnel route (also: status, down)
+```
+
+- It is a separate, low-priority process. It never opens or locks `data/shadow/decisions.duckdb`: it clones the file into a private temporary directory, at most once a minute and only while someone is looking, and opens the copy. Counts can lag a session by about a minute.
+- The tunnel URL is a secret. It is stored only in `~/.config/trade-bot-5000/dashboard-tunnel`, never printed. `down` removes only that route.
+- Sessions are held in memory (a restart signs you out) and last 7 days. Five wrong passwords lock the login for 15 minutes, for everyone, because all visitors arrive through the tunnel.
+- If the server fails five times in a row the job gives up instead of looping; see `~/.config/trade-bot-5000/dashboard.log`.
+- Qualifying trades toward 300 are not shown yet: readiness evaluations are not built.
+- The Mac must be awake. The shadow job keeps it awake only during sessions.
+
 ## Calibration and the freeze manifest (no orders)
 
 `scripts/calibrate` produces `data/manifest/M0.json`, which the shadow recorder requires (edge-test plan §6.2). It uses data from before the evaluation window only and refuses any request time at or after 2026-11-14T00:00:00Z.

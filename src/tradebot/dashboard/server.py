@@ -251,7 +251,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, b"cross-origin\n")
         wait = self.app.limiter.reserve()
         if wait:
-            self.app.report("login refused: too many attempts")
             return self._login_page(
                 429, "Too many attempts. Try again later.", {"Retry-After": str(wait)}
             )

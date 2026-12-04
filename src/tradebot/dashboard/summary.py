@@ -223,8 +223,8 @@ def _events(db, session: str) -> list[dict]:
     return [{"event": name, "count": counts[name]} for name in sorted(counts)]
 
 
-def _dropped(db, session: str | None) -> dict[str, int]:
-    """Dropped news pairs per model; the event's detail starts with the model ID."""
+def _dropped(db) -> dict[str, int]:
+    """Dropped news pairs per model, all sessions; the detail starts with the model ID."""
     if not db:
         return {}
     rows = db.execute(
@@ -351,7 +351,7 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
     session = today.isoformat()
     models_today = _models(db, session, statuses)
     models_all = _models(db, None, statuses)
-    dropped = _dropped(db, None)
+    dropped = _dropped(db)
     totals = {m["model"]: m["judgments"] for m in models_all}
     out = {
         "generated_at": _zulu(now),

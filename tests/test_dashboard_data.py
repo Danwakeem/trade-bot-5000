@@ -9,6 +9,7 @@ import sys
 import textwrap
 import time
 from datetime import timedelta
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -283,3 +284,9 @@ def test_a_live_writers_rows_are_visible_in_the_copy(tmp_path):
         assert summarize(shadow)["models"][0]["price_calls"]["total"] == 4
     finally:
         writer.close()
+
+
+def test_the_frontend_fixture_is_an_allowed_summary():
+    """web/src/fixture.json stands in for the API in the frontend tests."""
+    path = Path(__file__).parents[1] / "web" / "src" / "fixture.json"
+    allow.enforce(json.loads(path.read_text()))
