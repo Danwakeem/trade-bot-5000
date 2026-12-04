@@ -24,9 +24,9 @@ The proposal is in `docs/research/second-study-proposal.md`, now at revision 2 a
 - **Model-call contention is detected and limited, not prevented.**
   - A hard cap of 16 study 2 calls in flight, dispatched after study 1's window.
   - OpenRouter per-account and per-key capacity and rate limits are marked **unverified**.
-  - A canary on a non-evaluation day (alternating on and off blocks; pass if study 1's timeout and `unsent_late` rates stay within 0.5 points).
+  - A canary on a non-evaluation day (alternating on and off blocks; pass if study 1's combined lost-decision rate, all model-local no-decisions ÷ scheduled price calls, stays within 0.5 points).
   - A watchdog that stops study 2 at a rise of more than 0.5 points over the pre-overlap baseline, for the rest of the session and until the cause is found.
-- **Residual risk:** the watchdog stops study 2 at the first breach. Harm below its threshold, up to about 78–91 lost study 1 decisions per session, can recur every overlapping session, and headline-judgment loss may go undetected. This is founder decision 10.
+- **Residual risk:** the watchdog stops study 2 at the first breach. The trigger is one combined lost-decision rate, 0.5 points above the same combined baseline. Harm below it, at most about 78–91 lost study 1 price-call decisions per session (a true ceiling for timeouts, late sends, failures and rate-limit responses combined), can recur every overlapping session, and headline-judgment loss may go undetected. This is founder decision 10.
 - **Revision 5: per-bar case cap by configuration.** A call budget of 160 call-slots gives at least 13 cases per bar with 4 models (12 calls per ablation case) and 10 with 5 models (15). Excess cases are dropped in a fixed date-and-symbol hash order, out of support for every strategy. Calibration measures how often the cap binds.
 
 **Alternatives:**
@@ -82,7 +82,7 @@ None required to merge. Decisions are in proposal §7, with defaults:
 7. Cloud hosting for latency: **no, not yet**. Check study 1's latency telemetry first.
 8. Freshness rule: **approve** choosing it in calibration from 5/15/30/60 s, starting from 60 s plus a halt check.
 9. Study-1-priority requirements for study 2's plan (proposal §6): **approve**, as a condition of starting study 2.
-10. Accept the residual model-call risk: up to about 78–91 lost study 1 model decisions per session, recurring every overlapping session below the watchdog threshold, plus possible undetected headline-judgment loss. Default: **accept only after the canary passes**. The risk-free alternative is to start study 2 after study 1's `S*`.
+10. Accept the residual model-call risk: at most about 78–91 lost study 1 price-call decisions per session, all model-local causes combined (a true ceiling under the combined-rate trigger), recurring every overlapping session below the threshold, plus possible undetected headline-judgment loss. Default: **accept only after the canary passes**. The risk-free alternative is to start study 2 after study 1's `S*`.
 
 ## Limitations and follow-ups
 

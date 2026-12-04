@@ -367,8 +367,8 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 3. **Budgets.** Study 2's limiter, windows and 16-call semaphore are unit-tested with a fake clock: no call inside a blackout window, no minute above its budget and never more than 16 in flight.
 4. **Model-call canary (required before any overlap with a real study 1 session).**
    - Run study 2 for one full non-evaluation day while study 1 is **not recording**: either a weekend replay of recorded stream data through both live code paths, or study 1's `--smoke` mode running at the same time.
-   - In alternating 30-minute blocks with study 2 on and off, measure study 1's **timeout rate** and **`unsent_late` rate** (as shares of its dispatched price calls).
-   - **Pass:** each rate with study 2 on is within **0.5 percentage points** of the rate with study 2 off, and no block has a 429 or 402.
+   - In alternating 30-minute blocks with study 2 on and off, measure study 1's **combined lost-decision rate**: (timeouts + `unsent_late` + any other model-local no-decision of a price call, such as failures and 402/429 responses) ÷ scheduled price calls (dispatched plus unsent).
+   - **Pass:** the combined rate with study 2 on is within **0.5 percentage points** of the combined rate with study 2 off, and no block has a 429 or 402.
    - **Fail:** no overlap. Study 2 waits until study 1 ends, or the founder decides.
    - The pre-overlap **baseline** for the watchdog is study 1's rates over its last 5 shadow sessions before study 2's first overlapping session.
 
@@ -376,7 +376,7 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 
 - On any Alpaca 429: study 2 stops REST calls for 5 minutes; after the third 429 in a day, it stops for the day.
 - **Model-call watchdog (detection, not prevention).** During the session, study 2 reads study 1's counts-only call log after every bar.
-  - **Trigger:** study 1's cumulative timeout rate or `unsent_late` rate for that session exceeds its pre-overlap baseline (§6.3) by **more than 0.5 percentage points** after at least 500 dispatched calls, or study 1 sees any 402 or 429.
+  - **Trigger:** study 1's cumulative **combined lost-decision rate**: (timeouts + `unsent_late` + any other model-local no-decision of a price call, such as failures and 402/429 responses) ÷ scheduled price calls (dispatched plus unsent), for that session, exceeds the **same combined rate's** pre-overlap baseline (§6.3) by **more than 0.5 percentage points** after at least 500 scheduled calls, or study 1 sees any 402 or 429. A single combined rate is used because the causes add up: two separate 0.5-point limits would allow up to 1 point.
   - **Action:** study 2 stops all model calls at once, for the rest of the session and for every later session, until the cause is found and the founder clears a restart.
 - If study 1 logs a 406, a slow-client warning or a reconnect while study 2 is connected, study 2 disconnects at once and stays down until the founder reviews.
 - If any study 1 counts-only telemetry (outage cases, late snapshots, commit-stamp margin) is worse than its maximum over its 5 preceding sessions, study 2 does not start the next session until the founder reviews.
@@ -385,9 +385,11 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 
 - Overlapping the two studies may cost study 1 some model calls, as timeouts or late sends, through upstream capacity we cannot see.
 - The canary reduces the chance of this before overlap starts. The watchdog stops study 2 at the **first breach** of its threshold and keeps it stopped.
-- **Harm below the threshold is not bounded in time.** Up to 0.5 percentage points more timeouts or `unsent_late` calls can recur in **every** overlapping session without tripping the watchdog.
+- **Harm below the threshold is not bounded in time.** Up to 0.5 percentage points more lost decisions, all causes combined, can recur in **every** overlapping session without tripping the watchdog.
   - Study 1 makes about `3,490 × 4 × 1.116` ≈ **15,600** price calls per full session (at the measured 11.6% news-bar share), or about 18,100 at plan v1.2's 30% assumption.
-  - So 0.5 points is **up to about 78–91 lost study 1 model decisions per session**: model-local no-decisions out of 3,490 cases per model.
+  - So 0.5 points is **at most about 78–91 lost study 1 model decisions per session**: model-local no-decisions out of 3,490 cases per model.
+  - Because the trigger uses the combined rate, this is a **true ceiling** on lost price-call decisions from those causes (timeouts, late sends, failures and rate-limit or credit responses) in a session that ends without a trigger.
+  - The ceiling is relative to study 1's own pre-overlap baseline. It holds only for sessions with at least 500 scheduled calls before the check.
   - At `q = 0.01`, that is roughly 0.2 lost trades per model per session. The lost calls may cluster in busy minutes rather than fall at random.
 - **Other harm the watchdog misses:**
   - days with fewer than 500 dispatched calls before the check;
@@ -425,7 +427,7 @@ Declining or deferring study 2 is also an option. Study 1 is unaffected either w
 7. **Cloud hosting for latency?** Default: **no, not yet**. First check study 1's latency telemetry (§4.4).
 8. **Freshness rule:** default **approve** choosing it in calibration from 5/15/30/60 s, with 60 s plus a halt check as the starting candidate (§2.3).
 9. **Study-1-priority requirements for study 2's plan (§6):** fixed Alpaca windows and budgets, zero in-session REST on Basic, a 16-call model cap, the canary and the watchdog. Default: **approve**, as a condition of starting study 2.
-10. **Accept the residual model-call risk (§6.5)?** Overlap may cost study 1 **up to about 78–91 lost model decisions per session**, in **every** overlapping session, without tripping the watchdog (0.5 points of about 15,600–18,100 price calls). That is roughly 0.2 lost trades per model per session. Its headline judgments can also degrade without detection. Larger harm stops study 2 at the first breach. Default: **accept, but only after the canary passes**. The risk-free alternative is to start study 2 after study 1's `S*`.
+10. **Accept the residual model-call risk (§6.5)?** Overlap may cost study 1 **at most about 78–91 lost price-call decisions per session**, from timeouts, late sends, failures and rate-limit or credit responses combined, in **every** overlapping session, without tripping the watchdog. That is 0.5 points of about 15,600–18,100 scheduled price calls, measured by one combined rate, so it is a true ceiling for those causes. That is roughly 0.2 lost trades per model per session. Its headline judgments can also degrade without detection. Larger harm stops study 2 at the first breach. Default: **accept, but only after the canary passes**. The risk-free alternative is to start study 2 after study 1's `S*`.
 
 ## 8. Facts checked
 
@@ -443,6 +445,7 @@ Declining or deferring study 2 is also an option. Study 1 is unaffected either w
 ## Revision history
 
 - **Revision 1 (2026-12-04):** first proposal (PR #16).
+- **Revision 6 (2026-12-04), after review round 5:** the canary and the watchdog use one combined lost-decision rate (all model-local no-decisions ÷ scheduled price calls), so 78–91 per session is a true ceiling for those causes.
 - **Revision 5 (2026-12-04), after review round 4:**
   - the single-session bound on harm is removed; harm below the watchdog threshold (up to about 78–91 decisions per session) can recur every session;
   - the per-bar case cap is recomputed from calls per case for 4 and 5 models (13 and 10 guaranteed), with a call-budget admission rule and a fixed date-and-symbol hash drop order.
