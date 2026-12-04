@@ -133,7 +133,7 @@ scripts/dashboard-tunnel up        # one OpenTunnel route (also: status, down)
 ```
 
 - It is a separate, low-priority process. It never opens or locks `data/shadow/decisions.duckdb`: it clones the file into a private temporary directory, at most once a minute and only while someone is looking, and opens the copy. Counts can lag a session by about a minute.
-- The tunnel URL is a secret. It is stored only in `~/.config/trade-bot-5000/dashboard-tunnel`, never printed. `up` records the route's profile, tunnel ID, name and hostname; `status` and `down` use that profile, not the active one, and act only on an exact match, otherwise they report "not found, state kept" and fail. `up` refuses if another route already points at the port.
+- The tunnel URL is a secret. It is stored only in `~/.config/trade-bot-5000/dashboard-tunnel`, never printed. `up` records the route's profile, tunnel ID, name and hostname; `status` and `down` use that profile, not the active one, and act only on an exact match, otherwise they report "not found, state kept" and fail. If opentunnel fails, times out or prints something unexpected, the answer is "unknown": nothing is added or removed and the state is kept. `up` refuses if another route already points at the port.
 - Sessions are held in memory (a restart signs you out) and last 7 days. After a wrong password the next attempt is refused for 1 s, doubling to at most 60 s; through the tunnel this is shared by all visitors.
 - If the server fails five times in a row the job gives up instead of looping; see `~/.config/trade-bot-5000/dashboard.log`.
 - Qualifying trades toward 300 are available once replay is wired (T-0012).

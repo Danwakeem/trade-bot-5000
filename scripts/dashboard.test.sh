@@ -88,7 +88,10 @@ table=$STATE/routes.$profile
 touch "$table"
 host=$(cat "$STATE/host.$profile" 2>/dev/null || echo "$profile.example0tunnel.opentunnel.xyz")
 case "$1 ${2-}" in
-  "status ") echo "Tunnel ID: $(cat "$STATE/id.$profile" 2>/dev/null || echo "id-$profile")" ;;
+  "status ")
+    [ -e "$STATE/status_fails" ] && exit 1
+    echo "Tunnel ID: $(cat "$STATE/id.$profile" 2>/dev/null || echo "id-$profile")"
+    ;;
   "route add")
     if found=$(grep " $3\$" "$table"); then
       echo "Route ${found%% *} → $3 already exists"
@@ -99,9 +102,22 @@ case "$1 ${2-}" in
       echo "https://abcd1234abcd1234.$host"
     fi
     ;;
-  "route list") while read -r name target; do echo "$name.$host  →  $target"; done <"$table" ;;
+  "route list")
+    case $(cat "$STATE/listing" 2>/dev/null) in
+      fail) exit 1 ;;
+      hang) exec sleep 20 ;;
+      garbage) echo "error: something went wrong" ;;
+      silent) ;;
+      *)
+        [ -s "$table" ] || echo "No routes configured."
+        while read -r name target; do echo "$name.$host  →  $target"; done <"$table"
+        ;;
+    esac
+    ;;
   "route remove")
-    [ -e "$STATE/stuck" ] && exit 0 # claims success and removes nothing
+    # claims success and removes nothing; the listing may then go wrong
+    [ -e "$STATE/stuck" ] && exit 0
+    [ -e "$STATE/then" ] && { cp "$STATE/then" "$STATE/listing"; exit 0; }
     grep -v "^$3 " "$table" >"$table.new" || true
     mv "$table.new" "$table"
     ;;
@@ -136,7 +152,7 @@ check "every call names its profile" test -z "$(grep -v -- '--profile ' "$tmp/tu
 tunnel() { "$here/dashboard-tunnel" "$@" >"$tmp/out" 2>&1; }
 ours="abcd1234abcd1234 127.0.0.1:8787"
 reset() {
-  rm -f "$file" "$tmp"/routes.* "$tmp"/id.* "$tmp"/host.* "$tmp/stuck"
+  rm -f "$file" "$tmp"/routes.* "$tmp"/id.* "$tmp"/host.* "$tmp/stuck" "$tmp/then" "$tmp/listing" "$tmp/status_fails"
   : >"$tmp/tunnel.log"
 }
 
@@ -197,6 +213,41 @@ tunnel up
 tunnel down
 check "unconfirmed removal fails" test $? -eq 1
 check "unconfirmed removal keeps the state" test -e "$file"
+
+# --- couldn't check is not "gone": the owned route is still there, the state stays ---
+export DASHBOARD_TUNNEL_TIMEOUT=2
+for broken in fail hang garbage silent; do
+  reset
+  tunnel up
+  cp "$file" "$tmp/kept"
+  echo "$broken" >"$tmp/then"
+  tunnel down
+  check "$broken after removal: non-zero" test $? -eq 1
+  check "$broken after removal: says unknown" has "$tmp/out" "unknown whether the route is gone"
+  check "$broken after removal: state kept" cmp -s "$file" "$tmp/kept"
+  check "$broken after removal: route still there" has "$tmp/routes.default" "$ours"
+  # ... and the same listing before anything is done
+  : >"$tmp/tunnel.log"
+  for command in status down up; do
+    tunnel "$command"
+    check "$broken: $command is non-zero" test $? -eq 1
+    check "$broken: $command says unknown" has "$tmp/out" "unknown"
+    check "$broken: $command keeps the state" cmp -s "$file" "$tmp/kept"
+  done
+  check "$broken: nothing removed or added" test -z "$(grep -E 'route (add|remove)' "$tmp/tunnel.log")"
+  rm -f "$file"
+  tunnel up
+  check "$broken: up without a record adds nothing" test $? -eq 1 -a ! -e "$file"
+  check "$broken: and never calls add" hasnt "$tmp/tunnel.log" "route add"
+done
+reset
+tunnel up
+: >"$tmp/status_fails"
+tunnel down
+check "a failed status is unknown" has "$tmp/out" "unknown, state kept"
+check "and removes nothing" has "$tmp/routes.default" "$ours"
+check "no CLI output is left behind" test -z "$(find "$HOME/.config/trade-bot-5000" -name '.cli.*')"
+unset DASHBOARD_TUNNEL_TIMEOUT
 
 # --- ownership: a route that already points at the port is not ours ---
 reset
