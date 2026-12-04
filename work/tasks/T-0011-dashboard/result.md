@@ -75,6 +75,7 @@ None. The executive, after merge, from the main checkout: add `DASHBOARD_PASSWOR
 - Without `pnpm` (GitHub runners), `ci-local` runs the pinned version through `npx`. It passed on GitHub with no workflow change.
 - The Mac must be awake to be reached; only the shadow job keeps it awake.
 - No in-app handling of a tunnel that stops; `dashboard-tunnel status` reports only whether the route is listed.
+- `scripts/dashboard status` (the launchd job) prints "not loaded" for any `launchctl` failure, not only when the job is absent. It only displays; `dashboard remove` tells the two apart. Follow-up: report "unknown" there.
 
 ## Proposals
 

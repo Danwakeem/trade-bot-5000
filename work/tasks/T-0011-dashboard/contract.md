@@ -1,7 +1,7 @@
 ---
 id: T-0011
 title: Build the study dashboard (activity only) behind a password
-status: in-review
+status: done
 objective: INIT-001
 assignee: worker
 reviewer: reviewer
