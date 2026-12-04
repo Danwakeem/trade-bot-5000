@@ -6,7 +6,7 @@ author: worker
 ## Summary
 Tests only; no production code changed and no production bug found.
 
-- `tests/test_news_cutoff.py` (new, 7 cases): production `SessionRunner`, `Dispatcher`, `PersistentCaller` and `drive` on simulated time. Only the connection is fake, and replies are put in the inbox with a set receipt stamp. Every snapshot has a with-news request (from an earlier negative judgment), so a leaked or missing reply changes a body that was actually posted.
+- `tests/test_news_cutoff.py` (new, 7 cases): production `SessionRunner`, `Dispatcher`, `PersistentCaller` and `drive` on simulated time. The harness simulates more than the connection: the clock, a stepped inbox that advances it, synthetic reply outcomes with set receipt stamps entered through `Dispatcher._publish` (not the news worker), and, in the pending case, a wrapper around the classifier's future that fakes classification timing (the classification itself is real). It therefore does not test the news worker, real receipt stamping, the network or how long classification takes. Every snapshot has a with-news request (from an earlier negative judgment), so a leaked or missing reply changes a body that was actually posted.
 - `tests/test_findings_round2.py`: docstrings only. T-0009's reply arrives after τ and cannot feed that bar's features.
 
 The original contract used κ as the cutoff, contradicting plan §2.2. This was reported before any code was written, and the executive corrected the contract (see its Changes).
