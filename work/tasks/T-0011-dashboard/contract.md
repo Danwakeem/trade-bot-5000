@@ -95,3 +95,4 @@ About 150 tool calls. If over budget, deliver in this order and list the rest: A
 
 - 2026-12-04 (founder): charts use TanStack Charts (`@tanstack/charts`, MIT, version pinned), not Recharts or the shadcn chart components.
 - 2026-12-04 (executive): fix the existing time-of-day-dependent end-to-end test, which failed on main before 08:55 ET.
+- 2026-12-04 (executive): progress toward 300 qualifying trades is deferred to T-0012, which replays sessions through the simulator and gives a count-only readiness source. Until then the page says it becomes available once replay is wired.
