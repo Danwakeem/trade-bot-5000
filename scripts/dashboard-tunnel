@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The dashboard's one OpenTunnel route (D-0012, D-0030). The URL is a secret: it is
 # written only to ~/.config/trade-bot-5000/dashboard-tunnel (mode 600) and never printed.
-# Other routes and the opentunnel service are left alone.
+# It only ever removes a route it created itself, recorded by name in that file. A route
+# that already pointed at the port is never adopted, changed or removed. Other routes and
+# the opentunnel service are left alone.
 #
 #   scripts/dashboard-tunnel up       add the route (the dashboard must be running)
 #   scripts/dashboard-tunnel status   is the route there
@@ -23,22 +25,19 @@ die() {
   exit 1
 }
 
-up() {
-  local out name url
-  # Never publish whatever else might be listening there.
-  "$curl" -fsS --max-time 5 "http://127.0.0.1:$port/login" 2>/dev/null |
-    grep -q 'Study dashboard' || die "the dashboard is not answering on port $port"
-  # opentunnel's output holds the URL: captured, parsed, never echoed.
-  out=$("$opentunnel" route add "127.0.0.1:$port" 2>&1) ||
-    die "opentunnel route add failed (its output is not shown, it may hold the URL)"
-  name=$(printf '%s\n' "$out" | sed -nE 's/^(Added route|Updated route|Route) ([a-z0-9-]+) .*/\2/p' | head -1)
-  url=$(printf '%s\n' "$out" | grep -o 'https://[A-Za-z0-9.-]*' | head -1) || url=''
-  [ -n "$name" ] && [ -n "$url" ] ||
-    die "could not read opentunnel's answer; check with 'opentunnel route list' and remove by hand"
-  mkdir -p "$dir"
-  rm -f "$file"
-  printf '%s\n%s\n' "$name" "$url" >"$file"
-  echo "up: the URL is in $file (not shown)"
+# routes: opentunnel's list, which holds URLs and is never shown.
+routes() {
+  "$opentunnel" route list 2>/dev/null || die "opentunnel route list failed"
+}
+
+# to_port: the lines of stdin whose target is this dashboard's port.
+to_port() {
+  grep -E "(^|[^0-9.])(127\.0\.0\.1|localhost):$port([^0-9]|\$)" || true
+}
+
+# of_route NAME: the lines of stdin for exactly that route.
+of_route() {
+  grep -E "^(https://)?$1\." || true
 }
 
 route_name() {
@@ -50,24 +49,45 @@ route_name() {
   printf '%s' "$name"
 }
 
-# listed NAME: is the route in opentunnel's list (whose output is never shown).
-listed() {
-  local out
-  out=$("$opentunnel" route list 2>/dev/null) || die "opentunnel route list failed"
-  case $'\n'$out in
-    *$'\n'"$1."* | *"//$1."*) return 0 ;;
-    *) return 1 ;;
-  esac
+up() {
+  local out name url list
+  # Never publish whatever else might be listening there.
+  "$curl" -fsS --max-time 5 "http://127.0.0.1:$port/login" 2>/dev/null |
+    grep -q 'Study dashboard' || die "the dashboard is not answering on port $port"
+  list=$(routes)
+  if [ -f "$file" ]; then
+    name=$(route_name)
+    if [ -n "$(printf '%s\n' "$list" | of_route "$name" | to_port)" ]; then
+      echo "up already: the URL is in $file (not shown)"
+      return
+    fi
+  fi
+  # 'route add' would keep or change an existing route to this target; it is not ours.
+  [ -z "$(printf '%s\n' "$list" | to_port)" ] ||
+    die "a route to port $port already exists that this script did not create; leaving it alone"
+  # opentunnel's output holds the URL: captured, parsed, never echoed.
+  out=$("$opentunnel" route add "127.0.0.1:$port" 2>&1) ||
+    die "opentunnel route add failed (its output is not shown, it may hold the URL)"
+  # Record only a route opentunnel says it has just added.
+  name=$(printf '%s\n' "$out" | sed -nE 's/^Added route ([a-z0-9-]+) .*/\1/p' | head -1)
+  url=$(printf '%s\n' "$out" | grep -o 'https://[A-Za-z0-9.-]*' | head -1) || url=''
+  [ -n "$name" ] && [ -n "$url" ] ||
+    die "opentunnel did not report a new route; nothing recorded. Check 'opentunnel route list'"
+  mkdir -p "$dir"
+  rm -f "$file"
+  printf '%s\n%s\n' "$name" "$url" >"$file"
+  echo "up: the URL is in $file (not shown)"
 }
 
 status() {
-  local name
+  local name list
   [ -f "$file" ] || {
     echo "down: no route recorded"
     return
   }
   name=$(route_name)
-  if listed "$name"; then
+  list=$(routes)
+  if [ -n "$(printf '%s\n' "$list" | of_route "$name" | to_port)" ]; then
     echo "up: the URL is in $file"
   else
     echo "down: the recorded route is not in opentunnel's list"
@@ -75,14 +95,19 @@ status() {
 }
 
 down() {
-  local name
+  local name list
   [ -f "$file" ] || {
-    echo "down: no route recorded"
+    echo "down: no route recorded, nothing removed"
     return
   }
   name=$(route_name)
-  if ! "$opentunnel" route remove "$name" >/dev/null 2>&1; then
-    listed "$name" && die "could not remove the route; $file is kept"
+  list=$(routes)
+  if [ -n "$(printf '%s\n' "$list" | of_route "$name")" ]; then
+    # A recorded name that now points elsewhere is no longer the route we made.
+    [ -n "$(printf '%s\n' "$list" | of_route "$name" | to_port)" ] ||
+      die "the recorded route now has another target; leaving it. Remove $file by hand"
+    "$opentunnel" route remove "$name" >/dev/null 2>&1 ||
+      die "could not remove the route; $file is kept"
   fi
   rm -f "$file"
   echo "down: route removed"

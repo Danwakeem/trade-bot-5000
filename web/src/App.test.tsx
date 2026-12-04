@@ -59,7 +59,7 @@ test('every page renders from the summary, with its charts', async () => {
 test('coverage says trades are not counted rather than showing a number', async () => {
   render(<App />)
   fireEvent.click(await screen.findByRole('tab', { name: 'Coverage' }))
-  expect(await screen.findByText(/not counted yet/)).toBeTruthy()
+  expect(await screen.findByText(/available once replay is wired \(T-0012\)/)).toBeTruthy()
   expect(screen.getByRole('progressbar', { name: 'Sample days' })).toBeTruthy()
 })
 
@@ -79,6 +79,16 @@ test('a server-sent update replaces the view', async () => {
     Events.last!.onmessage!({ data: JSON.stringify({ ...fixture, data_ok: false }) }),
   )
   expect(screen.getByRole('alert').textContent).toMatch(/Counts may be old/)
+})
+
+test('dropped values are announced and shown as missing', async () => {
+  render(<App />)
+  await screen.findByText(`Session ${fixture.today.date}`)
+  const data = { ...fixture, dropped: 3, spend: { total_usd: null, today_usd: null } }
+  act(() => Events.last!.onmessage!({ data: JSON.stringify(data) }))
+  expect(screen.getByRole('alert').textContent).toMatch(/3 values failed/)
+  fireEvent.click(screen.getByRole('tab', { name: 'Spend' }))
+  expect((await screen.findAllByText('–')).length).toBeGreaterThanOrEqual(2)
 })
 
 test('without a session the browser goes to the login page', async () => {

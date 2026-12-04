@@ -2,29 +2,32 @@
 
 Every request needs a session except `GET /login` and `POST /login`. It listens on
 127.0.0.1 only; TLS ends in the OpenTunnel service on this machine (D-0012). All visitors
-therefore arrive from the same address, so the login limit is global.
+therefore arrive from the same address. Every payload passes `allow.sanitize` on the way out.
 """
 
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import threading
 import time
 import urllib.parse
-from collections import deque
 from collections.abc import Callable
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tradebot.dashboard import allow
 from tradebot.dashboard.summary import Summaries
 
 COOKIE = "__Host-session"  # the browser requires Secure, Path=/ and no Domain
 SESSION_S = 7 * 24 * 3600
 MAX_SESSIONS = 20
-MAX_FAILURES = 5
-FAILURE_WINDOW_S = 15 * 60
+BACKOFF_FIRST_S = 1.0
+BACKOFF_MAX_S = 60.0
+BACKOFF_FORGET_S = 15 * 60.0
+MAX_PEERS = 1000
 MAX_BODY = 4096
 MAX_CONNECTIONS = 32
 MAX_STREAMS = 6
@@ -71,28 +74,39 @@ p{{color:#f87171;margin:0}}
 
 
 class LoginLimiter:
-    """At most `limit` attempts that are not successes in any `window_s`. While locked,
-    nothing is compared, so a locked-out guesser learns nothing."""
+    """Exponential backoff per peer address: after each attempt that is not a success, the
+    next is refused for 1 s, doubling to 60 s. Through the tunnel every visitor has the
+    same address, so there it is one global backoff. No forwarding header is trusted.
+    While waiting, nothing is compared, so a guesser learns nothing."""
 
-    def __init__(self, limit=MAX_FAILURES, window_s=FAILURE_WINDOW_S, clock=time.monotonic):
-        self.limit, self.window_s, self._clock = limit, window_s, clock
-        self._attempts: deque[float] = deque()
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._peers: dict[str, tuple[int, float]] = {}  # attempts, time of the last
         self._lock = threading.Lock()
 
-    def reserve(self) -> int:
+    @staticmethod
+    def delay(attempts: int) -> float:
+        return min(BACKOFF_FIRST_S * 2 ** min(attempts - 1, 30), BACKOFF_MAX_S)
+
+    def reserve(self, peer: str) -> int:
         """0 and the attempt is counted; otherwise the seconds to wait."""
         with self._lock:
             now = self._clock()
-            while self._attempts and now - self._attempts[0] >= self.window_s:
-                self._attempts.popleft()
-            if len(self._attempts) >= self.limit:
-                return int(self.window_s - (now - self._attempts[0])) + 1
-            self._attempts.append(now)
+            attempts, last = self._peers.pop(peer, (0, now))
+            if attempts and now - last >= BACKOFF_FORGET_S:
+                attempts = 0
+            wait = last + self.delay(attempts) - now if attempts else 0
+            if wait > 0:
+                self._peers[peer] = (attempts, last)
+                return math.ceil(wait)
+            while len(self._peers) >= MAX_PEERS:
+                self._peers.pop(next(iter(self._peers)))
+            self._peers[peer] = (attempts + 1, now)
             return 0
 
-    def succeeded(self) -> None:
+    def succeeded(self, peer: str) -> None:
         with self._lock:
-            self._attempts.clear()
+            self._peers.pop(peer, None)
 
 
 class Sessions:
@@ -249,7 +263,8 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode("utf-8", "replace")
         if not self._same_origin():
             return self._send(403, b"cross-origin\n")
-        wait = self.app.limiter.reserve()
+        peer = self.client_address[0]
+        wait = self.app.limiter.reserve(peer)
         if wait:
             return self._login_page(
                 429, "Too many attempts. Try again later.", {"Retry-After": str(wait)}
@@ -258,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.app.password_matches(given):
             self.app.report("login failed")
             return self._login_page(401, "Wrong password.")
-        self.app.limiter.succeeded()
+        self.app.limiter.succeeded(peer)
         token = self.app.sessions.create()
         cookie = (
             f"{COOKIE}={token}; Path=/; Max-Age={self.app.sessions.life_s}; "
@@ -274,7 +289,9 @@ class Handler(BaseHTTPRequestHandler):
         self._redirect("/login", {"Set-Cookie": cookie})
 
     def _json(self) -> bytes:
-        return json.dumps(self.app.summaries.get(), allow_nan=False).encode()
+        summaries = self.app.summaries
+        payload = allow.sanitize(summaries.get(), summaries.identities())
+        return json.dumps(payload, allow_nan=False).encode()
 
     def _summary(self) -> None:
         self._send(200, self._json(), "application/json")

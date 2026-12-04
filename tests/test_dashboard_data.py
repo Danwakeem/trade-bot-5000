@@ -19,18 +19,24 @@ from dashboard_helpers import (
     NOW,
     POISON_NUMBER,
     POISON_TEXT,
+    PROVIDER,
+    SERVED,
     call,
+    coverage_record,
     insert,
     make_shadow,
 )
 
 from tradebot.dashboard import allow, snapshot
-from tradebot.dashboard.summary import Summaries, build, day_status, outcome_of
+from tradebot.dashboard.summary import Summaries, day_status, outcome_of
 from tradebot.market import DUCKDB_CONFIG
+from tradebot.shadowlog import TABLES
 
 
 def summarize(shadow, now=NOW):
-    return Summaries(shadow, now=lambda: now).get()
+    """As the server sends it."""
+    summaries = Summaries(shadow, now=lambda: now)
+    return allow.sanitize(summaries.get(), summaries.identities())
 
 
 def test_the_summary_counts_activity(tmp_path):
@@ -42,9 +48,8 @@ def test_the_summary_counts_activity(tmp_path):
     assert model["price_calls"]["used"] == 2 and model["price_calls"]["timeout"] == 1
     assert model["news_calls"]["refusal"] == 1
     assert model["price_latency"] == {"p50_ms": 200.0, "p95_ms": 290.0, "max_ms": 300.0}
-    assert model["served"] == [
-        {"served_model": "typesafe/jev-1.14-20261014", "provider": "TypeSafe", "calls": 3}
-    ]
+    assert model["served"] == [{"served_model": SERVED, "provider": PROVIDER, "calls": 3}]
+    assert summary["dropped"] == 0
     assert model["decisions"] == {"answered": 1, "unanswered": 1}
     assert model["judgments"] == 1
     assert summary["spend"]["today_usd"] == pytest.approx(0.004)
@@ -68,7 +73,7 @@ def test_nothing_from_forbidden_columns_or_fields_reaches_the_summary(tmp_path):
     text = json.dumps(summarize(shadow))
     assert POISON_TEXT not in text and "987654" not in text and str(POISON_NUMBER) not in text
     assert "12.5" not in text and "123.45" not in text and "pnl" not in text
-    assert "unrecognised" in text
+    assert "mismatch" in text
 
 
 def _names(spec):
@@ -103,14 +108,25 @@ def test_the_allow_list_names_no_result_statistic_threshold_score_or_price():
         (("spend",), "net_pnl_usd"),
     ],
 )
-def test_a_field_that_is_not_listed_is_refused(tmp_path, where, extra):
-    summary = copy.deepcopy(summarize(make_shadow(tmp_path)))
-    target = summary
+def test_a_field_that_is_not_listed_is_dropped_and_counted(tmp_path, where, extra):
+    shadow = make_shadow(tmp_path)
+    identities = Summaries(shadow).identities()
+    payload = copy.deepcopy(Summaries(shadow, now=lambda: NOW).get())
+    target = payload
     for key in where:
         target = target[key]
-    target[extra] = 1.0
-    with pytest.raises(allow.NotAllowed):
-        allow.enforce(summary)
+    target[extra] = 4321.5
+    sent = allow.sanitize(payload, identities)
+    assert extra not in json.dumps(sent) and "4321" not in json.dumps(sent)
+    assert sent["dropped"] >= 1
+
+
+def values(sent):
+    if isinstance(sent, dict | list):
+        for inner in sent.values() if isinstance(sent, dict) else sent:
+            yield from values(inner)
+    else:
+        yield sent
 
 
 @pytest.mark.parametrize(
@@ -118,27 +134,114 @@ def test_a_field_that_is_not_listed_is_refused(tmp_path, where, extra):
     [
         (("spend", "total_usd"), -3.5),  # a negative amount could only be a result
         (("spend", "total_usd"), float("nan")),
+        (("spend", "today_usd"), 4321.5),
         (("today", "status"), "up 3%"),
+        (("today", "date"), "2026-13-45"),
         (("models", 0, "status"), "profitable"),
+        (("models", 0, "price_latency", "max_ms"), 43219.5),
+        (("models", 0, "served", 0, "served_model"), "Synthetic return plus twelve"),
+        (("models", 0, "served", 0, "provider"), "Other"),
         (("coverage", "trades"), -1),
         (("models", 0, "judgments"), 0.5),
+        (("history", 0, "cases", "support"), 4321),
         (("generated_at",), "yesterday"),
     ],
 )
-def test_a_value_of_another_kind_is_refused(tmp_path, where, value):
-    summary = copy.deepcopy(summarize(make_shadow(tmp_path)))
-    target = summary
+def test_a_value_outside_its_type_is_dropped_and_counted(tmp_path, where, value):
+    shadow = make_shadow(tmp_path)
+    identities = Summaries(shadow).identities()
+    payload = copy.deepcopy(Summaries(shadow, now=lambda: NOW).get())
+    target = payload
     for key in where[:-1]:
         target = target[key]
     target[where[-1]] = value
-    with pytest.raises(allow.NotAllowed):
-        allow.enforce(summary)
+    sent = allow.sanitize(payload, identities)
+    assert sent["dropped"] >= 1
+    json.dumps(sent, allow_nan=False)
+    assert value not in list(values(sent))
 
 
-def test_build_itself_enforces_the_list(tmp_path, monkeypatch):
-    monkeypatch.setitem(allow.SUMMARY, "coverage", {"sample_days": allow.COUNT})
-    with pytest.raises(allow.NotAllowed):
-        build(make_shadow(tmp_path), None, NOW, None, True)
+def test_without_a_readable_m0_every_served_identity_is_unknown(tmp_path):
+    shadow = make_shadow(tmp_path)
+    (tmp_path / "manifest" / "M0.json").write_text("{}")
+    served = summarize(shadow)["models"][0]["served"]
+    assert served == [{"served_model": "unknown", "provider": "unknown", "calls": 3}]
+
+
+# --- generated: results in every field of the source ------------------------------------
+#
+# Values shaped like results, outside what any activity field can be: signed, huge, or
+# text. (A number inside an activity field's own range cannot be told from activity.)
+
+TEXT_POISONS = ("Synthetic return plus 43219", "-43219.875", "43219.875")
+NUMBER_POISONS = (43219.875, -43219.875, 43219, -43219)
+SOURCE_COLUMNS = [
+    (table, column, kind)
+    for table, columns in TABLES.items()
+    for column, kind in columns.items()
+    if kind in ("VARCHAR", "BIGINT", "DOUBLE")
+]
+
+
+def assert_clean(shadow):
+    text = json.dumps(summarize(shadow), allow_nan=False)
+    assert "43219" not in text and "Synthetic return" not in text, text
+
+
+@pytest.mark.parametrize("table, column, kind", SOURCE_COLUMNS)
+def test_no_result_in_any_log_column_comes_out(tmp_path, table, column, kind):
+    shadow = make_shadow(tmp_path)
+    log = shadow / "decisions.duckdb"
+    with duckdb.connect(str(log), config=DUCKDB_CONFIG) as db:
+        insert(db, "snapshot_commits", run_id="r1", session=DAY, i=30)
+    poisons = {
+        "VARCHAR": TEXT_POISONS,
+        "BIGINT": (43219, -43219),
+        "DOUBLE": NUMBER_POISONS,
+    }[kind]
+    for poison in poisons:
+        with duckdb.connect(str(log), config=DUCKDB_CONFIG) as db:
+            db.execute(f'UPDATE {table} SET "{column}" = ?', [poison])
+        assert_clean(shadow)
+
+
+def test_no_result_in_a_call_usage_cost_comes_out(tmp_path):
+    shadow = make_shadow(tmp_path)
+    log = shadow / "decisions.duckdb"
+    for poison in (*NUMBER_POISONS, *TEXT_POISONS):
+        with duckdb.connect(str(log), config=DUCKDB_CONFIG) as db:
+            db.execute("UPDATE calls SET usage = ?", [json.dumps({"cost": poison})])
+        sent = summarize(shadow)
+        assert sent["spend"]["today_usd"] == 0 and sent["dropped"] >= 4
+        assert_clean(shadow)
+
+
+def leaves(value, path=()):
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            yield from leaves(inner, (*path, key))
+    else:
+        yield path
+
+
+STATE_FILE = {"m0": "x", "first_snapshot": "x", "models": {MODEL: {"status": "active"}}}
+SOURCE_LEAVES = [("coverage/2026-12-01.json", p) for p in leaves(coverage_record())] + [
+    ("model_status.json", p) for p in leaves(STATE_FILE)
+]
+
+
+@pytest.mark.parametrize("name, path", SOURCE_LEAVES)
+def test_no_result_in_any_json_field_comes_out(tmp_path, name, path):
+    shadow = make_shadow(tmp_path)
+    original = coverage_record() if name.startswith("coverage") else STATE_FILE
+    for poison in (*NUMBER_POISONS, *TEXT_POISONS):
+        document = copy.deepcopy(original)
+        target = document
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = poison
+        (shadow / name).write_text(json.dumps(document))
+        assert_clean(shadow)
 
 
 @pytest.mark.parametrize(
@@ -289,4 +392,6 @@ def test_a_live_writers_rows_are_visible_in_the_copy(tmp_path):
 def test_the_frontend_fixture_is_an_allowed_summary():
     """web/src/fixture.json stands in for the API in the frontend tests."""
     path = Path(__file__).parents[1] / "web" / "src" / "fixture.json"
-    allow.enforce(json.loads(path.read_text()))
+    fixture = json.loads(path.read_text())
+    identities = {MODEL: (SERVED, PROVIDER)}
+    assert allow.sanitize(fixture, identities) == fixture and fixture["dropped"] == 0

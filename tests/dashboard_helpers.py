@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import duckdb
+from plan_helpers import identity, write_m0
 
 from tradebot.decision import PINNED_MODELS
 from tradebot.market import DUCKDB_CONFIG
@@ -16,6 +17,7 @@ from tradebot.shadowlog import TABLES
 DAY = "2026-12-02"  # a Wednesday
 NOW = datetime(2026, 12, 2, 17, 0, tzinfo=UTC)  # 12:00 New York
 MODEL = PINNED_MODELS[0]
+SERVED, PROVIDER = identity(MODEL)
 POISON_NUMBER = 987654.321
 POISON_TEXT = "POISONVALUE"
 
@@ -34,7 +36,7 @@ def insert(db, table: str, **row) -> None:
 
 def call(
     db, seq, kind="price", reason=None, latency=100.0, cost=0.001, model=MODEL, session=DAY,
-    served="typesafe/jev-1.14-20261014", provider="TypeSafe",
+    served=SERVED, provider=PROVIDER,
 ) -> None:  # fmt: skip
     insert(
         db, "calls", run_id="r1", session=session, seq=seq, kind=kind, model=model,
@@ -95,6 +97,7 @@ def coverage_record(sample: bool = True) -> dict:
 
 
 def make_shadow(root: Path) -> Path:
+    write_m0(root)
     shadow = root / "shadow"
     (shadow / "coverage").mkdir(parents=True)
     with duckdb.connect(str(shadow / "decisions.duckdb"), config=DUCKDB_CONFIG) as db:

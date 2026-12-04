@@ -3,7 +3,8 @@ import type { Day, Model, Summary } from './api'
 import { BarsAcross, BarsByDay, type Row } from './charts'
 import { Badge, Card, Goal, Stats, Table, words } from './ui'
 
-const usd = (value: number) => `$${value.toFixed(value < 1 ? 4 : 2)}`
+// A value the server dropped arrives as null.
+const usd = (value: number | null) => (value === null ? '–' : `$${value.toFixed(value < 1 ? 4 : 2)}`)
 const ms = (value: number | null) => (value === null ? '–' : `${Math.round(value)}`)
 export const short = (model: string) => model.split('/').at(-1)!
 const when = (value: string | null) => (value ? new Date(value).toLocaleString() : 'never')
@@ -158,8 +159,8 @@ export function Coverage({ data }: { data: Summary }) {
           />
           {coverage.trades === null ? (
             <p className="text-sm text-neutral-500">
-              Qualifying trades (target {coverage.trades_target}): not counted yet. Readiness
-              evaluations are not built.
+              Qualifying trades (target {coverage.trades_target}): available once replay is wired
+              (T-0012).
             </p>
           ) : (
             <Goal label="Trades" value={coverage.trades} target={coverage.trades_target} />

@@ -1,6 +1,7 @@
 """Counts and statuses from `<data>/shadow/`, built field by field and then checked
-against the allow-list. Nothing is written. Prices, features, scores, probabilities,
-judgment content and thresholds are never selected, and M0 is never read.
+later checked against the allow-list. Nothing is written. Prices, features, scores,
+probabilities and judgment content are never selected. From M0 only the pinned identities
+are kept, so that a served name is shown only if it is exactly the pinned one.
 """
 
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from tradebot.dashboard import allow, snapshot
 from tradebot.decision import PINNED_MODELS
+from tradebot.gate import load_m0
 from tradebot.market import ET
 from tradebot.news import SYMBOLS
 from tradebot.schedule import MIN_SAMPLE_DAYS, MIN_TRADES
@@ -63,12 +65,13 @@ def _zulu(instant: datetime) -> str:
     return instant.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _name(value) -> str:
-    return value if allow.NAME.check(value) else "unrecognised"
-
-
-def _count(value) -> int:
-    return value if type(value) is int and value >= 0 else 0
+def pinned_identities(data_root: Path) -> dict[str, tuple[str, str]]:
+    """M0's identity per model. No readable M0 means every served identity is unknown."""
+    try:
+        models = load_m0(data_root).models
+    except Exception:
+        return {}
+    return {m: pin.identity for m, pin in models.items() if pin.identity}
 
 
 def _read_json(path: Path) -> dict | None:
@@ -91,8 +94,14 @@ def read_coverage(shadow: Path) -> dict[date, dict]:
     return out
 
 
-_SPEND = r"""coalesce(sum(try_cast(regexp_extract(usage, '"cost": ([0-9.eE+-]+)', 1)
-             AS DOUBLE)), 0)"""
+# A latency or a cost outside what one call can be is left out of every figure, and counted.
+_LATENCY = f"CASE WHEN latency_ms BETWEEN 0 AND {allow.MAX_LATENCY_MS} THEN latency_ms END"
+_COST = r"""try_cast(regexp_extract(usage, '"cost": ([^,}]+)', 1) AS DOUBLE)"""
+_SPEND = f"coalesce(sum({_COST}) FILTER ({_COST} BETWEEN 0 AND {allow.MAX_CALL_USD}), 0)"
+_REJECTED = f"""SELECT count(*) FILTER (latency_ms IS NOT NULL AND ({_LATENCY}) IS NULL)
+ + count(*) FILTER (regexp_matches(usage, '"cost":')
+                    AND NOT coalesce({_COST} BETWEEN 0 AND {allow.MAX_CALL_USD}, false))
+ FROM calls"""
 
 
 def _calls_query(db, where: str, parameters: list) -> dict:
@@ -105,16 +114,16 @@ def _calls_query(db, where: str, parameters: list) -> dict:
         entry["calls"]["total"] += count
         entry["calls"][outcome_of(reason)] += count
     for model, kind, p50, p95, high, spend in db.execute(
-        "SELECT model, kind, quantile_cont(latency_ms, 0.5), quantile_cont(latency_ms, 0.95), "
-        f"max(latency_ms), {_SPEND} FROM calls {where} GROUP BY ALL",
+        f"SELECT model, kind, quantile_cont({_LATENCY}, 0.5), quantile_cont({_LATENCY}, 0.95), "
+        f"max({_LATENCY}), {_SPEND} FROM calls {where} GROUP BY ALL",
         parameters,
     ).fetchall():
         entry = out.setdefault((model, kind), _no_calls())
         entry["latency"] = {
-            name: None if value is None or not value >= 0 else round(float(value), 1)
+            name: None if value is None else round(float(value), 1)
             for name, value in (("p50_ms", p50), ("p95_ms", p95), ("max_ms", high))
         }
-        entry["spend"] = max(float(spend), 0.0)
+        entry["spend"] = float(spend)
     return out
 
 
@@ -126,7 +135,7 @@ def _no_calls() -> dict:
     }
 
 
-def _models(db, session: str | None, statuses: dict) -> list[dict]:
+def _models(db, session: str | None, statuses: dict, identities: dict) -> list[dict]:
     """Every pinned model, for one session or (None) for all of them."""
     where, parameters = ("WHERE session = ?", [session]) if session else ("", [])
     calls = _calls_query(db, where, parameters) if db else {}
@@ -140,7 +149,13 @@ def _models(db, session: str | None, statuses: dict) -> list[dict]:
             "served_model IS NOT NULL GROUP BY ALL ORDER BY ALL",
             parameters,
         ).fetchall():
-            key = (_name(name), _name(provider))
+            pinned = identities.get(model)
+            # Anything but the exact pinned pair is shown as a marker, never as its text.
+            key = pinned
+            if pinned is None:
+                key = ("unknown", "unknown")
+            elif (name, provider) != pinned:
+                key = ("mismatch", "mismatch")
             rows = served.setdefault(model, {})
             rows[key] = rows.get(key, 0) + count
         for model, answered, count in db.execute(
@@ -185,8 +200,12 @@ def _by_session(db) -> dict[date, dict]:
         return days
 
     def entry(session: str) -> dict:
+        try:
+            day = date.fromisoformat(session)
+        except (TypeError, ValueError):
+            day = None  # not a date: collected here and discarded below
         return days.setdefault(
-            date.fromisoformat(session),
+            day,
             {"runs": 0, "records": 0, "decidable": 0, "support": 0, "calls": 0,
              "judgments": 0, "spend": 0.0},
         )  # fmt: skip
@@ -202,11 +221,12 @@ def _by_session(db) -> dict[date, dict]:
     for session, count, spend in db.execute(
         f"SELECT session, count(*), {_SPEND} FROM calls GROUP BY ALL"
     ).fetchall():
-        entry(session).update(calls=count, spend=max(float(spend), 0.0))
+        entry(session).update(calls=count, spend=float(spend))
     for session, count in db.execute(
         "SELECT session, count(*) FROM judgments GROUP BY ALL"
     ).fetchall():
         entry(session)["judgments"] = count
+    days.pop(None, None)
     return days
 
 
@@ -277,12 +297,12 @@ def _day_row(day: date, status: str, counts: dict | None, record: dict | None) -
             isinstance(s, dict) and s.get("passes") is True for s in symbols.values()
         )
         cases = record.get("cases") if isinstance(record.get("cases"), dict) else {}
-        eligible = _count(record.get("eligible_cases")) or None
-        outage = _count(cases.get("outage"))
+        eligible = record.get("eligible_cases")
+        outage = cases.get("outage")
     cases = {name: counts.get(name, 0) for name in ("records", "decidable", "support")}
     if record is not None and isinstance(record.get("cases"), dict):
         # The sealed view: support there excludes outages.
-        cases = {name: _count(record["cases"].get(name)) for name in cases}
+        cases = {name: record["cases"].get(name) for name in cases}
     return {
         "date": day.isoformat(),
         "status": status,
@@ -324,6 +344,7 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
         if isinstance(entry, dict)
     }
     activity = last_activity(shadow, today)
+    identities = pinned_identities(shadow.parent)
     recorded = [d for d in (*sessions, *coverage) if d <= today]
     history = []
     day = today
@@ -349,8 +370,9 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
     else:
         today_status = "holiday"
     session = today.isoformat()
-    models_today = _models(db, session, statuses)
-    models_all = _models(db, None, statuses)
+    models_today = _models(db, session, statuses, identities)
+    models_all = _models(db, None, statuses, identities)
+    rejected = db.execute(_REJECTED).fetchone()[0] if db else 0
     dropped = _dropped(db)
     totals = {m["model"]: m["judgments"] for m in models_all}
     out = {
@@ -386,8 +408,9 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
             "today_usd": (counts or {}).get("spend", 0.0),
         },
         "history": history,
+        "dropped": rejected,
     }
-    return allow.enforce(out)
+    return out
 
 
 class Summaries:
@@ -411,7 +434,11 @@ class Summaries:
         self._at = 0.0
         self._stamp: tuple | None = None
 
+    def identities(self) -> dict[str, tuple[str, str]]:
+        return pinned_identities(self.shadow.parent)
+
     def get(self) -> dict:
+        """Unchecked: whatever sends it passes it through `allow.sanitize` first."""
         with self._lock:
             now = self._now()
             if self._value is not None:

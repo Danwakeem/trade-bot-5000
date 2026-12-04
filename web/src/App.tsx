@@ -72,6 +72,9 @@ export function App() {
       {data && !data.data_ok && (
         <Notice>The shadow log could not be read just now. Counts may be old.</Notice>
       )}
+      {data && data.dropped > 0 && (
+        <Notice>{`${data.dropped} values failed the server's checks and are not shown.`}</Notice>
+      )}
       {!data ? (
         <p className="text-sm text-neutral-500">Loading…</p>
       ) : (

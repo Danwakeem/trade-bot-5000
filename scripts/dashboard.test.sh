@@ -72,12 +72,34 @@ check "only our job is touched" hasnt "$tmp/launchctl.log" shadow
 
 # --- the tunnel: the URL is never printed ---
 fake curl 'echo "<h1>Study dashboard</h1>"'
-fake opentunnel 'echo "$*" >>"'"$tmp"'/tunnel.log"
+# A stateful fake: its routes are lines "NAME TARGET" in $tmp/routes. As documented,
+# adding a target that is already routed keeps the existing route.
+cat >"$tmp/opentunnel" <<'FAKE'
+#!/usr/bin/env bash
+echo "$*" >>"$STATE/tunnel.log"
+touch "$STATE/routes"
+host=example0tunnel.opentunnel.xyz
 case "$1 $2" in
-  "route add") printf "Added route abcd1234abcd1234 → 127.0.0.1:8787\n'"$secret"'\n" ;;
-  "route list") [ -e "'"$tmp"'/removed" ] || echo "abcd1234abcd1234.example0tunnel.opentunnel.xyz  →  127.0.0.1:8787" ;;
-  "route remove") : >"'"$tmp"'/removed" ;;
-esac'
+  "route add")
+    if found=$(grep " $3\$" "$STATE/routes"); then
+      echo "Route ${found%% *} → $3 already exists"
+      echo "https://${found%% *}.$host"
+    else
+      echo "abcd1234abcd1234 $3" >>"$STATE/routes"
+      echo "Added route abcd1234abcd1234 → $3"
+      echo "https://abcd1234abcd1234.$host"
+    fi
+    ;;
+  "route list") while read -r name target; do echo "$name.$host  →  $target"; done <"$STATE/routes" ;;
+  "route remove")
+    grep -v "^$3 " "$STATE/routes" >"$STATE/routes.new" || true
+    mv "$STATE/routes.new" "$STATE/routes"
+    ;;
+esac
+FAKE
+chmod +x "$tmp/opentunnel"
+export STATE=$tmp
+echo "other0000other00 127.0.0.1:9900" >"$tmp/routes"
 export CURL=$tmp/curl OPENTUNNEL=$tmp/opentunnel
 file=$HOME/.config/trade-bot-5000/dashboard-tunnel
 : >"$tmp/all"
@@ -95,7 +117,31 @@ check "URL never printed" hasnt "$tmp/all" "opentunnel.xyz"
 check "status saw the route" has "$tmp/all" "up: the URL is in"
 check "file removed" test ! -e "$file"
 check "only our route is removed" has "$tmp/tunnel.log" "route remove abcd1234abcd1234"
+check "the other route survives" has "$tmp/routes" "other0000other00 127.0.0.1:9900"
 check "the service is never taken down" test -z "$(grep -E '^(down|delete|up)' "$tmp/tunnel.log")"
+
+# --- ownership: a route that already points at the port is not ours ---
+echo "mine0000before00 127.0.0.1:8787" >"$tmp/routes"
+: >"$tmp/tunnel.log"
+"$here/dashboard-tunnel" up >"$tmp/out" 2>&1
+check "up refuses to adopt a pre-existing route" test $? -eq 1
+check "and says why" has "$tmp/out" "did not create"
+check "records nothing" test ! -e "$file"
+check "never calls add on it" hasnt "$tmp/tunnel.log" "route add"
+"$here/dashboard-tunnel" down >"$tmp/out" 2>&1
+check "down leaves it" has "$tmp/routes" "mine0000before00 127.0.0.1:8787"
+check "and calls no remove" hasnt "$tmp/tunnel.log" "route remove"
+printf 'gone0000gone0000\nhttps://gone.invalid\n' >"$file"
+"$here/dashboard-tunnel" down >"$tmp/out" 2>&1
+check "a stale record removes nothing" hasnt "$tmp/tunnel.log" "route remove"
+check "the pre-existing route is still there" has "$tmp/routes" "mine0000before00"
+echo "moved000moved000 127.0.0.1:5555" >"$tmp/routes"
+mkdir -p "$(dirname "$file")"
+printf 'moved000moved000\nhttps://moved.invalid\n' >"$file"
+"$here/dashboard-tunnel" down >"$tmp/out" 2>&1
+check "a recorded name with another target is left" test $? -eq 1
+check "still routed" has "$tmp/routes" "moved000moved000"
+rm -f "$file" "$tmp/routes"
 
 fake opentunnel 'echo "error at '"$secret"'" >&2; exit 1'
 "$here/dashboard-tunnel" up >"$tmp/out" 2>&1

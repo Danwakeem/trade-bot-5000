@@ -6,8 +6,9 @@ import socket
 import threading
 import urllib.parse
 
+import duckdb
 import pytest
-from dashboard_helpers import NOW, make_shadow
+from dashboard_helpers import MODEL, NOW, call, make_shadow
 
 from tradebot.dashboard import server as web
 from tradebot.dashboard.__main__ import take_password
@@ -80,6 +81,7 @@ def served(tmp_path):
         return request("POST", "/login", form, kind | (headers or {}))
 
     request.login, request.app, request.clock, request.said = login, app, clock, said
+    request.shadow = shadow
     yield request
     server.shutdown()
     server.server_close()
@@ -147,22 +149,42 @@ def test_signed_in_requests_are_still_read_only_and_stay_inside_dist(served):
         assert status == 404 and b"outside" not in data, path
 
 
-def test_wrong_passwords_are_refused_and_then_rate_limited(served):
-    for _ in range(web.MAX_FAILURES):
+def test_wrong_passwords_back_off_exponentially_and_never_for_long(served):
+    delays = []
+    for _ in range(9):
         status, response, _ = served.login("wrong-password")
         assert status == 401 and "Set-Cookie" not in response.headers
-    # Locked: even the right password is refused, and nothing is compared.
-    served.app.password_matches = lambda given: pytest.fail("compared while locked")
-    status, response, _ = served.login()
-    assert status == 429 and int(response.headers["Retry-After"]) > 0
-    assert "Set-Cookie" not in response.headers
-    del served.app.password_matches
-    served.clock.now += web.FAILURE_WINDOW_S
-    assert served.login()[0] == 303
+        # Waiting: even the right password is refused, and nothing is compared.
+        served.app.password_matches = lambda given: pytest.fail("compared while waiting")
+        status, response, _ = served.login()
+        assert status == 429 and "Set-Cookie" not in response.headers
+        delays.append(int(response.headers["Retry-After"]))
+        del served.app.password_matches
+        served.clock.now += delays[-1]
+    assert delays == [1, 2, 4, 8, 16, 32, 60, 60, 60]
+    assert served.login()[0] == 303  # the founder is at most 60 s away
+    assert served.login("wrong-password")[0] == 401
+    assert served.login()[1].headers["Retry-After"] == "1"  # success reset it
     assert "wrong-password" not in " ".join(served.said)
 
 
-def test_the_limit_holds_for_simultaneous_attempts(served):
+def test_refused_attempts_do_not_extend_the_wait():
+    clock = Clock()
+    limiter = web.LoginLimiter(clock=clock)
+    assert limiter.reserve("a") == 0
+    for _ in range(100):
+        assert limiter.reserve("a") == 1
+    clock.now += 1
+    assert limiter.reserve("a") == 0 and limiter.reserve("a") == 2
+
+
+def test_the_backoff_is_per_address():
+    limiter = web.LoginLimiter(clock=Clock())
+    assert limiter.reserve("192.0.2.1") == 0 and limiter.reserve("192.0.2.1") == 1
+    assert limiter.reserve("192.0.2.2") == 0
+
+
+def test_the_backoff_holds_for_simultaneous_attempts(served):
     results = []
     threads = [
         threading.Thread(target=lambda: results.append(served.login("wrong-password")[0]))
@@ -172,8 +194,7 @@ def test_the_limit_holds_for_simultaneous_attempts(served):
         thread.start()
     for thread in threads:
         thread.join()
-    assert sorted(results).count(401) == web.MAX_FAILURES
-    assert sorted(results).count(429) == 20 - web.MAX_FAILURES
+    assert sorted(results) == [401] + [429] * 19
 
 
 def test_cross_origin_and_oversized_logins_are_refused(served):
@@ -197,23 +218,37 @@ def test_the_stream_sends_the_same_allowed_summary_then_ends(served):
     assert status == 200 and response.headers["Content-Type"] == "text/event-stream"
     events = [line[6:] for line in data.splitlines() if line.startswith(b"data: ")]
     assert len(events) == 1, "an unchanged summary is not sent again"
-    assert json.loads(events[0]) == served.app.summaries.get()
+    assert json.loads(events[0]) == json.loads(served("GET", "/api/summary", cookie=cookie)[2])
     assert b": still here" in data
 
 
-def test_a_summary_that_breaks_the_list_sends_nothing(served):
+def both_payloads(served, cookie):
+    summary = served("GET", "/api/summary", cookie=cookie)
+    stream = served("GET", "/api/events", cookie=cookie)
+    assert summary[0] == stream[0] == 200
+    event = next(x[6:] for x in stream[2].splitlines() if x.startswith(b"data: "))
+    return summary[2], event
+
+
+def test_a_result_dressed_as_a_served_identity_reaches_neither_endpoint(served):
+    """The reviewer's case: name-shaped text on an identity-mismatch call."""
+    with duckdb.connect(str(served.shadow / "decisions.duckdb")) as db:
+        call(db, 70, reason="identity_mismatch", served="Synthetic return plus twelve")
+        call(db, 71, provider="Sharpe two point one", model=MODEL)
+    for data in both_payloads(served, cookie_of(served.login()[1])):
+        assert b"Synthetic" not in data and b"Sharpe" not in data
+        rows = json.loads(data)["models"][0]["served"]
+        assert {"served_model": "mismatch", "provider": "mismatch", "calls": 2} in rows
+
+
+def test_both_endpoints_drop_and_count_what_the_builder_should_not_have_made(served):
     cookie = cookie_of(served.login()[1])
-
-    def broken():
-        from tradebot.dashboard import allow
-
-        return allow.enforce({"pnl": 12.5})
-
-    served.app.summaries.get = broken
-    status, _, data = served("GET", "/api/summary", cookie=cookie)
-    assert status == 500 and data == b"error\n"
-    status, _, data = served("GET", "/api/events", cookie=cookie)
-    assert b"12.5" not in data and b"pnl" not in data
+    made = served.app.summaries.get()
+    served.app.summaries.get = lambda: made | {"pnl": 43219.5, "spend": {"total_usd": -43219.5}}
+    for data in both_payloads(served, cookie):
+        assert b"43219" not in data and b"pnl" not in data
+        sent = json.loads(data)
+        assert sent["spend"] == {"total_usd": None, "today_usd": None} and sent["dropped"] == 3
 
 
 def test_no_keys_or_password_stay_in_the_environment():

@@ -81,8 +81,8 @@
    },
    "served": [
     {
-     "served_model": "typesafe/jev-1.14-20261014",
-     "provider": "TypeSafe",
+     "served_model": "typesafe/jev-1.14-20261001",
+     "provider": "Prov-typesafe",
      "calls": 3
     }
    ],
@@ -285,8 +285,8 @@
    },
    "served": [
     {
-     "served_model": "typesafe/jev-1.14-20261014",
-     "provider": "TypeSafe",
+     "served_model": "typesafe/jev-1.14-20261001",
+     "provider": "Prov-typesafe",
      "calls": 3
     }
    ],
@@ -518,9 +518,10 @@
     "execution_ok": true,
     "support_ok": true,
     "sample_day": true,
-    "symbols": 2,
-    "symbols_passing": 1
+    "symbols_passing": 1,
+    "symbols": 2
    }
   }
- ]
+ ],
+ "dropped": 0
 }

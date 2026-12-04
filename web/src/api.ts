@@ -61,6 +61,7 @@ export interface Summary {
     trades: number | null
     trades_target: number
   }
-  spend: { total_usd: number; today_usd: number }
+  spend: { total_usd: number | null; today_usd: number | null }
   history: Day[]
+  dropped: number
 }
