@@ -1,6 +1,6 @@
 # Executive handoff
 
-Last updated: 2026-12-03 evening (founder's macOS upgrade imminent).
+Last updated: 2026-12-04 (shadow mode scheduled).
 
 ## Current focus
 
@@ -25,29 +25,25 @@ INIT-001: collect the edge test's primary sample. The pre-registered plan (`docs
 
 ## In-flight work
 
-Done since the last handoff: T-0003 (simulator, #9), T-0004 (shadow recorder, #12), T-0005 (plan v1.1, #11), plan v1.2 (#13), T-0007 (`scripts/shadow-schedule`, #14). Main is at 925e2eb or later.
+Done: T-0001 to T-0009 (plan v1.2 pre-registered; simulator; shadow recorder; calibration and M0; scheduler; flaky-test fix; second-study proposal). D-0029 deferred study 2 until study 1 reports, with no overlap.
+
+**Shadow mode is live from Friday 2026-12-04.**
+- **M0:** `data/manifest/M0.json`, canonical sha256 `1b465082…`, read-only. Backups are in `~/trade-bot-5000-backups/`.
+- **launchd jobs:** `com.tradebot5000.shadow-session` at 08:25 ET and `com.tradebot5000.after-close` at 16:25 ET, weekdays (`scripts/shadow-schedule status`).
+- **Logs:** `data/shadow/logs/`.
 
 | Task | Assignee | Worktree / branch | State |
 | --- | --- | --- | --- |
-| T-0006 Run calibration, fit B4-no-news and write M0 | worker | `.worktrees/T-0006` / `t-0006-calibration-m0` | real run in progress (2026-12-03 evening) |
-
-T-0006's two background jobs write to the main checkout's `data/` and resume where they stopped. If the Mac restarted, restart them from `/Users/danwakeem/projects/trade-bot-5000`:
-
-```bash
-# pre-window download (bars, news done; training quote windows resume by day)
-nohup .worktrees/T-0006/data/download.sh >> data/calib/download.log 2>&1 < /dev/null &
-# calibration model calls (resume by call; spend gate $4, about $1.24 projected)
-TRADEBOT_DATA=$PWD/data nohup scripts/with-keys caffeinate -i -m -s uv run --project .worktrees/T-0006 --locked python -m tradebot.calibrate calls >> data/calib/calls.log 2>&1 < /dev/null &
-```
-
-Then resume the T-0006 worker ("continue from result.md and the branch"); it fits B4-no-news, computes thresholds, writes M0, verifies it with `tradebot.gate.load_m0` and opens the PR.
+| T-0010 Test that a headline reply before κ reaches the snapshot | worker | `.worktrees/T-0010` / `t-0010-headline-before-snapshot` | in progress |
 
 ## Next actions
 
-1. **After any restart:** `scripts/doctor`; `scripts/with-keys true`; `grep -c 'shutdown started' ~/.local/share/opencode/log/opencode.log` is not climbing (see the launchd lesson); restart T-0006's jobs as above if `pgrep -fl tradebot.calibrate` shows nothing.
-2. Review and merge T-0006. M0 must be reviewed before the first shadow session, since it can't change afterwards.
-3. Then `scripts/shadow-schedule install` (session 08:25 ET, after-close 16:25 ET, weekdays) and create the D-0028 post-close automation: after each after-close run, read `data/shadow/coverage/DATE.json` (counts only) and report a missed or degraded session. First live day: check `price:used` vs timeouts, `event:news_connected`, and that `internal_error:*`, `event:classifier_failed`, `event:bad_frame`, `*_stream_error` are zero.
-4. Later: replay sensitivity; M1 training headlines 2027-01-01 to 2027-01-04; M2 (CAT $0.000003/share, both sides); readiness evaluations; the final run, which must stop with "integrity failure" on any sealed-log hash mismatch (follow-up from T-0004).
+1. Follow the two automations below each session day. On the first sessions, check closely: `price:used` against `price:timeout` and `price:unsent_late`, `event:news_connected`, and that `internal_error:*` and the stream and frame errors are zero.
+2. Review and merge T-0010.
+3. **January:** M1 training headlines on 2027-01-01 to 2027-01-04. `write_manifest` must accept the M1 and M2 file names. Then M2 (CAT $0.000003/share, both sides), readiness evaluations in session order, and the final run, which must stop with "integrity failure" on any sealed-log hash mismatch.
+4. Replay sensitivity (no news strategies).
+5. When study 1 reports: bring the founder the result and the study 2 decision (D-0029).
+6. Founder interest (not started): a weekly plain-English journal and a few predictions written before results.
 
 ## Working from more than one machine
 
@@ -55,4 +51,6 @@ On a new machine, run `scripts/doctor` first and follow README, "Set up a machin
 
 ## Running automations
 
-None yet. The post-close check (D-0028) is created once the shadow runner exists.
+- `aut_23f5c4693001nuFXVk2S6F2HTf` trade-bot: morning session check, weekdays 09:15 ET.
+- `aut_23f5c469500123x40A4lJBaE0W` trade-bot: after-close coverage check (D-0028), weekdays 17:00 ET.
+- launchd (not OpenCode): the two `com.tradebot5000.*` jobs above.
