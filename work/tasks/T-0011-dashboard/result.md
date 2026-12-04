@@ -42,7 +42,18 @@ scripts/ci-local            # after scripts/agent-git fetch origin
 `scripts/ci-local`:
 
 ```text
-@@CI@@
+PASS  1 lint (default bash)
+PASS  2 tests (default bash)
+N/A  3 lint and tests (/bin/bash 3.x)
+PASS  4 shellcheck
+PASS  5 contract-diff
+PASS  6 python (ruff, pytest)
+PASS  7 dashboard frontend (types, tests, build)
+ci-local: PASS
+
+python: 1795 passed
+dashboard.test.sh: 38 passed, 0 failed
+web: Tests 6 passed (6)
 ```
 
 ## Founder actions
