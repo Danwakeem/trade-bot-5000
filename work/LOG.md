@@ -6,7 +6,7 @@ Initiatives, proposals awaiting the founder, and lessons. Founder decisions them
 
 | ID | Initiative | Status | Notes |
 | --- | --- | --- | --- |
-| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.2 pre-registered; M0 frozen 2026-12-04 (calibration $1.16). Shadow sessions from 2026-12-04; earliest qualifying run about 2027-01-05, deadline session 60. T-0010 in progress. Study 2 deferred (D-0029). |
+| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.2 pre-registered; M0 frozen 2026-12-04 (calibration $1.16). Shadow sessions from 2026-12-04; earliest qualifying run about 2027-01-05, deadline session 60. T-0010 (news cutoff tests) done. Study 2 deferred (D-0029). |
 
 ## Proposals awaiting the founder
 

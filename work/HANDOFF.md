@@ -25,21 +25,19 @@ INIT-001: collect the edge test's primary sample. The pre-registered plan (`docs
 
 ## In-flight work
 
-Done: T-0001 to T-0009 (plan v1.2 pre-registered; simulator; shadow recorder; calibration and M0; scheduler; flaky-test fix; second-study proposal). D-0029 deferred study 2 until study 1 reports, with no overlap.
+Done: T-0001 to T-0010 (plan v1.2 pre-registered; simulator; shadow recorder; calibration and M0; scheduler; flaky-test fix; second-study proposal). D-0029 deferred study 2 until study 1 reports, with no overlap.
 
 **Shadow mode is live from Friday 2026-12-04.**
 - **M0:** `data/manifest/M0.json`, canonical sha256 `1b465082…`, read-only. Backups are in `~/trade-bot-5000-backups/`.
 - **launchd jobs:** `com.tradebot5000.shadow-session` at 08:25 ET and `com.tradebot5000.after-close` at 16:25 ET, weekdays (`scripts/shadow-schedule status`).
 - **Logs:** `data/shadow/logs/`.
 
-| Task | Assignee | Worktree / branch | State |
-| --- | --- | --- | --- |
-| T-0010 Test that a headline reply before κ reaches the snapshot | worker | `.worktrees/T-0010` / `t-0010-headline-before-snapshot` | in progress |
+No tasks in flight. T-0010 (news cutoff tests) merged 2026-12-04.
 
 ## Next actions
 
 1. Follow the two automations below each session day. On the first sessions, check closely: `price:used` against `price:timeout` and `price:unsent_late`, `event:news_connected`, and that `internal_error:*` and the stream and frame errors are zero.
-2. Review and merge T-0010.
+2. Small cleanup when convenient: `tests/test_news_cutoff.py` docstring says "Only the connection is fake"; the harness also fakes classification timing and entry via `_publish`.
 3. **January:** M1 training headlines on 2027-01-01 to 2027-01-04. `write_manifest` must accept the M1 and M2 file names. Then M2 (CAT $0.000003/share, both sides), readiness evaluations in session order, and the final run, which must stop with "integrity failure" on any sealed-log hash mismatch.
 4. Replay sensitivity (no news strategies).
 5. When study 1 reports: bring the founder the result and the study 2 decision (D-0029).
