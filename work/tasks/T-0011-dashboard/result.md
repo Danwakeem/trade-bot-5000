@@ -18,7 +18,7 @@ Other files: `tests/test_dashboard_data.py`, `tests/test_dashboard_server.py`, `
 
 ## Acceptance criteria
 
-1. **Tests and CI:** dashboard Python, frontend and shell tests pass offline. **`ci-local` does not fully pass at the time of writing**, because of one existing test that is not part of this task (below). GitHub checks will fail the same way until it is fixed or the time passes.
+1. **Tests and CI:** dashboard Python, frontend and shell tests pass offline. **`ci-local` does not fully pass at the time of writing**, because of one existing test that is not part of this task (below). The PR's GitHub checks failed on it the same way; everything else there passed, including the frontend step.
 2. **No results reach a response:** `allow.py` lists every field and value kind; `build` enforces it and the server sends nothing if it refuses. Tests: poison values in every forbidden column and in extra coverage fields; hostile served/provider names; unlisted fields at seven depths; values of the wrong kind; no listed field name matches result, statistic, threshold, score or price words; a refused summary yields 500 on both API routes.
 3. **Login:** constant-time compare of SHA-256 digests; 5 attempts per 15 minutes, global, nothing compared while locked, holds under 20 simultaneous attempts; `__Host-session` cookie with HttpOnly, Secure, SameSite=Strict; 12 paths × 7 methods refused without a session or with a forged one; logout and expiry. Only `GET`/`POST /login` are public.
 4. **Never blocks the recorder:** `test_reading_during_a_live_session_never_blocks_the_recorder` runs a fake recorder in another process that commits continuously and closes and reopens the database while the dashboard reads for 3 s. `test_the_shadow_directory_is_never_opened_by_duckdb_or_written` checks every `duckdb.connect` path and file hashes.
@@ -69,7 +69,7 @@ None. The executive, after merge, from the main checkout: add `DASHBOARD_PASSWOR
 - Keys loaded by `with-keys` are removed from the dashboard's environment at start-up, but macOS still shows a process's initial environment to the same user.
 - The log is copied and aggregated in full on each refresh; on APFS the clone is instant, and queries are capped at 1 thread and 256 MB.
 - UI SDK `0.1.0-beta.24` was under a day old; pnpm's release-age policy flags it, so `beta.23` is pinned rather than exempting it. shadcn components are hand-written in its style; the shadcn CLI was not used.
-- Without `pnpm` (GitHub runners), `ci-local` runs the pinned version through `npx`. This is untested on GitHub until the PR runs; if the runner's Node is too old, the workflow needs a `setup-node` step (a governance file, not changed here).
+- Without `pnpm` (GitHub runners), `ci-local` runs the pinned version through `npx`. It passed on GitHub with no workflow change.
 - The Mac must be awake to be reached; only the shadow job keeps it awake.
 - No in-app handling of a tunnel that stops; `dashboard-tunnel status` reports only whether the route is listed.
 
