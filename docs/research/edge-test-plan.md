@@ -704,7 +704,11 @@ The method uses no outcomes, so it does not guarantee a trade rate. Realized rat
 
 The manifest is append-only. Each part is hashed. M1 and M2 each record only M0's hash; they are independent branches (see the dependency order below the table).
 
-**Internal P&L vs exposure.** The simulator must compute P&L internally (the daily-loss check, §4.1 step 4) to know which trades happen. That internal value is never **exposed** before the run: before the run, the harness writes, logs and displays only counts, statuses and coverage results, never P&L, returns, test statistics or p-values. **One exception (D-0031):** the founder alone may view a provisional page showing running gross, cost and net bps per trade and trade counts per strategy, labelled provisional and not the test. It never shows test statistics, p-values or pass/fail. Agents never read, log or commit it, and its values exist only in the dashboard process and a file only that process reads. Nothing in this plan may change because of it: the stopping rule (§7.6), thresholds, panel, run date and every other rule stay as written, and the founder has committed not to stop or act on it.
+**Internal P&L vs exposure.** The simulator must compute P&L internally (the daily-loss check, §4.1 step 4) to know which trades happen. That internal value is never **exposed** before the run: before the run, the harness writes, logs and displays only counts, statuses and coverage results, never P&L, returns, test statistics or p-values. **One exception (D-0031):** the founder alone may view a provisional page. Its rules:
+- **Allowed fields only.** Per strategy (each decision strategy, with and without news, and each baseline): sessions included, trade count, mean gross bps per trade, mean cost bps per trade split into spread, fees and model cost, and mean net bps per trade. It is labelled provisional and not the test. Nothing else is shown: no test statistics, p-values, pass/fail, per-trade or per-day values, or thresholds.
+- **No inputs to the test.** Provisional values are never an input to any rule, threshold, readiness evaluation, stopping decision (§7.6), freeze or run. Readiness evaluations use counts only, exactly as before.
+- **Kept away from agents.** Agents never read, log, summarize or commit provisional values. They exist only in the dashboard process and a file only that process reads.
+- **Rules stay fixed.** Every rule in this plan stays as written. If any rule were changed after the provisional page first showed a value, §12's fresh-data requirement applies to that change. The founder has committed not to stop or act on the page.
 
 | Part | Contents | Must exist before | If missing |
 | --- | --- | --- | --- |
@@ -789,7 +793,7 @@ Each evaluation runs the simulator from scratch over all sessions up to `s_k` an
 
 **Deadline [founder choice]:** `D60` is the 60th regular session from 2026-11-17 on Alpaca's calendar, whether it is a shadow session, an outage or a non-shadow session. If no `S*` is found by the evaluation of `D60`, then `S* = D60`: the sample is all sample days up to and including `D60`, and strategies not ready are "not tested (insufficient sample)". M1 is sealed by the calendar rule in §6.2, not by this evaluation. Shadow sessions up to `D60` whose downloads are unresolved block the evaluation of `D60` only until they resolve under rule 3 above.
 
-The stopping time depends on fills, so it is not fully independent of prices. No P&L is read by agents or used for any decision before the run; the founder's provisional view (§6.2, D-0031) changes nothing.
+The stopping time depends on fills, so it is not fully independent of prices. Before the run, P&L is used only inside the simulator for the daily-loss check (§4.1 step 4). No provisional output is read by agents or used by any rule or decision; the founder's provisional view (§6.2, D-0031) changes nothing.
 
 ### 7.7 What the test can show, and power (illustrative only)
 
