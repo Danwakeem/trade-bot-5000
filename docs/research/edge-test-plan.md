@@ -1,4 +1,4 @@
-# Edge-test plan (pre-registered), version 1.2
+# Edge-test plan (pre-registered), version 1.3
 
 Status: version 1.0 was pre-registered when PR #4 merged (D-0001, D-0025). Version 1.1 (T-0005) adds clarifications and example corrections only; it changes no founder-set value. See the version history at the end.
 
@@ -704,7 +704,11 @@ The method uses no outcomes, so it does not guarantee a trade rate. Realized rat
 
 The manifest is append-only. Each part is hashed. M1 and M2 each record only M0's hash; they are independent branches (see the dependency order below the table).
 
-**Internal P&L vs exposure.** The simulator must compute P&L internally (the daily-loss check, §4.1 step 4) to know which trades happen. That internal value is never **exposed** before the run: before the run, the harness writes, logs and displays only counts, statuses and coverage results, never P&L, returns, test statistics or p-values.
+**Internal P&L vs exposure.** The simulator must compute P&L internally (the daily-loss check, §4.1 step 4) to know which trades happen. That internal value is never **exposed** before the run: before the run, the harness writes, logs and displays only counts, statuses and coverage results, never P&L, returns, test statistics or p-values. **One exception (D-0031):** the founder alone may view a provisional page. Its rules:
+- **Allowed fields only.** Per strategy (each decision strategy, with and without news, and each baseline): trade count, mean gross bps per trade, mean cost bps per trade split into spread, fees and model cost, and mean net bps per trade. It is labelled provisional and not the test. Nothing else is shown: no test statistics, p-values, pass/fail, per-trade or per-day values, or thresholds.
+- **No inputs to the test.** Provisional values are never an input to any rule, threshold, readiness evaluation, stopping decision (§7.6), freeze or run. Readiness evaluations use counts only, exactly as before.
+- **Kept away from agents.** Agents never read, log, summarize or commit provisional values. They exist only in the dashboard process and a file only that process reads.
+- **Rules stay fixed.** Every rule in this plan stays as written. If any rule were changed after the provisional page first showed a value, §12's fresh-data requirement applies to that change. The founder has committed not to stop or act on the page.
 
 | Part | Contents | Must exist before | If missing |
 | --- | --- | --- | --- |
@@ -789,7 +793,7 @@ Each evaluation runs the simulator from scratch over all sessions up to `s_k` an
 
 **Deadline [founder choice]:** `D60` is the 60th regular session from 2026-11-17 on Alpaca's calendar, whether it is a shadow session, an outage or a non-shadow session. If no `S*` is found by the evaluation of `D60`, then `S* = D60`: the sample is all sample days up to and including `D60`, and strategies not ready are "not tested (insufficient sample)". M1 is sealed by the calendar rule in §6.2, not by this evaluation. Shadow sessions up to `D60` whose downloads are unresolved block the evaluation of `D60` only until they resolve under rule 3 above.
 
-The stopping time depends on fills, so it is not fully independent of prices. No P&L is read before the run.
+The stopping time depends on fills, so it is not fully independent of prices. Before the run, P&L is used only inside the simulator for the daily-loss check (§4.1 step 4). No provisional output is read by agents or used by any rule or decision; the founder's provisional view (§6.2, D-0031) changes nothing.
 
 ### 7.7 What the test can show, and power (illustrative only)
 
@@ -863,7 +867,7 @@ Joint passing has lower power, and dependence between days raises the figures. T
 | Baseline trained on window data | Training ends 2026-10-15; forward-fold scaling |
 | Silent model changes | Endpoint pin, identity classes (§3.3–3.4). A freeze follows §4.1 step 1 and rule C3: an eligible mismatch takes effect at receipt, an ineligible one at the next scheduled eligible `κ`. Same-string changes cannot be detected |
 | Contaminated pre-window judgments | B4-news-m bias of **unknown direction**; no-news comparisons unaffected |
-| Seeing results early | Internal P&L is used only by the simulator; before the run only counts, statuses and coverage are exposed (§6.2) |
+| Seeing results early | Internal P&L is used only by the simulator; before the run only counts, statuses and coverage are exposed, except the founder-only provisional view under D-0031, which no agent reads and on which nothing may be decided (§6.2) |
 
 ## 10. Outputs and publication gate
 
@@ -1047,3 +1051,4 @@ All are below 1,745, so the session is excluded for all strategies, does not cou
 
   §12 now follows D-0024: a new version is merged by its assignee after CI and an independent review pass, and that merge commit is its pre-registration; the fresh-data rule for changes made after any result has been seen is unchanged. No founder-set value changed. **No evaluation-window data, evaluation-window shadow snapshot (the T-0004 smoke runs used only pre-window dates), model call on window data, trade outcome or result had been seen** when this version was written; the repository holds none.
 - **1.2** (2026-12-03, before any evaluation-window data or shadow snapshot, and before any calibration call): two clarifications found while implementing calibration (T-0006). §3.4 orders each model's sequential calibration calls in three phases (no-news price calls, then headline pairs, then with-news price calls), because a with-news call needs its headline judgments. §5.5 states the half-hour bin boundaries: bin `k` is `(30k, 30k + 30]` of `minutes_since_open`, the clock half-hour in which the bar starts. No founder-set value changed.
+- **1.3** (2026-12-04, before any evaluation-window P&L had been computed or seen): §6.2 allows a founder-only provisional view of running bps per trade (D-0031), with the commitments that no agent reads it, no rule changes because of it and the founder will not stop or act on it. §9 and §7.6 wording aligned. No founder-set value or test rule changed.
