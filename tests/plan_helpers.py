@@ -8,7 +8,7 @@ from tradebot import store
 from tradebot.alpaca_data import Session, parse_calendar
 from tradebot.clock import SimulatedClock
 from tradebot.decision import PINNED_MODELS, CallOutcome
-from tradebot.gate import ModelPin, authorize, manifest_hash
+from tradebot.gate import PIN_RULE, ModelPin, authorize, manifest_hash
 from tradebot.runner import ModelStatus, SessionRunner
 from tradebot.shadowlog import ShadowLog
 from tradebot.simulator import ineligibility
@@ -64,6 +64,7 @@ def m0_body(news="yes", model_pins=None) -> dict:
         "panel": list(PINNED_MODELS),
         "models": models,
         "news_entitlement": news,
+        "pin_rule": PIN_RULE,
         "thresholds": thresholds | {"b3": threshold()},
         "b4_no_news": {"C": 0.1, "coefficients_sha256": "ab" * 32, "threshold": threshold()},
     }

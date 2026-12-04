@@ -34,7 +34,14 @@ from tradebot.decision import (
     endpoints_path,
     pin_endpoint,
 )
-from tradebot.gate import GateError, Permit, authorize, load_m0, manifest_hash
+from tradebot.gate import (
+    PIN_RULE,
+    GateError,
+    Permit,
+    authorize,
+    load_m0,
+    manifest_hash,
+)
 from tradebot.news import Pair, is_news_bar, judgment, plan_news_features
 from tradebot.question import news_request, price_request
 from tradebot.runner import _encode as encode  # the exact bytes shadow mode sends
@@ -70,13 +77,13 @@ class CallLog:
     """One append-only JSON line per attempted call of one model."""
 
     def __init__(self, permit: Permit, model: str):
-        self.path = permit.paths.base / "calib" / "calls" / f"{model.replace('/', '__')}.jsonl"
-        self._permit = permit
-        self.records: dict[str, dict] = {r["key"]: r for r in store.read_lines(permit, self.path)}
+        self._permit, self._name = permit, model.replace("/", "__")
+        self.path = permit.require_call_log(self._name)
+        self.records: dict[str, dict] = {r["key"]: r for r in store.read_lines(permit, self._name)}
 
     def add(self, record: dict) -> None:
         record = redact.scrub_value(record)
-        store.append_line(self._permit, self.path, record)
+        store.append_line(self._permit, self._name, record)
         self.records[record["key"]] = record
 
 
@@ -482,6 +489,7 @@ def m0_body(
         "panel": list(PINNED_MODELS),
         "models": models,
         "news_entitlement": "yes",  # D-0018, verified 2026-12-03 (task contract)
+        "pin_rule": PIN_RULE,
         "thresholds": thresholds,
         "b4_no_news": b4_entry,
     }

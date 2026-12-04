@@ -59,7 +59,8 @@ KAPPA, SIGMA = SESSION.kappa(BAR), SESSION.sigma(BAR)
 WRITERS = {"store.py", "shadowlog.py", "gate.py"}  # each asks a Permit
 HARNESS = {"market.py", "declog.py", "cli.py"}  # T-0002's synthetic replay, not shadow mode
 WRITE_CALLS = {"write_text", "write_bytes", "to_parquet", "to_csv", "mkdir", "makedirs",
-               "touch", "unlink", "rmtree", "rename", "symlink", "link", "hardlink_to",
+               "touch", "unlink", "rmtree", "rename", "symlink", "link", "hardlink_to", "truncate",
+               "ftruncate",
                "symlink_to", "copyfile", "move"}  # fmt: skip
 
 
@@ -130,6 +131,9 @@ def test_no_shadow_module_reaches_the_harness_writers():
         "p.mkdir()",
         "p.touch()",
         "p.unlink()",
+        "os.truncate(p, 0)",
+        "os.ftruncate(fd, 0)",
+        "handle.truncate()",
         "shutil.rmtree(p)",
     ],  # fmt: skip
 )
@@ -141,7 +145,9 @@ def test_store_writers_take_a_permit_first():
     tree = ast.parse((SRC / "store.py").read_text())
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     writing = {n for n, f in functions.items() if set(writes(ast.unparse(f))) - {"duckdb.connect"}}
-    assert writing == {"write_table", "write_once", "write_json", "append_line", "discard"}
+    assert writing == {
+        "write_table", "write_once", "write_json", "append_line", "read_lines", "discard"
+    }  # fmt: skip
     for name in writing:
         assert functions[name].args.args[0].arg == "permit", name
 

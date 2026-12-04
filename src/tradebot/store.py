@@ -15,6 +15,7 @@ nanoseconds; `ts_ns` keeps the exact value. Column names of bars, quotes and new
 
 import json
 import os
+import stat
 import threading
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -179,27 +180,41 @@ def write_once(permit: Permit, path: Path, content: bytes) -> None:
         os.close(folder)
 
 
-def append_line(permit: Permit, path: Path, value) -> None:
-    """Add one JSON line durably to an append-only log. Text is scrubbed first."""
-    permit.require_path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _require_own_file(descriptor: int) -> None:
+    """A hard link could make a log's name another file, the manifest included."""
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        os.close(descriptor)
+        raise GateError("the call log is not a plain file of its own")
+
+
+def append_line(permit: Permit, name: str, value) -> None:
+    """Add one JSON line durably to the call log `name`. Text is scrubbed first."""
+    path = permit.require_call_log(name)
     line = json.dumps(redact.scrub_value(value), allow_nan=False) + "\n"
-    with open(path, "a") as handle:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    descriptor = os.open(path, flags, 0o644)
+    _require_own_file(descriptor)
+    with os.fdopen(descriptor, "a") as handle:
         handle.write(line)
         handle.flush()
         os.fsync(handle.fileno())
 
 
-def read_lines(permit: Permit, path: Path) -> list:
-    """The log's whole lines. A last line cut off by a crash is removed from the file, so
-    that the next append starts a new line."""
-    permit.require_path(path)
-    if not path.exists():
+def read_lines(permit: Permit, name: str) -> list:
+    """The whole lines of the call log `name`. A last line cut off by a crash is removed
+    from the file, so that the next append starts a new line."""
+    path = permit.require_call_log(name)
+    if not os.path.lexists(path):
         return []
-    content = path.read_bytes()
-    whole = content[: content.rfind(b"\n") + 1]
-    if len(whole) != len(content):
-        os.truncate(path, len(whole))
+    descriptor = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    _require_own_file(descriptor)
+    with os.fdopen(descriptor, "rb+") as handle:
+        content = handle.read()
+        whole = content[: content.rfind(b"\n") + 1]
+        if len(whole) != len(content):
+            os.ftruncate(handle.fileno(), len(whole))
     return [json.loads(line) for line in whole.splitlines()]
 
 

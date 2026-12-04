@@ -9,6 +9,7 @@ from decimal import Decimal
 
 import numpy as np
 import pytest
+from plan_helpers import m0_body
 
 from tradebot import b4, calibrate, store
 from tradebot import calibdata as data
@@ -16,7 +17,7 @@ from tradebot import download as download_module
 from tradebot.alpaca_data import AlpacaData, DownloadError, Session, parse_calendar
 from tradebot.decision import PINNED_MODELS, CallOutcome
 from tradebot.features import SnapshotQuote
-from tradebot.gate import GateError, authorize, load_m0
+from tradebot.gate import PIN_RULE, GateError, authorize, load_m0
 from tradebot.market import ET, Bar
 from tradebot.support import QuoteBook, Tick
 
@@ -603,6 +604,85 @@ def test_a_line_cut_off_by_a_crash_is_dropped(tmp_path):
     assert list(calibrate.CallLog(permit, PINNED_MODELS[0]).records) == ["a", "c"]
 
 
+# The only names the log writers accept are plain file names under calib/calls.
+BAD_LOG_NAMES = [
+    "../../shadow/recorded/date=2026-12-07/bars",
+    "../../manifest/M0",
+    "..",
+    ".hidden",
+    "a/b",
+    "",
+]
+
+
+def tree(root):
+    return {p: p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("name", BAD_LOG_NAMES)
+def test_a_log_name_can_never_reach_a_dated_shadow_path_or_the_manifest(tmp_path, name):
+    permit = permit_at(tmp_path)  # no M0
+    before = tree(tmp_path)
+    with pytest.raises(GateError):
+        store.append_line(permit, name, {"key": "x"})
+    with pytest.raises(GateError):
+        store.read_lines(permit, name)
+    assert tree(tmp_path) == before and not (tmp_path / "shadow" / "recorded").exists()
+
+
+def test_the_log_writers_take_no_path(tmp_path):
+    permit = permit_at(tmp_path)
+    dated = tmp_path / "shadow" / "recorded" / "date=2026-12-07" / "fixture.jsonl"
+    for write in (
+        lambda p: store.append_line(permit, p, {}),
+        lambda p: store.read_lines(permit, p),
+    ):
+        for path in (dated, str(dated), tmp_path / "manifest" / "M0.json"):
+            with pytest.raises(GateError):
+                write(path)
+    assert not dated.parent.exists()
+
+
+@pytest.mark.parametrize("link", ["file_symlink", "hard_link", "folder_symlink", "calib_symlink"])
+def test_an_existing_m0_cannot_be_truncated_or_appended_to(tmp_path, link):
+    permit = permit_at(tmp_path)
+    manifest = tmp_path / "manifest" / "M0.json"
+    manifest.parent.mkdir()
+    content = b'{"manifest": "M0"}'  # no final newline: a "cut off line" to the reader
+    manifest.write_bytes(content)
+    calls = tmp_path / "calib" / "calls"
+    name = "M0"
+    if link in ("file_symlink", "hard_link"):
+        calls.mkdir(parents=True)
+        name = "model"
+        target = calls / "model.jsonl"
+        target.symlink_to(manifest) if link == "file_symlink" else target.hardlink_to(manifest)
+    else:
+        (manifest.parent / "M0.jsonl").write_bytes(content)
+        if link == "folder_symlink":
+            calls.parent.mkdir()
+            calls.symlink_to(manifest.parent)
+        else:
+            (manifest.parent / "calls").symlink_to(manifest.parent)
+            (tmp_path / "calib").symlink_to(manifest.parent)
+    before = tree(manifest.parent)
+    for write in (lambda: store.read_lines(permit, name),
+                  lambda: store.append_line(permit, name, {})):  # fmt: skip
+        with pytest.raises(GateError):
+            write()
+    assert tree(manifest.parent) == before and manifest.read_bytes() == content
+
+
+def test_the_m0_writer_never_replaces_an_existing_m0(tmp_path):
+    permit = permit_at(tmp_path)
+    manifest = tmp_path / "manifest" / "M0.json"
+    manifest.parent.mkdir()
+    manifest.write_bytes(b"already here")
+    with pytest.raises(GateError, match="append-only"):
+        calibrate.write_m0(permit, m0_body())
+    assert manifest.read_bytes() == b"already here"
+
+
 def test_failed_calls_give_no_score_and_a_run_of_them_stops(tmp_path):
     permit = permit_at(tmp_path)
     cases = cases_for(days=1, per_day=10)
@@ -698,8 +778,11 @@ def test_m0_passes_the_recorders_gate_is_written_once_and_the_summary_has_no_val
     body = json.loads(path.read_text())["body"]
     assert set(body) == {
         "plan_commit", "exec_feed", "probe_lines", "panel", "models", "news_entitlement",
-        "thresholds", "b4_no_news",
+        "thresholds", "b4_no_news", "pin_rule",
     }  # fmt: skip
+    assert (
+        body["pin_rule"] == PIN_RULE and PIN_RULE in (calibrate.ROOT / calibrate.PLAN).read_text()
+    )
     assert len(body["thresholds"]) == 9
     assert body["models"][PINNED_MODELS[0]]["endpoint_listing"]
     stored = json.loads((tmp_path / "manifest" / "b4_no_news.json").read_text())
