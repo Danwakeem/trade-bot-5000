@@ -1,0 +1,527 @@
+{
+ "generated_at": "2026-12-02T17:00:00Z",
+ "data_as_of": "2026-12-02T17:00:00Z",
+ "data_ok": true,
+ "today": {
+  "date": "2026-12-02",
+  "status": "running",
+  "last_activity_at": "2026-12-02T17:00:00Z",
+  "day": {
+   "date": "2026-12-02",
+   "status": "running",
+   "runs": 1,
+   "cases": {
+    "records": 2,
+    "decidable": 2,
+    "support": 1,
+    "outage": null
+   },
+   "eligible_cases": null,
+   "calls": 4,
+   "judgments": 1,
+   "spend_usd": 0.004,
+   "coverage": null
+  },
+  "events": [
+   {
+    "event": "news_pair_dropped",
+    "count": 1
+   },
+   {
+    "event": "other",
+    "count": 1
+   },
+   {
+    "event": "snapshot_missed",
+    "count": 1
+   }
+  ]
+ },
+ "models": [
+  {
+   "model": "typesafe/jev-1.14",
+   "status": "active",
+   "price_calls": {
+    "total": 3,
+    "used": 2,
+    "timeout": 1,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 1,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 1,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": 200.0,
+    "p95_ms": 290.0,
+    "max_ms": 300.0
+   },
+   "news_latency": {
+    "p50_ms": 100.0,
+    "p95_ms": 100.0,
+    "max_ms": 100.0
+   },
+   "served": [
+    {
+     "served_model": "typesafe/jev-1.14-20261001",
+     "provider": "Prov-typesafe",
+     "calls": 3
+    }
+   ],
+   "decisions": {
+    "answered": 1,
+    "unanswered": 1
+   },
+   "judgments": 1,
+   "spend_usd": 0.004
+  },
+  {
+   "model": "cloudflare/clef-flash",
+   "status": "active",
+   "price_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "news_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "served": [],
+   "decisions": {
+    "answered": 0,
+    "unanswered": 0
+   },
+   "judgments": 0,
+   "spend_usd": 0.0
+  },
+  {
+   "model": "liquid/d1.2",
+   "status": "active",
+   "price_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "news_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "served": [],
+   "decisions": {
+    "answered": 0,
+    "unanswered": 0
+   },
+   "judgments": 0,
+   "spend_usd": 0.0
+  },
+  {
+   "model": "perplexity/pplx-decider-v1.2",
+   "status": "active",
+   "price_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "news_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "served": [],
+   "decisions": {
+    "answered": 0,
+    "unanswered": 0
+   },
+   "judgments": 0,
+   "spend_usd": 0.0
+  }
+ ],
+ "models_all": [
+  {
+   "model": "typesafe/jev-1.14",
+   "status": "active",
+   "price_calls": {
+    "total": 3,
+    "used": 2,
+    "timeout": 1,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 1,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 1,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": 200.0,
+    "p95_ms": 290.0,
+    "max_ms": 300.0
+   },
+   "news_latency": {
+    "p50_ms": 100.0,
+    "p95_ms": 100.0,
+    "max_ms": 100.0
+   },
+   "served": [
+    {
+     "served_model": "typesafe/jev-1.14-20261001",
+     "provider": "Prov-typesafe",
+     "calls": 3
+    }
+   ],
+   "decisions": {
+    "answered": 1,
+    "unanswered": 1
+   },
+   "judgments": 1,
+   "spend_usd": 0.004
+  },
+  {
+   "model": "cloudflare/clef-flash",
+   "status": "active",
+   "price_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "news_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "served": [],
+   "decisions": {
+    "answered": 0,
+    "unanswered": 0
+   },
+   "judgments": 0,
+   "spend_usd": 0.0
+  },
+  {
+   "model": "liquid/d1.2",
+   "status": "active",
+   "price_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "news_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "served": [],
+   "decisions": {
+    "answered": 0,
+    "unanswered": 0
+   },
+   "judgments": 0,
+   "spend_usd": 0.0
+  },
+  {
+   "model": "perplexity/pplx-decider-v1.2",
+   "status": "active",
+   "price_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "news_calls": {
+    "total": 0,
+    "used": 0,
+    "timeout": 0,
+    "refusal": 0,
+    "invalid_answer": 0,
+    "identity_mismatch": 0,
+    "late": 0,
+    "http_error": 0,
+    "connection_error": 0,
+    "not_sent": 0,
+    "model_frozen": 0,
+    "other": 0
+   },
+   "price_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "news_latency": {
+    "p50_ms": null,
+    "p95_ms": null,
+    "max_ms": null
+   },
+   "served": [],
+   "decisions": {
+    "answered": 0,
+    "unanswered": 0
+   },
+   "judgments": 0,
+   "spend_usd": 0.0
+  }
+ ],
+ "news": [
+  {
+   "model": "typesafe/jev-1.14",
+   "today": 1,
+   "total": 1,
+   "dropped_pairs": 1
+  },
+  {
+   "model": "cloudflare/clef-flash",
+   "today": 0,
+   "total": 0,
+   "dropped_pairs": 0
+  },
+  {
+   "model": "liquid/d1.2",
+   "today": 0,
+   "total": 0,
+   "dropped_pairs": 0
+  },
+  {
+   "model": "perplexity/pplx-decider-v1.2",
+   "today": 0,
+   "total": 0,
+   "dropped_pairs": 0
+  }
+ ],
+ "coverage": {
+  "sample_days": 1,
+  "sample_days_target": 20,
+  "trades": null,
+  "trades_target": 300
+ },
+ "spend": {
+  "total_usd": 0.004,
+  "today_usd": 0.004
+ },
+ "history": [
+  {
+   "date": "2026-12-02",
+   "status": "running",
+   "runs": 1,
+   "cases": {
+    "records": 2,
+    "decidable": 2,
+    "support": 1,
+    "outage": null
+   },
+   "eligible_cases": null,
+   "calls": 4,
+   "judgments": 1,
+   "spend_usd": 0.004,
+   "coverage": null
+  },
+  {
+   "date": "2026-12-01",
+   "status": "sample",
+   "runs": 0,
+   "cases": {
+    "records": 3000,
+    "decidable": 2500,
+    "support": 2000,
+    "outage": 3
+   },
+   "eligible_cases": 3490,
+   "calls": 0,
+   "judgments": 0,
+   "spend_usd": 0.0,
+   "coverage": {
+    "download_complete": true,
+    "seal_ok": true,
+    "execution_ok": true,
+    "support_ok": true,
+    "sample_day": true,
+    "symbols_passing": 1,
+    "symbols": 2
+   }
+  }
+ ],
+ "dropped": 0
+}

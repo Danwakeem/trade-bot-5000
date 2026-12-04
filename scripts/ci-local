@@ -238,6 +238,24 @@ python_checks() {
     uv run --locked pytest
 }
 
+# The dashboard frontend (D-0011). Without pnpm (as on the GitHub runners), npx fetches
+# the pinned version.
+dashboard_checks() (
+  pnpm=(pnpm)
+  if ! command -v pnpm >/dev/null 2>&1; then
+    command -v npx >/dev/null 2>&1 || {
+      echo "neither pnpm nor npx found on PATH (install: brew install node pnpm)"
+      return 1
+    }
+    pnpm=(npx --yes pnpm@12.25.1)
+  fi
+  cd web &&
+    "${pnpm[@]}" install --frozen-lockfile &&
+    "${pnpm[@]}" typecheck &&
+    "${pnpm[@]}" test &&
+    "${pnpm[@]}" build
+)
+
 contract_guard() {
   # The repository's first commit has no earlier contracts it could have changed.
   if [ -z "$base_sha" ] && [ "$(git rev-list --parents -n 1 HEAD)" = "$(sha HEAD)" ]; then
@@ -268,6 +286,10 @@ else
   echo
   echo "step 6 is not applicable: no Python project in this tree"
   record N/A "6 python (ruff, pytest)"
+fi
+
+if [ -f web/package.json ]; then
+  step "7 dashboard frontend (types, tests, build)" dashboard_checks
 fi
 
 echo

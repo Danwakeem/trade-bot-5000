@@ -40,4 +40,5 @@ Facts in these files were checked on the date shown. Re-verify them before relyi
 | [D-0027](D-0027-openrouter-cap-20.md) | OpenRouter cap raised to $20 per month (amends D-0008) |
 | [D-0028](D-0028-unattended-monitoring.md) | Unattended shadow sessions: no third-party alerts, a scheduled check after each close |
 | [D-0029](D-0029-second-study-deferred.md) | Second study deferred until study 1 reports; no overlap; proposal defaults accepted |
+| [D-0030](D-0030-study-dashboard.md) | Study dashboard: activity only until the run, password, always-on OpenTunnel during study 1 |
 | [D-0031](D-0031-founder-provisional-view.md) | Founder-only provisional view of running bps per trade; nothing decided from it (plan v1.3) |
