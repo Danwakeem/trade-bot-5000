@@ -308,7 +308,7 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 | Decisions | B: only on news bars (`news_any_60m ≥ 1`, judged headlines). Both variants are called on every news bar. "With vs without news" stays the D-0018 comparison. |
 | Features | From SIP bars and quotes (B) or IEX (A). B4 drops its symbol one-hots (387 would be needed). |
 | Freshness | Candidate: in-force SIP quote ≤ 60 s plus a fail-closed halt check. Chosen in calibration from 5/15/30/60 s, with execution-quote freshness specified separately (§2.3). |
-| Decision clock | Study 2's snapshot is at `κ₂ = τ + 1.7 s`. Price calls are dispatched in `[τ + 1.7 s, τ + 11.7 s]` under a 16-call cap, with at most 13 cases per bar. Each case is submitted 1,000 ms after its last call is sent, at most `τ + 12.7 s` (§6.2). This keeps study 2's calls out of study 1's dispatch window; it does not guarantee upstream separation. Orders go in about 1–11 s later than in study 1. |
+| Decision clock | Study 2's snapshot is at `κ₂ = τ + 1.7 s`. Price calls are dispatched in `[τ + 1.7 s, τ + 11.7 s]` under a 16-call cap. Each bar admits cases up to a fixed call budget of 160: at least 13 cases with four models, or 10 with a fifth (§6.2). Each case is submitted 1,000 ms after its last call is sent, at most `τ + 12.7 s` (§6.2). This keeps study 2's calls out of study 1's dispatch window; it does not guarantee upstream separation. Orders go in about 1–11 s later than in study 1. |
 | Threshold `q` | 0.01, as in study 1. |
 | Window start | The first session after study 2's plan is merged and its M0 is written. Never earlier than the newest model's `created`. |
 | Sample and deadline | At least 300 qualifying trades and 20 sample days. Deadline: 60 sessions from the window start. Central case: 300 trades in about 16 sessions, so the 20-day minimum binds. Low case: about 32 sessions. |
@@ -342,7 +342,16 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 
 | Resource | Study 2's rule (fixed in its plan) | Worst-case arithmetic |
 | --- | --- | --- |
-| **OpenRouter, all model calls (price, ablation, headline)** | **Hard cap: at most 16 study 2 calls in flight at any instant**, through one shared semaphore across all models and kinds. Price and ablation calls are **dispatched only in `[τ + 1.7 s, τ + 11.7 s]`**, after study 1's dispatch deadline (`τ + 0.6 s`) and its 1,000 ms timeout. Study 2's snapshot is taken at `τ + 1.7 s`. Each case's submission is 1,000 ms after its last call is sent, at most `τ + 12.7 s`. **At most 13 cases per bar** (fixed hash order of the symbol, outcome-free), because 16 slots × 10 s ÷ 1 s per call = 160 call-slots, and `160 / 12` calls per ablation case = 13. Headline calls are dispatched only in `[τ + 12.8 s, τ + 58.4 s]`. | Study 2 adds **at most 16** in-flight calls at any instant, against study 1's peak of 84 (80 price plus 4 headline). Its price calls never start before `τ + 1.7 s`, after study 1's own calls have timed out. **That does not prove separation:** upstream requests may outlive client timeouts, and study 1's headline calls overlap study 2's whole window. The measured average is 8.3 news-bar cases per bar (`2,908 / 349`); the per-bar maximum was not measured, so calibration reports the share dropped by the 13-case cap, and the plan re-sizes the trade forecast from it. |
+| **OpenRouter, all model calls (price, ablation, headline)** | **Hard cap: at most 16 study 2 calls in flight at any instant**, through one shared semaphore across all models and kinds. Price and ablation calls are **dispatched only in `[τ + 1.7 s, τ + 11.7 s]`**, after study 1's dispatch deadline (`τ + 0.6 s`) and its 1,000 ms timeout. Study 2's snapshot is taken at `τ + 1.7 s`. Each case's submission is 1,000 ms after its last call is sent, at most `τ + 12.7 s`. **Per-bar call budget: 160 call-slots** (16 slots × 10 s ÷ 1 s worst case per call).
+
+**Calls per case** (`m` = models): `m` × 2 news variants (no-news and with-news; every case is a news bar), plus `m` feed-ablation calls if the case is in the fixed 1-in-3 ablation subset.
+
+| Configuration | Calls per non-ablation case | Calls per ablation case | Guaranteed cases per bar (all ablation) | Cases per bar (no ablation) | Expected at the 1-in-3 mix |
+| --- | --- | --- | --- | --- | --- |
+| 4 models | 8 | 12 | `floor(160/12)` = 13 | `160/8` = 20 | `160/9.33` ≈ 17 |
+| 5 models | 10 | 15 | `floor(160/15)` = 10 | `160/10` = 16 | `160/11.67` ≈ 13.7 |
+
+**Admission and drop rule (fixed, outcome-free):** at each bar, order the news-bar cases by SHA-256 of `"YYYY-MM-DD:SYMBOL"`, ascending (a fixed per-day order that rotates across days). Admit cases in that order while the bar's total calls stay ≤ 160. Every remaining case is **dropped**: it is out of support for every strategy, baselines included, so comparisons stay on identical cases. The ordering uses only the date and the symbol. Headline calls are dispatched only in `[τ + 12.8 s, τ + 58.4 s]`. | Study 2 adds **at most 16** in-flight calls at any instant, against study 1's peak of 84 (80 price plus 4 headline). Its price calls never start before `τ + 1.7 s`, after study 1's own calls have timed out. **That does not prove separation:** upstream requests may outlive client timeouts, and study 1's headline calls overlap study 2's whole window. The measured average is 8.3 news-bar cases per bar (`2,908 / 349`); the per-bar maximum was not measured, so calibration measures how often the cap binds and the share of cases it drops, for each configuration, and the plan re-sizes the trade forecast from it. |
 | **OpenRouter capacity and rate limits** | Per account and per key, for the Decisions API and the pinned endpoints: **unverified**. [OpenRouter limits](https://openrouter.ai/docs/api/reference/limits) (checked by the reviewer 2026-12-04) describes credit limits, rate limits and capacity that extra keys do not increase; the values that apply to this account and these models are not published there. | Unknown, so the canary (§6.3) and the watchdog (§6.4) are required. |
 | **OpenRouter credit** | Separate key and cap ($15, or $25 with the fifth arm). Before each session: account balance ≥ study 1's projected spend for the rest of the month + study 2's session estimate + $5, or skip the session. | Study 2's monthly draw is capped by its key, and the pre-session check reserves study 1's projected spend before study 2 spends anything that day. |
 | **Alpaca REST, during study 1's sessions (08:25 ET to the after-close job)** | **Option A (Basic): zero study 2 REST calls.** **Option B (Algo Trader Plus):** no call dispatched in `[τ − 0.6 s, τ + 1.6 s]` of any bar, a 500 ms client timeout and a hard budget of **60 calls/min** (news polling every 5 s = 12/min, plus pagination; never retried faster than every 5 s). | Option A: 0 calls, so no contention. Option B: `171.4 + 60 = 231.4` ≤ 10,000, even if a study 1 one-off job runs. |
@@ -375,7 +384,15 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 ### 6.5 Residual risk (a founder tradeoff)
 
 - Overlapping the two studies may cost study 1 some model calls, as timeouts or late sends, through upstream capacity we cannot see.
-- The canary makes this unlikely before overlap starts, and the watchdog limits the damage to **at most one session**, because study 2 stops at the first trigger and stays stopped.
+- The canary reduces the chance of this before overlap starts. The watchdog stops study 2 at the **first breach** of its threshold and keeps it stopped.
+- **Harm below the threshold is not bounded in time.** Up to 0.5 percentage points more timeouts or `unsent_late` calls can recur in **every** overlapping session without tripping the watchdog.
+  - Study 1 makes about `3,490 × 4 × 1.116` ≈ **15,600** price calls per full session (at the measured 11.6% news-bar share), or about 18,100 at plan v1.2's 30% assumption.
+  - So 0.5 points is **up to about 78–91 lost study 1 model decisions per session**: model-local no-decisions out of 3,490 cases per model.
+  - At `q = 0.01`, that is roughly 0.2 lost trades per model per session. The lost calls may cluster in busy minutes rather than fall at random.
+- **Other harm the watchdog misses:**
+  - days with fewer than 500 dispatched calls before the check;
+  - **degraded study 1 headline judgments**, which the price-call rates do not count and which can reduce its news features.
+- **The only risk-free alternative is to start study 2 after study 1's `S*`.**
 - Study 1's losses would be model-local no-decisions (plan v1.2 §1.7), not excluded days. They still reduce its trades on that day.
 - The alternative with no risk is to run study 2 only after study 1's sample is fixed (`S*`).
 
@@ -408,7 +425,7 @@ Declining or deferring study 2 is also an option. Study 1 is unaffected either w
 7. **Cloud hosting for latency?** Default: **no, not yet**. First check study 1's latency telemetry (§4.4).
 8. **Freshness rule:** default **approve** choosing it in calibration from 5/15/30/60 s, with 60 s plus a halt check as the starting candidate (§2.3).
 9. **Study-1-priority requirements for study 2's plan (§6):** fixed Alpaca windows and budgets, zero in-session REST on Basic, a 16-call model cap, the canary and the watchdog. Default: **approve**, as a condition of starting study 2.
-10. **Accept the residual model-call risk (§6.5)?** Overlap may cost study 1 some calls, limited to one session by the watchdog. Default: **accept, but only after the canary passes**. The alternative is to start study 2 only after study 1's `S*`.
+10. **Accept the residual model-call risk (§6.5)?** Overlap may cost study 1 **up to about 78–91 lost model decisions per session**, in **every** overlapping session, without tripping the watchdog (0.5 points of about 15,600–18,100 price calls). That is roughly 0.2 lost trades per model per session. Its headline judgments can also degrade without detection. Larger harm stops study 2 at the first breach. Default: **accept, but only after the canary passes**. The risk-free alternative is to start study 2 after study 1's `S*`.
 
 ## 8. Facts checked
 
@@ -426,6 +443,9 @@ Declining or deferring study 2 is also an option. Study 1 is unaffected either w
 ## Revision history
 
 - **Revision 1 (2026-12-04):** first proposal (PR #16).
+- **Revision 5 (2026-12-04), after review round 4:**
+  - the single-session bound on harm is removed; harm below the watchdog threshold (up to about 78–91 decisions per session) can recur every session;
+  - the per-bar case cap is recomputed from calls per case for 4 and 5 models (13 and 10 guaranteed), with a call-budget admission rule and a fixed date-and-symbol hash drop order.
 - **Revision 4 (2026-12-04), after review round 3:**
   - Option A makes zero in-session REST calls, and therefore cannot run alongside study 1 on Basic;
   - model-call separation is no longer claimed: replaced by a 16-call cap, OpenRouter limits marked unverified, a canary and a watchdog;
