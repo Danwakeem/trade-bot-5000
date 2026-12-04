@@ -13,10 +13,16 @@ The proposal is in `docs/research/second-study-proposal.md`, now at revision 2 a
 - **Mid-caps cost about 7 times more to trade [measured spreads; sourced fee rates].** Cost per trade is about 16.6–17.8 bps (mean SIP spread plus 0.25 bps fees), against about 2.2 bps for study 1's names.
 - **Index-wide news volume [measured].** All 387 eligible names give **2,908 news bars per session**, from 136 article–symbol pairs per session. The central case is about 19.3 trades/day.
 - **Detectable edge [assumed dispersion].** One paired comparison over 20 days can detect about **10.7 bps per trade one-sided, or 16.4 bps at Holm's cutoff**; the range is 7–31 bps across the low case and the 40–80 bps SD assumptions. It is not a pass threshold.
-- **OpenRouter.** Study 2 costs **$0.491/session**, or **$10.31/month**, including headlines and the feed ablation. Combined with study 1: December $15.0, January $17.55; with a Haiku arm, $25.9.
+- **OpenRouter.** Study 2 costs **$0.491/session**, or **$10.31/month**, including headlines and the feed ablation. Combined with study 1: December $15.0, January $17.55. With a Haiku arm (its feed-ablation calls included): December $18.9, January $27.28, and study 2's own key spends $19.06 in January against a $25 cap.
 - **Break-even for Algo Trader Plus [arithmetic].** About **1.24 bps per trade**, model cost included. The feed ablation can only detect differences of at least 18.6 bps, so the study cannot show that the $99 paid for itself.
 
-**Recommendation: Option B (paid).** It is news-triggered across the whole S&P MidCap 400 and needs Algo Trader Plus at $99/month. Study 1 gets explicit priority gates on Alpaca rate limits, streams, OpenRouter credit and capacity, and Mac compute (§6).
+**Recommendation: Option B (paid).** It is news-triggered across the whole S&P MidCap 400 and needs Algo Trader Plus at $99/month. Revision 3: study 2 uses shared resources only in fixed windows study 1 cannot use, under hard budgets sized against study 1's peak (proposal §6), with worst-case arithmetic:
+
+- **OpenRouter:** no study 2 model call is in flight during study 1's per-bar window (`τ + 0.5` to `τ + 1.6 s`). Study 2's calls run from `τ + 1.7 s`.
+- **Alpaca REST:** no study 2 call in `[τ − 0.6, τ + 1.6 s]` of any bar.
+- **Alpaca bulk jobs:** 19:00–07:30 ET only, at 5,000/min (Algo Trader Plus). Worst case `3 × 171.4 + 5,000 = 5,514` ≤ 10,000. On Basic, 25/min, so `171.4 + 25 = 196.4` ≤ 200.
+- **Mac compute:** per-bar work only in study 2's own window, at lower priority.
+- **Before any overlap:** non-scoring connection and load checks outside study 1's sessions.
 
 **Alternatives:**
 
@@ -66,17 +72,17 @@ None required to merge. Decisions are in proposal §7, with defaults:
 2. Buy Algo Trader Plus ($99/month): **yes, only with B**.
 3. Universe rule (S&P 400 as of revision 1385144038, plus the eligibility filter) in place of a fixed list: **approve**.
 4. Separate OpenRouter key for study 2: **yes, $15/month cap**. Study 1's key stays at $20. This approves combined spend of up to $35/month, against about $15–18 expected.
-5. Fifth model (Claude Haiku 5.5): **no** by default. If yes, raise study 2's cap to $25 (+$8.34 in January).
+5. Fifth model (Claude Haiku 5.5): **no** by default. If yes, raise study 2's cap to $25: +$9.73 in January (feed-ablation calls included) and +$3.87 one-time.
 6. Paid news or sentiment: **no, not yet**. Check the source mix and delivery age first.
 7. Cloud hosting for latency: **no, not yet**. Check study 1's latency telemetry first.
 8. Freshness rule: **approve** choosing it in calibration from 5/15/30/60 s, starting from 60 s plus a halt check.
-9. Study-1-priority gates (proposal §6): **approve**, as a condition of starting study 2.
+9. Study-1-priority rules (proposal §6: fixed windows, hard budgets and non-scoring checks before any overlap): **approve**, as a condition of starting study 2.
 
 ## Limitations and follow-ups
 
 - Quotes were sampled at 60 bar closes per symbol, not all 349. Quote ages beyond 5 s were not measured.
 - The index-wide news-bar count is measured on Nov 2–13, the tail of the Q3 earnings season. Live news bars also need judged headlines, so January may be lower; it is bracketed at half.
-- The joint bar-and-quote availability, ages beyond 5 s and the IEX-vs-SIP ask order were not measured.
+- The joint bar-and-quote availability (the two were measured on different grids), per-day freshness, ages beyond 5 s, the IEX-vs-SIP ask order, the per-bar maximum of news-bar cases and the earnings-day intersection were not measured.
 - Spreads around news were not measured separately; they are probably wider.
 - Before study 2's plan, run a key-only capability probe for real-time REST latest bars and quotes (Basic) and for REST news delay.
 
