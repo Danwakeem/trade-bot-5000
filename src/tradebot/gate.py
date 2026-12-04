@@ -269,6 +269,9 @@ def open_paths(root: Path, smoke: bool) -> Paths:
             if _inside(directory, real.shadow) or _inside(directory, real.market):
                 raise GateError("the smoke directory resolves into the evaluation data")
     for directory in (paths.shadow, paths.market):
+        manifest = paths.base / "manifest"
+        if _inside(directory, manifest) or _inside(directory / SMOKE_MARKER, manifest):
+            raise GateError(f"{directory} resolves into the manifest directory")
         directory.mkdir(parents=True, exist_ok=True)
         if (directory / other).exists():
             raise GateError(f"{directory} belongs to {other.lower()} runs")
@@ -279,17 +282,21 @@ def open_paths(root: Path, smoke: bool) -> Paths:
     return paths
 
 
-def _in_manifest(path: Path, base: Path) -> bool:
-    """As written and as resolved, ignoring case (macOS file systems usually do)."""
-    for where, root in (
-        (Path(os.path.abspath(path)), Path(os.path.abspath(base))),
-        (path.resolve(), base.resolve()),
-    ):
-        parts = [p.casefold() for p in where.parts]
-        prefix = [p.casefold() for p in (*root.parts, "manifest")]
-        if parts[: len(prefix)] == prefix:
-            return True
-    return False
+def _refuse_links_and_manifest(path: Path, base: Path) -> None:
+    """Walk from `base` to `path`: no component may be a symlink, and the real path of
+    none may be the manifest directory or under it (ignoring case, as macOS does)."""
+    full, root = Path(path).absolute(), Path(base).absolute()
+    if full.parts[: len(root.parts)] != root.parts or ".." in full.parts[len(root.parts) :]:
+        raise GateError(f"refusing to write outside {base}")
+    manifest = [p.casefold() for p in Path(os.path.realpath(root / "manifest")).parts]
+    current = root
+    for part in ("", *full.parts[len(root.parts) :]):
+        current = current / part
+        if os.path.islink(current):
+            raise GateError("refusing to write through a symbolic link")
+        real = [p.casefold() for p in Path(os.path.realpath(current)).parts]
+        if real[: len(manifest)] == manifest:
+            raise GateError("only the manifest writer may write under the manifest directory")
 
 
 _ISSUED = object()
@@ -342,8 +349,7 @@ class Permit:
         base = self.paths.base
         if not _inside(Path(path), base):
             raise GateError(f"refusing to write outside {base}")
-        if _in_manifest(Path(path), base):
-            raise GateError("only the manifest writer may write under the manifest directory")
+        _refuse_links_and_manifest(Path(path), base)
         if self.smoke:
             real = Paths(self.paths.root, False)
             if _inside(Path(path), real.shadow) or _inside(Path(path), real.market):

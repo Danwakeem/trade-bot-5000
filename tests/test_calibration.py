@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import random
 import threading
 from datetime import UTC, date, datetime, timedelta
@@ -675,19 +676,35 @@ def test_an_existing_m0_cannot_be_truncated_or_appended_to(tmp_path, link):
 
 def test_the_m0_writer_never_replaces_an_existing_m0(tmp_path):
     permit = permit_at(tmp_path)
+    calibrate.write_m0(permit, m0_body())
     manifest = tmp_path / "manifest" / "M0.json"
-    manifest.parent.mkdir()
-    manifest.write_bytes(b"already here")
+    first = manifest.read_bytes()
     with pytest.raises(GateError, match="append-only"):
-        calibrate.write_m0(permit, m0_body())
-    assert manifest.read_bytes() == b"already here"
+        calibrate.write_m0(permit, m0_body("no"))
+    assert manifest.read_bytes() == first
+    assert (mode(manifest), mode(manifest.parent)) == (0o444, 0o555)
 
 
-def a_manifest(tmp_path):
+def a_manifest(tmp_path, locked=False):
     manifest = tmp_path / "manifest" / "M0.json"
     manifest.parent.mkdir()
     manifest.write_bytes(b"the frozen manifest")
+    if locked:
+        manifest.chmod(0o444)
+        manifest.parent.chmod(0o555)
     return manifest
+
+
+def entries(folder):
+    """Every entry, with what it is: a replaced name shows even if its bytes do not."""
+    return {
+        p: (p.lstat().st_ino, p.lstat().st_mode, None if p.is_dir() else p.read_bytes())
+        for p in sorted(folder.rglob("*"))
+    }
+
+
+def mode(path):
+    return path.stat().st_mode & 0o777
 
 
 WRITERS = {
@@ -744,7 +761,7 @@ def test_a_planted_partial_file_is_not_written_through(tmp_path, writer):
 
 def test_the_manifest_writer_takes_only_manifest_names_and_never_replaces(tmp_path):
     permit = permit_at(tmp_path)
-    manifest = a_manifest(tmp_path)
+    manifest = a_manifest(tmp_path, locked=True)
     with pytest.raises(FileExistsError):
         store.write_manifest(permit, "M0.json", b"other")
     for name in ["M1.json", "../M0.json", "superseded/M0.json"]:
@@ -754,6 +771,204 @@ def test_the_manifest_writer_takes_only_manifest_names_and_never_replaces(tmp_pa
         store.write_manifest(authorize(tmp_path, smoke=True), "M0.json", b"x")
     store.write_manifest(permit, "b4_no_news.json", b"{}")
     assert manifest.read_bytes() == b"the frozen manifest"
+
+
+@pytest.mark.parametrize("writer", ["write_json", "write_table", "write_once"])
+def test_a_parent_alias_plus_a_leaf_link_cannot_replace_a_manifest_entry(tmp_path, writer):
+    permit = permit_at(tmp_path)  # review round 2, case 1
+    manifest = a_manifest(tmp_path)
+    (tmp_path / "ordinary").write_bytes(b"ordinary")
+    (manifest.parent / "extra").symlink_to(tmp_path / "ordinary")
+    (tmp_path / "alias").symlink_to(manifest.parent)
+    before = entries(manifest.parent)
+    with pytest.raises(GateError):
+        WRITERS[writer](permit, tmp_path / "alias" / "extra")
+    assert entries(manifest.parent) == before and (manifest.parent / "extra").is_symlink()
+
+
+@pytest.mark.parametrize("flocked", [True, False])
+def test_a_failed_concurrent_publisher_cannot_change_a_published_m0(tmp_path, monkeypatch, flocked):
+    """Review round 2, case 2: B starts while A has staged but not yet published. Also with
+    the publisher lock taken away, so the staging files and `os.link` must hold alone."""
+    permit = permit_at(tmp_path)
+    if not flocked:
+        monkeypatch.setattr(store.fcntl, "flock", lambda *a: None)
+        real_lstat = os.lstat
+
+        def locked_looking(path, *a, **k):  # B would otherwise stop at the open directory
+            info = real_lstat(path, *a, **k)
+            if str(path).endswith("manifest"):
+                return os.stat_result((info.st_mode & ~0o222, *info[1:]))
+            return info
+
+        monkeypatch.setattr(store.os, "lstat", locked_looking)
+    link, outcome = os.link, []
+
+    def second_writer_runs_first(source, target):
+        monkeypatch.setattr(store.os, "link", link)
+        try:
+            store.write_manifest(permit, "M0.json", b"from B")
+            outcome.append("B published")
+        except (GateError, OSError) as error:
+            outcome.append(type(error).__name__)
+        link(source, target)
+
+    monkeypatch.setattr(store.os, "link", second_writer_runs_first)
+    manifest = tmp_path / "manifest" / "M0.json"
+    if flocked:
+        store.write_manifest(permit, "M0.json", b"from A")
+        assert outcome == ["GateError"] and manifest.read_bytes() == b"from A"
+    else:
+        # B publishes and locks the directory under A; A then fails and changes nothing.
+        with pytest.raises(OSError):
+            store.write_manifest(permit, "M0.json", b"from A")
+        assert outcome == ["B published"] and manifest.read_bytes() == b"from B"
+
+
+def test_racing_publishers_leave_exactly_one_untouched_manifest(tmp_path):
+    for attempt in range(25):
+        root = tmp_path / str(attempt)
+        permit = permit_at(root)
+        start, won = threading.Barrier(6), []
+
+        def publish(n, permit=permit, start=start, won=won):
+            start.wait()
+            try:
+                store.write_manifest(permit, "M0.json", f"writer {n}".encode() * 1000)
+                won.append(n)
+            except (GateError, OSError):
+                pass
+
+        threads = [threading.Thread(target=publish, args=(n,)) for n in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        folder = root / "manifest"
+        assert len(won) == 1
+        assert [p.name for p in folder.iterdir()] == ["M0.json"]  # no staging file left
+        assert (folder / "M0.json").read_bytes() == f"writer {won[0]}".encode() * 1000
+        assert (mode(folder / "M0.json"), mode(folder)) == (0o444, 0o555)
+
+
+@pytest.mark.parametrize("name", ["shadow", "market"])
+def test_opening_the_data_directory_writes_no_marker_into_the_manifest(tmp_path, name):
+    manifest = a_manifest(tmp_path)
+    (tmp_path / name).symlink_to(manifest.parent)
+    before = entries(manifest.parent)
+    with pytest.raises(GateError, match="manifest"):
+        permit_at(tmp_path)
+    assert entries(manifest.parent) == before
+
+
+def test_an_unlocked_manifest_directory_is_an_error(tmp_path):
+    permit = permit_at(tmp_path)
+    store.write_manifest(permit, "b4_no_news.json", b"{}")
+    folder = tmp_path / "manifest"
+    folder.chmod(0o755)
+    with pytest.raises(GateError, match="unlocked"):
+        store.write_manifest(permit, "M0.json", b"x")
+    assert not (folder / "M0.json").exists() and mode(folder) == 0o755  # not ours to relock
+
+
+def test_the_operating_system_refuses_changes_to_a_published_manifest(tmp_path):
+    permit = permit_at(tmp_path)
+    store.write_manifest(permit, "M0.json", b"published")
+    manifest = tmp_path / "manifest" / "M0.json"
+    other = tmp_path / "other"
+    other.write_bytes(b"other")
+    for change in (  # no gate involved: plain system calls
+        lambda: manifest.write_bytes(b"x"),
+        lambda: os.replace(other, manifest),
+        lambda: manifest.unlink(),
+        lambda: manifest.rename(tmp_path / "moved"),
+        lambda: (manifest.parent / "new").write_bytes(b"x"),
+    ):
+        with pytest.raises(PermissionError):
+            change()
+    assert manifest.read_bytes() == b"published"
+
+
+def _direct(root, target):
+    return target
+
+
+def _parent_link(root, target):
+    (root / "alias").symlink_to(target.parent)
+    return root / "alias" / target.name
+
+
+def _leaf_link(root, target):
+    (root / "leaf").symlink_to(target)
+    return root / "leaf"
+
+
+def _two_links(root, target):
+    (root / "ordinary").write_bytes(b"ordinary")  # review round 2: an alias to the folder,
+    (target.parent / "extra").symlink_to(root / "ordinary")  # then a link inside it
+    (root / "alias").symlink_to(target.parent)
+    return root / "alias" / "extra"
+
+
+def _hard_link(root, target):
+    os.link(target, root / "hard")
+    return root / "hard"
+
+
+def _hard_partial(root, target):
+    os.link(target, root / "out.partial")
+    return root / "out"
+
+
+ROUTES = [_direct, _parent_link, _leaf_link, _two_links, _hard_link, _hard_partial]
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("route", ROUTES, ids=lambda f: f.__name__.strip("_"))
+@pytest.mark.parametrize("writer", WRITERS)
+def test_no_writer_reaches_the_manifest_by_any_route(tmp_path, writer, route, locked):
+    permit = permit_at(tmp_path)
+    manifest = a_manifest(tmp_path)
+    path = route(tmp_path, manifest)
+    if locked:
+        manifest.chmod(0o444)
+        manifest.parent.chmod(0o555)
+    before = entries(manifest.parent)  # names, inodes, modes and bytes
+    try:
+        WRITERS[writer](permit, path)
+    except (GateError, OSError):
+        pass
+    assert entries(manifest.parent) == before
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("route", ["leaf_link", "two_links", "hard_link", "folder_link"])
+@pytest.mark.parametrize("writer", ["append_line", "read_lines"])
+def test_no_log_writer_reaches_the_manifest_by_any_route(tmp_path, writer, route, locked):
+    permit = permit_at(tmp_path)
+    manifest = a_manifest(tmp_path)
+    calls = tmp_path / "calib" / "calls"
+    if route == "folder_link":
+        calls.parent.mkdir()
+        (manifest.parent / "model.jsonl").write_bytes(b"cut off")
+        calls.symlink_to(manifest.parent)
+    else:
+        calls.mkdir(parents=True)
+        log = calls / "model.jsonl"
+        if route == "hard_link":
+            os.link(manifest, log)
+        elif route == "leaf_link":
+            log.symlink_to(manifest)
+        else:
+            (tmp_path / "hop").symlink_to(manifest)
+            log.symlink_to(tmp_path / "hop")
+    if locked:
+        manifest.chmod(0o444)
+        manifest.parent.chmod(0o555)
+    before = entries(manifest.parent)
+    with pytest.raises((GateError, OSError)):
+        getattr(store, writer)(permit, *(["model", {}] if writer == "append_line" else ["model"]))
+    assert entries(manifest.parent) == before
 
 
 def test_failed_calls_give_no_score_and_a_run_of_them_stops(tmp_path):

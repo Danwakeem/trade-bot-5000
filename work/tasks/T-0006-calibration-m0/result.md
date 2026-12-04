@@ -58,7 +58,7 @@ Every other response was an identity match; there were no mismatches and no inva
 
 ## Acceptance criteria
 
-1. **Offline tests and CI:** `uv run pytest` passed (1,477 tests) and `scripts/ci-local` passed. The GitHub check is on the PR.
+1. **Offline tests and CI:** `uv run pytest` passed (1,574 tests) and `scripts/ci-local` passed. The GitHub check is on the PR.
 2. **M0 exists and passes the gate:** hash above; its contents are not reproduced here.
 3. **Per-model report:** the tables above. No thresholds, coefficients, prices or P&L.
 4. **Nothing from 2026-11-17 onward:**
@@ -98,7 +98,13 @@ none
 - **Quote windows, not full quote history** (accepted by the executive): only the 5 s up to each decision and label time was fetched, using the same client, parser and validity rule.
 - **Download code.** It started before T-0004 merged, from a scratch merge with T-0004's head `2299464`, since removed. Main later changed size parsing and storage; bars had no invalid records, and the stored bars read the same under main's code. Calls and freeze ran on merged `main`.
 - **Warm-up and news range.** Bars include 25 full sessions before 2025-10-01 (feature inputs only); news starts 2026-10-09. The 2026-11-13 news request ends at 23:59:59Z, after that session's close, because of the cutoff.
-- **Manifest directory.** `require_path` refuses anything under `<data>/manifest/`, so no general writer can reach it. The one way in is `store.write_manifest`, which takes only `M0.json` or `b4_no_news.json` and never replaces a file. Writers also remove a leftover `.partial` before writing, so none is written through a link.
+- **Manifest directory (review rounds 1 and 2).** The operating system enforces it:
+  - `store.write_manifest` stages in a file of its own, `fsync`s, publishes with `os.link` (fails if the target exists) and removes the stage. The published file is `0444` and the directory `0555`.
+  - It unlocks only for its own publication, holds a non-blocking lock so there is one publisher at a time, and refuses a directory it finds unlocked.
+  - Every other writer walks its path, refuses any symlink and any real path under `manifest/`; `write_once` also stages in its own file.
+  - The real `data/manifest/` and `superseded/` are locked this way.
+  - Limit: this stops accidents and program defects. The same user can still `chmod` it back.
+- **Later manifests.** `write_manifest` accepts only `M0.json` and `b4_no_news.json`. The M1 and M2 tasks must add their names there.
 - **B4 fit file.** M0 holds only the coefficient hash. The fit itself is `data/manifest/b4_no_news.json`, which later tasks need to score B4; it is gitignored and has no other copy.
 - **Interrupted calls.** A call in flight when the machine stopped is not recorded and was sent again on resume, so the provider may have billed a few more calls than are logged.
 - Running the gate check in the main checkout created its gitignored `.venv`.

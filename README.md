@@ -132,7 +132,7 @@ scripts/calibrate freeze              # thresholds, the B4-no-news fit, then M0 
 scripts/calibrate                     # all three; add --data DIR or set TRADEBOT_DATA
 ```
 
-Re-running is safe: finished downloads and recorded calls are not repeated, and an existing M0 is never replaced. It prints counts, statuses, spend and hashes only; thresholds, coefficients and call logs stay under `data/` (D-0016). Quotes are not downloaded in full: only the 5 seconds before each decision and label time, which gives the same `q_IEX`.
+Re-running is safe: finished downloads and recorded calls are not repeated, and an existing M0 is never replaced. The operating system enforces that: files in `data/manifest/` are `0444` and the directory `0555`, and only `store.write_manifest` unlocks it, briefly, to add a file. If it finds the directory unlocked it refuses. It prints counts, statuses, spend and hashes only; thresholds, coefficients and call logs stay under `data/` (D-0016). Quotes are not downloaded in full: only the 5 seconds before each decision and label time, which gives the same `q_IEX`.
 
 ## Keys (never committed)
 

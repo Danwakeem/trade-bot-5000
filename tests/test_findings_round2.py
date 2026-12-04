@@ -60,7 +60,7 @@ WRITERS = {"store.py", "shadowlog.py", "gate.py"}  # each asks a Permit
 HARNESS = {"market.py", "declog.py", "cli.py"}  # T-0002's synthetic replay, not shadow mode
 WRITE_CALLS = {"write_text", "write_bytes", "to_parquet", "to_csv", "mkdir", "makedirs",
                "touch", "unlink", "rmtree", "rename", "symlink", "link", "hardlink_to", "truncate",
-               "ftruncate",
+               "ftruncate", "mkstemp", "chmod", "fchmod",
                "symlink_to", "copyfile", "move"}  # fmt: skip
 
 
@@ -146,9 +146,10 @@ def test_store_writers_take_a_permit_first():
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     writing = {n for n, f in functions.items() if set(writes(ast.unparse(f))) - {"duckdb.connect"}}
     assert writing == {
-        "write_table", "_create", "write_json", "append_line", "read_lines", "discard"
+        "write_table", "_create", "write_json", "append_line", "read_lines", "discard",
+        "write_manifest"
     }  # fmt: skip
-    writing |= {"write_once", "write_manifest"}  # both write through `_create`
+    writing |= {"write_once"}  # writes through `_create`
     for name in writing:
         assert functions[name].args.args[0].arg == "permit", name
 
@@ -174,7 +175,7 @@ def test_nothing_but_the_manifest_writer_can_reach_the_manifest():
     tree = ast.parse((SRC / "store.py").read_text())
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     # Every writer asks the gate; `require_path` and `require_call_log` refuse the manifest.
-    checks = {"require_path", "require_call_log"}
+    checks = {"require_path", "require_call_log", "require_manifest_file"}
     for name, node in functions.items():
         if set(writes(ast.unparse(node))) - {"duckdb.connect"} and name != "_create":
             assert _calls(node) & checks, name
