@@ -5,37 +5,74 @@ author: worker
 
 ## Summary
 
-**In progress, state at 2026-12-03 20:15Z.** All calibration calls are complete; the training quote-window download is still running (109 of 283 days at 20:11Z). **M0 is not written yet.** There is no PR yet. The Mac restart stopped both jobs; they were restarted at 19:34Z and resumed without repeating a recorded call.
+Calibration ran, B4-no-news was fitted and **M0 is written** at `data/manifest/M0.json` in the main checkout (written 2026-12-04 about 02:19Z, before any evaluation-window download or shadow snapshot).
 
-23,217 decidable calibration cases and 204 headline pairs. Calls per model, in phases A (no-news), B (headlines), C (with-news):
+**M0 sha256: `90a1b9246487e50a5067958bacf1ab67badae09d57ea5226c48f87cc9e291d20`**
 
-| Model | A / B / C | Failures | Identity | Reported cost |
-| --- | --- | --- | --- | --- |
-| `typesafe/jev-1.14` | 23,217 / 204 / 2,729 | 40 timeouts | one, pinned provider | $0.573 |
-| `cloudflare/clef-flash` | 23,217 / 204 / 2,693 | 337 timeouts | one, pinned provider | $0.314 |
-| `liquid/d1.2` | 23,217 / 204 / 2,729 | 80 timeouts, 2 HTTP 503 | one, pinned provider | $0.128 |
-| `perplexity/pplx-decider-v1.2` | 23,217 / 204 / 2,729 | 76 timeouts | one, pinned provider | $0.148 |
+`tradebot.gate.load_m0` accepts it, run from the main checkout (`M0 ok`). It records plan commit `80ec42a` (v1.2). All 8 decision strategies, B3 and B4-no-news are `ok`.
 
-Reported spend is $1.163 (timeouts report no cost), against a $4 stop.
+Files:
+- `src/tradebot/calibdata.py`: pre-window data, the request cutoff, cases and headline pairs.
+- `src/tradebot/calibrate.py`: calls, identity, spend gates, thresholds and M0.
+- `src/tradebot/b4.py`: the §5.5 fit.
+- `scripts/calibrate`: the one entry point; re-running resumes.
+- `tests/test_calibration.py`: synthetic tests.
+- Also changed: `pyproject.toml` and `uv.lock` (`scikit-learn==1.7.2`), `README.md`, `store.py` (adds `append_line`, `read_lines`) and `tests/test_findings_round2.py` (its list of writers includes `append_line`).
 
-## To finish
+## Results (counts and statuses only)
 
-1. Both background jobs resume where they stopped. After a restart, start them with the commands in `work/HANDOFF.md`. Check with `pgrep -fl tradebot.calibrate`; logs are `data/calib/download.log` and `data/calib/calls.log` in the main checkout.
-2. When `calls.log` shows all four models complete and `download.log` shows `download complete`, run in this worktree:
-   `TRADEBOT_DATA=/Users/danwakeem/projects/trade-bot-5000/data scripts/calibrate freeze` (fits B4, computes thresholds, writes M0 once).
-3. Verify from the main checkout:
-   `uv run python -c 'from pathlib import Path; from tradebot.gate import load_m0; load_m0(Path("data")); print("M0 ok")'`
-4. Write the final result (per-model counts, statuses, spend, M0 hash only), run `scripts/work-check lint` and `scripts/ci-local`, set `in-review`, push and open the PR.
-5. Delete the worktree's `data/runtime` and `data/download.sh` once the download is complete.
+23,217 decidable calibration cases of 24,570; 204 headline pairs. Call phases ran in order: A (no-news), B (headlines), C (with-news). No call was recorded twice, including across the Mac restart.
+
+| Model | Calls A / B / C | Failures by class | Served identity (model / provider) |
+| --- | --- | --- | --- |
+| `typesafe/jev-1.14` | 23,217 / 204 / 2,729 | 40 failure (timeout) | `typesafe/jev-1.14-20261014` / `TypeSafe` |
+| `cloudflare/clef-flash` | 23,217 / 204 / 2,693 | 337 failure (timeout) | `cloudflare/clef-flash` / `Cloudflare` |
+| `liquid/d1.2` | 23,217 / 204 / 2,729 | 82 failure (80 timeout, 2 HTTP 503) | `liquid/d1.2-20261116` / `Liquid` |
+| `perplexity/pplx-decider-v1.2` | 23,217 / 204 / 2,729 | 76 failure (timeout) | `perplexity/pplx-decider-v1.2-20261016` / `Perplexity` |
+
+Every other response was an identity match; there were no mismatches and no invalid answers. Each model's single served identity names its pinned provider.
+
+| Model | Valid no-news scores | Valid news-strategy scores | News-bar cases | Threshold status (no-news, news) | Cost |
+| --- | --- | --- | --- | --- | --- |
+| `typesafe/jev-1.14` | 23,179 | 23,180 | 2,729 | ok, ok | $0.573 |
+| `cloudflare/clef-flash` | 22,938 | 22,919 | 2,693 | ok, ok | $0.314 |
+| `liquid/d1.2` | 23,150 | 23,144 | 2,729 | ok, ok | $0.128 |
+| `perplexity/pplx-decider-v1.2` | 23,154 | 23,151 | 2,729 | ok, ok | $0.148 |
+
+- **B3:** 23,217 scores, ok.
+- **B4-no-news:** ok. `C` = 0.1; 262 training sessions, 851,404 rows, 5 of 5 folds used, no convergence warnings, 23,217 calibration scores.
+- **Total OpenRouter spend: $1.163** (stop $4, estimate $2.45). This sums reported costs, plus the plan's assumed tokens for the timeouts, which report none.
 
 ## Acceptance criteria
 
-Not yet claimed. Last offline check, at 5d78278: 1,436 tests passed and `scripts/ci-local` passed.
+1. **Offline tests and CI:** `uv run pytest` passed and `scripts/ci-local` passed at `75ae2df` (last code change). The GitHub check is on the PR.
+2. **M0 exists and passes the gate:** hash above; its contents are not reproduced here.
+3. **Per-model report:** the tables above. No thresholds, coefficients, prices or P&L.
+4. **Nothing from 2026-11-17 onward:**
+   - `calibdata.PreWindowData` refuses any Alpaca request naming an instant at or after 2026-11-14T00:00:00Z, separately from the gate, and every loader refuses a date after 2026-11-13.
+   - Tests: `test_no_request_is_dated_after_the_last_calibration_session`, `test_later_dates_are_refused_everywhere`, `test_no_request_can_name_an_instant_at_or_after_the_cutoff`.
+   - On the real data, the latest `date=` partition under `data/` was 2026-11-13.
+5. **Spend:** `/api/v1/key` was checked before each batch of 1,000 calls per model, the projection re-run at the same points, and it never exceeded $1.32.
+6. **Lint:** `scripts/work-check lint` passes.
+
+**Thresholds and B4 (§5.5, §6.1)** use `strategies.choose_threshold` (exact rationals) and `Momentum`. Tests cover the plan's fixture 30, degenerate and failed cases, an independent rational implementation, the block folds against an independent implementation, ties in `C`, and the half-hour bins.
+
+**Check of the real values:** before M0 was written, a rehearsal on a copy of `data/` was recomputed without the production threshold or scoring code:
+- every recorded request hash equalled the request rebuilt from the stored data, with no unexpected records;
+- all 8 decision thresholds and B3's matched;
+- the B4 coefficient hash matched, and its threshold reproduced from the stored coefficients with a hand-written softmax.
+
+The real M0 and B4 files are byte-identical to the rehearsal's.
+
+**Windowed quotes equal the full stream:** `test_the_windowed_fetch_gives_the_same_q_iex_as_the_full_stream` checks every decision and label time of two synthetic days.
 
 ## How to verify
 
 ```bash
-uv run pytest && scripts/work-check lint && scripts/ci-local
+uv run pytest
+scripts/work-check lint && scripts/ci-local
+# from the main checkout
+uv run python -c 'from pathlib import Path; from tradebot.gate import load_m0; print(load_m0(Path("data")).sha256)'
 ```
 
 ## Founder actions
@@ -44,13 +81,16 @@ none
 
 ## Limitations and follow-ups
 
-- **Sparse news.** 204 calibration headline pairs against about 4,200 assumed in plan §8.4. A few direct pre-window requests showed the source itself returns this little (for one sample day: 6 AAPL, 0 SPY, 0 GOOGL articles).
-- **Quote windows, not full quote history** (accepted by the executive): only the 5 s before each decision and label time is fetched; a test shows the same `q_IEX` as the full stream. This code runs the download from a scratch merged copy in the worktree's `data/runtime`, started before T-0004 merged.
-- **Warm-up and news range.** Bars include 25 full sessions before 2025-10-01 (feature inputs only); news starts 2026-10-09. The 2026-11-13 news request ends at 23:59:59Z, after that session's close, because of the 2026-11-14 request cutoff.
+- **Sparse news.** 204 headline pairs against about 4,200 assumed in plan §8.4, and about 12% of cases are news bars against an assumed 30%. So each news strategy can differ from its no-news strategy only on that share. A few direct pre-window requests showed the source itself returns this little (one sample day: 6 AAPL, 0 SPY and 0 GOOGL articles).
+- **Quote windows, not full quote history** (accepted by the executive): only the 5 s up to each decision and label time was fetched, using the same client, parser and validity rule.
+- **Download code.** It started before T-0004 merged, from a scratch merge with T-0004's head `2299464`, since removed. Main later changed size parsing and storage; bars had no invalid records, and the stored bars read the same under main's code. Calls and freeze ran on merged `main`.
+- **Warm-up and news range.** Bars include 25 full sessions before 2025-10-01 (feature inputs only); news starts 2026-10-09. The 2026-11-13 news request ends at 23:59:59Z, after that session's close, because of the cutoff.
 - **Pin rule not in M0.** Plan §3.4 says the listing, tag and rule are written to M0, but the gate's field sets are exact. M0 records the listing and tag; the rule is identified by `plan_commit`.
-- **One lost-attempt window.** A call in flight when the machine stops is not recorded and is sent again on resume.
-- **T-0004 files touched:** `store.py` gains `append_line` and `read_lines`, and `test_findings_round2.py`'s list of writers includes `append_line`.
+- **B4 fit file.** M0 holds only the coefficient hash. The fit itself is `data/manifest/b4_no_news.json`, which later tasks need to score B4; it is gitignored and has no other copy.
+- **Interrupted calls.** A call in flight when the machine stopped is not recorded and was sent again on resume, so the provider may have billed a few more calls than are logged.
+- Running the gate check in the main checkout created its gitignored `.venv`.
 
 ## Proposals
 
-none
+- Record in the next plan version that the pin rule is identified by the plan commit, not stored in M0.
+- Back up `data/manifest/` outside the worktree-and-checkout lifecycle: neither M0 nor the B4 fit can be remade once the window opens without re-checking they are identical.

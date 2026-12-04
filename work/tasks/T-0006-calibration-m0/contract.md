@@ -1,7 +1,7 @@
 ---
 id: T-0006
 title: Run calibration, fit B4-no-news and write M0
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: worker
 reviewer: reviewer
