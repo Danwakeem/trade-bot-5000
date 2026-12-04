@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# The study dashboard (T-0011): activity only, behind DASHBOARD_PASSWORD (D-0030).
+# It reads data/shadow/ and writes nothing there. It listens on 127.0.0.1 only.
+#
+#   scripts/dashboard [serve] [--data DIR] [--port N]   run it (through scripts/with-keys)
+#   scripts/dashboard build                             build the frontend into web/dist
+#   scripts/dashboard supervise                         serve; restart with backoff, give up
+#   scripts/dashboard install | status | remove         the launchd job that keeps it up
+#
+# Tests override LAUNCHCTL, HOME, DASHBOARD_SERVE and DASHBOARD_SLEEP.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+label=com.tradebot5000.dashboard
+launchctl=${LAUNCHCTL:-launchctl}
+domain=gui/$(id -u)
+max_failures=5
+healthy_s=300 # a run at least this long clears the failure count
+
+usage() {
+  sed -n '2,11s/^# \{0,1\}//p' "$0"
+}
+
+die() {
+  echo "dashboard: $*" >&2
+  exit 2
+}
+
+say() {
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) dashboard: $*" >&2
+}
+
+serve() {
+  # --no-sync: never rebuild the environment the recorder is running from.
+  exec "$repo/scripts/with-keys" uv run --project "$repo" --no-sync \
+    python -m tradebot.dashboard "$@"
+}
+
+build() {
+  command -v pnpm >/dev/null 2>&1 || die "pnpm not found"
+  cd "$repo/web"
+  pnpm install --frozen-lockfile
+  pnpm build
+}
+
+# Restart a failed server after 10, 20, 40 and 80 s; after the 5th quick failure in a row
+# exit 0, which launchd (KeepAlive on failure only) does not restart. This is what stops a
+# restart loop.
+supervise() {
+  local failures=0 child='' started rc delay
+  local command=${DASHBOARD_SERVE:-$repo/scripts/dashboard}
+  trap '[ -z "$child" ] || kill "$child" 2>/dev/null; exit 0' TERM INT HUP
+  while :; do
+    started=$SECONDS
+    "$command" serve &
+    child=$!
+    rc=0
+    wait "$child" || rc=$?
+    child=''
+    [ "$rc" -ne 0 ] || exit 0
+    [ $((SECONDS - started)) -lt "$healthy_s" ] || failures=0
+    failures=$((failures + 1))
+    if [ "$failures" -ge "$max_failures" ]; then
+      say "failed $failures times in a row (last status $rc); giving up. Fix it, then: scripts/dashboard install"
+      exit 0
+    fi
+    delay=$((10 << (failures - 1)))
+    say "server exited with status $rc; restarting in $delay s"
+    "${DASHBOARD_SLEEP:-sleep}" "$delay" &
+    child=$!
+    wait "$child" || true
+    child=''
+  done
+}
+
+# xml TEXT: escape for an XML text node.
+xml() {
+  local t=$1
+  t=${t//&/'&amp;'}
+  t=${t//</'&lt;'}
+  t=${t//>/'&gt;'}
+  printf '%s' "$t"
+}
+
+plist() {
+  local log=${HOME:?}/.config/trade-bot-5000/dashboard.log
+  cat <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$(xml "$repo/scripts/dashboard")</string>
+    <string>supervise</string>
+  </array>
+  <key>WorkingDirectory</key><string>$(xml "$repo")</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key><string>$(xml "$HOME")</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>Nice</key><integer>10</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>$(xml "$log")</string>
+  <key>StandardErrorPath</key><string>$(xml "$log")</string>
+</dict>
+</plist>
+PLIST
+}
+
+agent=${HOME:?}/Library/LaunchAgents/$label.plist
+
+install_job() {
+  [ -f "$repo/web/dist/index.html" ] || die "build the frontend first: scripts/dashboard build"
+  mkdir -p "$(dirname "$agent")" "$HOME/.config/trade-bot-5000"
+  plist >"$agent"
+  "$launchctl" bootout "$domain/$label" >/dev/null 2>&1 || true
+  "$launchctl" bootstrap "$domain" "$agent" || die "could not load $label"
+  echo "installed: $label (log: ~/.config/trade-bot-5000/dashboard.log)"
+}
+
+status() {
+  local out
+  if out=$("$launchctl" print "$domain/$label" 2>/dev/null); then
+    printf '%s: loaded, state %s\n' "$label" "$(printf '%s\n' "$out" | sed -n 's/^[[:space:]]*state = //p' | head -1)"
+  else
+    echo "$label: not loaded"
+  fi
+}
+
+# Delete the plist only when bootout succeeded or launchd positively reports the job
+# absent (exit 113).
+remove() {
+  local rc=0
+  if ! "$launchctl" bootout "$domain/$label" >/dev/null 2>&1; then
+    "$launchctl" print "$domain/$label" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 113 ]; then
+      echo "dashboard: could not confirm $label is unloaded; leaving $agent in place" >&2
+      exit 1
+    fi
+  fi
+  rm -f "$agent"
+  echo "removed"
+}
+
+case ${1-serve} in
+  serve)
+    [ $# -eq 0 ] || shift
+    serve "$@"
+    ;;
+  --*) serve "$@" ;;
+  build) build ;;
+  supervise) supervise ;;
+  install) install_job ;;
+  status) status ;;
+  remove) remove ;;
+  -h) usage ;;
+  *)
+    usage >&2
+    exit 2
+    ;;
+esac

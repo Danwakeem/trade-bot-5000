@@ -175,6 +175,15 @@ class FakeCaller:
 
 
 def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
+    _one_session_end_to_end(tmp_path, monkeypatch, SteadyClock())
+
+
+def test_one_session_end_to_end_before_the_news_connect_time(tmp_path, monkeypatch):
+    start = datetime(2026, 12, 2, 0, 45, tzinfo=ET)  # before 08:55 ET, whenever this runs
+    _one_session_end_to_end(tmp_path, monkeypatch, SteadyClock(wall=lambda: start))
+
+
+def _one_session_end_to_end(tmp_path, monkeypatch, clock):
     monkeypatch.setattr(shadow, "FINALIZE_AFTER", timedelta(milliseconds=800))
     monkeypatch.setattr(stream, "sntp_offset_ms", lambda: 0.0)
     # This checks the wiring on shared CI machines, which can stall for over 100 ms. The
@@ -182,7 +191,6 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     window = ms(600)
     monkeypatch.setattr(runner_module, "SEND_LIMIT", 600_000_000)
     monkeypatch.setattr(simulator, "SEND_LIMIT", 600_000_000)
-    clock = SteadyClock()
     # a session placed so that the snapshot of bar 30 is 4 seconds from now
     kappa = clock.now() + timedelta(seconds=4)
     opened = kappa - timedelta(minutes=31, milliseconds=500)
@@ -190,7 +198,7 @@ def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):
     session = Session(day, opened, opened + timedelta(minutes=390))
     tau = session.tau(30)
 
-    messages = [(session.news_connect, "news", {"T": "subscription"})]
+    messages = [(min(session.news_connect, clock.now()), "news", {"T": "subscription"})]
     for j in range(31):
         bar = {"T": "b", "S": "AAPL", "t": rfc(session.tau(j) - timedelta(minutes=1))}
         bar |= {k: D(100 + j) / 100 + 99 for k in ("o", "h", "l", "c", "vw")} | {"v": 10}

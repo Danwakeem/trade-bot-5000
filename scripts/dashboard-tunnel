@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# The dashboard's one OpenTunnel route (D-0012, D-0030). The URL is a secret: it is
+# written only to ~/.config/trade-bot-5000/dashboard-tunnel (mode 600) and never printed.
+#
+# It only ever removes a route it created itself. That file records the route's whole
+# identity: OpenTunnel profile, tunnel ID, route name (OpenTunnel has no other route ID),
+# public hostname and target. 'status' and 'down' ask for the recorded profile, never the
+# active one, and act only if all of it matches. If it is not found, the file is kept.
+# A route that already pointed at the port is never adopted, changed or removed.
+#
+#   scripts/dashboard-tunnel up       add the route (the dashboard must be running)
+#   scripts/dashboard-tunnel status   is the route there
+#   scripts/dashboard-tunnel down     remove the route, then the file
+#
+# Whether a route is there is asked only through route_state: present, absent or unknown.
+# A command that fails, times out or prints something unexpected is unknown, never absent.
+#
+# 'up' uses OPENTUNNEL_PROFILE, else "default". Tests override OPENTUNNEL, CURL, HOME,
+# DASHBOARD_PORT and DASHBOARD_TUNNEL_TIMEOUT (seconds per opentunnel call).
+set -euo pipefail
+set +x
+umask 077
+
+dir=${HOME:?}/.config/trade-bot-5000
+file=$dir/dashboard-tunnel # lines "key=value": profile, tunnel, route, host, target, url
+opentunnel=${OPENTUNNEL:-opentunnel}
+curl=${CURL:-curl}
+port=${DASHBOARD_PORT:-8787}
+limit=${DASHBOARD_TUNNEL_TIMEOUT:-30}
+
+die() {
+  echo "dashboard-tunnel: $*" >&2
+  exit 1
+}
+
+# run COMMAND...: its stdout, or its failure; killed after $limit seconds (status 137).
+# stdout goes through a private file, so that nothing left running can hold up the caller.
+run() {
+  local out=$dir/.cli.$$ pid watchdog rc=0
+  mkdir -p "$dir" || return 1
+  "$@" >"$out" 2>/dev/null &
+  pid=$!
+  (
+    sleep "$limit" &
+    nap=$!
+    trap 'kill "$nap" 2>/dev/null; exit' TERM
+    wait "$nap" && kill -9 "$pid"
+  ) >/dev/null 2>&1 &
+  watchdog=$!
+  wait "$pid" 2>/dev/null || rc=$?
+  kill "$watchdog" 2>/dev/null || true
+  if [ "$rc" -eq 0 ]; then cat "$out" || rc=1; fi
+  rm -f "$out"
+  return "$rc"
+}
+
+unknown() { # unknown REASON
+  echo "dashboard-tunnel: cannot tell: $1" >&2
+  echo unknown
+}
+
+# route_state PROFILE TUNNEL HOST TARGET: prints present, absent or unknown, and always
+# succeeds. 'present' is exactly "HOST → TARGET". 'absent' only after a listing that
+# succeeded, was understood line by line and does not name HOST. With an empty HOST the
+# question is whether any route has the dashboard's port; an empty TUNNEL is not checked.
+# Every call names its profile. The output holds URLs and is never shown.
+route_state() {
+  local profile=$1 tunnel=$2 host=$3 target=$4 out id answer
+  if [ -n "$tunnel" ]; then
+    out=$(run "$opentunnel" status --profile "$profile") || {
+      unknown "opentunnel status failed or timed out"
+      return
+    }
+    id=$(printf '%s\n' "$out" | sed -n 's/^Tunnel ID: //p' | head -1) || id=''
+    [ "$id" = "$tunnel" ] || {
+      unknown "the profile does not show the recorded tunnel ID"
+      return
+    }
+  fi
+  out=$(run "$opentunnel" route list --profile "$profile") || {
+    unknown "opentunnel route list failed or timed out"
+    return
+  }
+  answer=$(printf '%s\n' "$out" | awk -v host="$host" -v target="$target" -v port="$port" '
+    $0 == "No routes configured." { none = 1; next }
+    NF == 0 { next }
+    NF < 3 || $2 != "→" || $3 !~ /:[0-9]+$/ { bad = 1; next }
+    {
+      rows = 1
+      if (host == "") { if ($3 == "127.0.0.1:" port || $3 == "localhost:" port) found = 1 }
+      else if ($1 == host) { if (NF == 3 && $3 == target) found = 1; else other = 1 }
+    }
+    END {
+      if (bad || (none && rows) || !(none || rows)) print "unparsed"
+      else if (found) print "present"
+      else if (other) print "other"
+      else print "absent"
+    }') || answer=unparsed
+  case $answer in
+    present | absent) echo "$answer" ;;
+    other) unknown "the recorded hostname now has another target" ;;
+    *) unknown "the route list could not be understood" ;;
+  esac
+}
+
+# tunnel_id PROFILE: for recording a new route; fails if it cannot be read.
+tunnel_id() {
+  local out
+  out=$(run "$opentunnel" status --profile "$1") || return 1
+  printf '%s\n' "$out" | sed -n 's/^Tunnel ID: //p' | head -1
+}
+
+# field KEY: its value in the state file.
+field() {
+  sed -n "s/^$1=//p" "$file" | head -1
+}
+
+profile='' tunnel='' route='' host='' target=''
+
+# load: the recorded identity, complete or nothing.
+load() {
+  profile=$(field profile)
+  tunnel=$(field tunnel)
+  route=$(field route)
+  host=$(field host)
+  target=$(field target)
+  case $route in
+    '' | *[!a-z0-9-]*) die "$file does not hold a route identity; state kept" ;;
+  esac
+  [ -n "$profile" ] && [ -n "$tunnel" ] && [ -n "$host" ] && [ -n "$target" ] ||
+    die "$file does not hold a route identity; state kept"
+}
+
+# require_present: the recorded route is there, or stop and keep the state.
+require_present() {
+  case $(route_state "$profile" "$tunnel" "$host" "$target") in
+    present) ;;
+    absent) die "not found, state kept ($file)" ;;
+    *) die "unknown, state kept ($file)" ;;
+  esac
+}
+
+up() {
+  local out url
+  # Never publish whatever else might be listening there.
+  "$curl" -fsS --max-time 5 "http://127.0.0.1:$port/login" 2>/dev/null |
+    grep -q 'Study dashboard' || die "the dashboard is not answering on port $port"
+  if [ -e "$file" ]; then # never overwrite a record: it may be the only trace of a route
+    load
+    require_present
+    echo "up already: the URL is in $file (not shown)"
+    return
+  fi
+  profile=${OPENTUNNEL_PROFILE:-default}
+  case $profile in
+    *[!A-Za-z0-9._-]*) die "not a profile name" ;;
+  esac
+  # 'route add' would keep or change an existing route to this target; it is not ours.
+  case $(route_state "$profile" '' '' '') in
+    absent) ;;
+    present) die "a route to port $port already exists that this script did not create; leaving it alone" ;;
+    *) die "unknown whether port $port is already routed; nothing added" ;;
+  esac
+  target=127.0.0.1:$port
+  # opentunnel's output holds the URL: captured, parsed, never echoed.
+  out=$(run "$opentunnel" route add "$target" --profile "$profile") ||
+    die "opentunnel route add failed or timed out; check 'opentunnel route list'"
+  # Record only a route opentunnel says it has just added.
+  route=$(printf '%s\n' "$out" | sed -nE 's/^Added route ([a-z0-9-]+) .*/\1/p' | head -1)
+  url=$(printf '%s\n' "$out" | grep -o 'https://[A-Za-z0-9.-]*' | head -1) || url=''
+  [ -n "$route" ] && [ -n "$url" ] ||
+    die "opentunnel did not report a new route; nothing recorded. Check 'opentunnel route list'"
+  host=${url#https://}
+  tunnel=$(tunnel_id "$profile") || tunnel=''
+  mkdir -p "$dir"
+  printf 'profile=%s\ntunnel=%s\nroute=%s\nhost=%s\ntarget=%s\nurl=%s\n' \
+    "$profile" "$tunnel" "$route" "$host" "$target" "$url" >"$file"
+  [ -n "$tunnel" ] || die "route added, but the tunnel ID could not be read; check $file by hand"
+  echo "up: the URL is in $file (not shown)"
+}
+
+status() {
+  [ -e "$file" ] || {
+    echo "down: no route recorded"
+    return
+  }
+  load
+  require_present
+  echo "up: the URL is in $file"
+}
+
+down() {
+  [ -e "$file" ] || {
+    echo "down: no route recorded, nothing removed"
+    return
+  }
+  load
+  require_present
+  run "$opentunnel" route remove "$route" --profile "$profile" >/dev/null ||
+    die "could not remove the route; state kept"
+  case $(route_state "$profile" "$tunnel" "$host" "$target") in
+    absent) ;;
+    present) die "the route is still listed; state kept ($file)" ;;
+    *) die "unknown whether the route is gone; state kept ($file)" ;;
+  esac
+  rm -f "$file"
+  echo "down: route removed"
+}
+
+# A state directory that cannot be searched would look like "no route recorded".
+[ ! -e "$dir" ] || [ -x "$dir" ] || die "cannot look into $dir"
+
+case ${1-} in
+  up) up ;;
+  status) status ;;
+  down) down ;;
+  *)
+    sed -n '2,19s/^# \{0,1\}//p' "$0" >&2
+    exit 2
+    ;;
+esac

@@ -121,6 +121,24 @@ Data lands under `data/` (gitignored, never commit it; `--data DIR` before the c
 | `stream.py`, `alpaca_data.py`, `download.py`, `store.py` | Alpaca streams and REST, Parquet files |
 | `afterclose.py`, `shadowlog.py` | execution coverage and the decision log |
 
+## Study dashboard (activity only)
+
+A password-protected page for following the shadow sessions ([D-0030](docs/decisions/D-0030-study-dashboard.md)). Before the final run it shows **activity only**: session status and recorded or missed days, per-model call and decision counts, latency, timeouts, refusals, served identity, headline judgment counts, sample days toward 20, and OpenRouter spend. It never shows P&L, returns, statistics, thresholds, scores or prices; Every JSON and SSE payload passes the typed allow-list in `src/tradebot/dashboard/allow.py`; whatever fails is dropped and counted on the page. A served identity is shown only if it is exactly the one M0 pinned (otherwise `mismatch` or `unknown`).
+
+```bash
+scripts/dashboard build            # frontend into web/dist (pnpm); rebuild after changing web/
+scripts/dashboard                  # serve on 127.0.0.1:8787; needs DASHBOARD_PASSWORD (8+ characters) in bot.env
+scripts/dashboard install          # launchd job that keeps it up (also: status, remove)
+scripts/dashboard-tunnel up        # one OpenTunnel route (also: status, down)
+```
+
+- It is a separate, low-priority process. It never opens or locks `data/shadow/decisions.duckdb`: it clones the file into a private temporary directory, at most once a minute and only while someone is looking, and opens the copy. Counts can lag a session by about a minute.
+- The tunnel URL is a secret. It is stored only in `~/.config/trade-bot-5000/dashboard-tunnel`, never printed. `up` records the route's profile, tunnel ID, name and hostname; `status` and `down` use that profile, not the active one, and act only on an exact match, otherwise they report "not found, state kept" and fail. If opentunnel fails, times out or prints something unexpected, the answer is "unknown": nothing is added or removed and the state is kept. `up` refuses if another route already points at the port.
+- Sessions are held in memory (a restart signs you out) and last 7 days. After a wrong password the next attempt is refused for 1 s, doubling to at most 60 s; through the tunnel this is shared by all visitors.
+- If the server fails five times in a row the job gives up instead of looping; see `~/.config/trade-bot-5000/dashboard.log`.
+- Qualifying trades toward 300 are available once replay is wired (T-0012).
+- The Mac must be awake. The shadow job keeps it awake only during sessions.
+
 ## Calibration and the freeze manifest (no orders)
 
 `scripts/calibrate` produces `data/manifest/M0.json`, which the shadow recorder requires (edge-test plan §6.2). It uses data from before the evaluation window only and refuses any request time at or after 2026-11-14T00:00:00Z.
