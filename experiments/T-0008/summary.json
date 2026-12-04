@@ -1,0 +1,202 @@
+{
+ "universe_size": 400,
+ "selection": {
+  "sessions": 64,
+  "eligible": 387,
+  "excluded": {
+   "few_sessions": 0,
+   "price_band": 13
+  }
+ },
+ "october_headlines_eligible": {
+  "n": 387,
+  "zero": 2,
+  "median": 6,
+  "p90": 12.0,
+  "max": 41
+ },
+ "U1": [
+  "AAL",
+  "PATH",
+  "CDE",
+  "HL",
+  "SMTC",
+  "DT",
+  "MTSI",
+  "FN",
+  "DKS",
+  "BURL",
+  "CTVA",
+  "MTZ",
+  "MKSI",
+  "ENTG",
+  "NVT"
+ ],
+ "U2": [
+  "JEF",
+  "AAL",
+  "EVR",
+  "H",
+  "TOL",
+  "TRU",
+  "CG",
+  "KTOS",
+  "HLI",
+  "CART",
+  "NYT",
+  "ACI",
+  "SFM",
+  "ALK",
+  "HUBS"
+ ],
+ "U2_october_counts": {
+  "JEF": 39,
+  "AAL": 37,
+  "EVR": 33,
+  "H": 24,
+  "TOL": 23,
+  "TRU": 22,
+  "CG": 22,
+  "KTOS": 21,
+  "HLI": 20,
+  "CART": 19,
+  "NYT": 17,
+  "ACI": 17,
+  "SFM": 16,
+  "ALK": 16,
+  "HUBS": 15
+ },
+ "U1_october_counts": {
+  "AAL": 37,
+  "PATH": 12,
+  "CDE": 2,
+  "HL": 2,
+  "SMTC": 8,
+  "DT": 11,
+  "MTSI": 2,
+  "FN": 2,
+  "DKS": 2,
+  "BURL": 3,
+  "CTVA": 14,
+  "MTZ": 11,
+  "MKSI": 3,
+  "ENTG": 12,
+  "NVT": 11
+ },
+ "overlap_U1_U2": [
+  "AAL"
+ ],
+ "news_measurement": {
+  "U1": {
+   "sessions": 10,
+   "symbols": 15,
+   "headlines_per_symbol_day_mean": 0.49,
+   "headlines_per_symbol_day_median": 0.0,
+   "symbol_days_with_zero": 97,
+   "symbol_days": 150,
+   "share_arriving_0855_1600_ET": 0.466,
+   "news_bar_share_mean": 0.026,
+   "news_bars_per_session_all_symbols": 137.4
+  },
+  "U2": {
+   "sessions": 10,
+   "symbols": 15,
+   "headlines_per_symbol_day_mean": 0.83,
+   "headlines_per_symbol_day_median": 1.0,
+   "symbol_days_with_zero": 68,
+   "symbol_days": 150,
+   "share_arriving_0855_1600_ET": 0.484,
+   "news_bar_share_mean": 0.047,
+   "news_bars_per_session_all_symbols": 245.0
+  },
+  "S1": {
+   "sessions": 10,
+   "symbols": 10,
+   "headlines_per_symbol_day_mean": 2.24,
+   "headlines_per_symbol_day_median": 2.0,
+   "symbol_days_with_zero": 31,
+   "symbol_days": 100,
+   "share_arriving_0855_1600_ET": 0.455,
+   "news_bar_share_mean": 0.116,
+   "news_bars_per_session_all_symbols": 405.2
+  }
+ },
+ "quotes_measurement": {
+  "U1": {
+   "bar_density_eligible_mean": 0.722,
+   "bar_density_min_symbol": 0.323,
+   "iex": {
+    "samples": 900,
+    "fresh_5s_share": 0.714,
+    "age_s_median_when_fresh": 0.837,
+    "spread_bps_median": 22.45,
+    "spread_bps_mean": 255.06,
+    "spread_bps_p90": 853.5,
+    "symbol_median_spread_bps_min": 6.56,
+    "symbol_median_spread_bps_max": 607.64
+   },
+   "sip": {
+    "samples": 900,
+    "fresh_5s_share": 0.871,
+    "age_s_median_when_fresh": 0.398,
+    "spread_bps_median": 10.69,
+    "spread_bps_mean": 17.55,
+    "spread_bps_p90": 38.85,
+    "symbol_median_spread_bps_min": 6.56,
+    "symbol_median_spread_bps_max": 29.91
+   }
+  },
+  "U2": {
+   "bar_density_eligible_mean": 0.51,
+   "bar_density_min_symbol": 0.191,
+   "iex": {
+    "samples": 900,
+    "fresh_5s_share": 0.546,
+    "age_s_median_when_fresh": 1.249,
+    "spread_bps_median": 33.05,
+    "spread_bps_mean": 252.0,
+    "spread_bps_p90": 726.08,
+    "symbol_median_spread_bps_min": 7.13,
+    "symbol_median_spread_bps_max": 618.81
+   },
+   "sip": {
+    "samples": 900,
+    "fresh_5s_share": 0.741,
+    "age_s_median_when_fresh": 0.368,
+    "spread_bps_median": 10.06,
+    "spread_bps_mean": 16.32,
+    "spread_bps_p90": 35.89,
+    "symbol_median_spread_bps_min": 5.11,
+    "symbol_median_spread_bps_max": 37.96
+   }
+  },
+  "S1": {
+   "bar_density_eligible_mean": 0.997,
+   "bar_density_min_symbol": 0.985,
+   "iex": {
+    "samples": 600,
+    "fresh_5s_share": 0.988,
+    "age_s_median_when_fresh": 0.139,
+    "spread_bps_median": 6.0,
+    "spread_bps_mean": 25.46,
+    "spread_bps_p90": 67.56,
+    "symbol_median_spread_bps_min": 0.53,
+    "symbol_median_spread_bps_max": 43.49
+   },
+   "sip": {
+    "samples": 600,
+    "fresh_5s_share": 0.998,
+    "age_s_median_when_fresh": 0.095,
+    "spread_bps_median": 1.4,
+    "spread_bps_mean": 1.98,
+    "spread_bps_p90": 4.34,
+    "symbol_median_spread_bps_min": 0.27,
+    "symbol_median_spread_bps_max": 3.94
+   }
+  }
+ },
+ "calls": 200,
+ "http_status_counts": {
+  "200": 200
+ }
+}

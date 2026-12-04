@@ -1,7 +1,7 @@
 ---
 id: T-0008
 title: Propose a second study on mid-cap, news-driven stocks
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: architect
 reviewer: reviewer

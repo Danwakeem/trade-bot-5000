@@ -90,7 +90,7 @@ def ts(s: str) -> dt.datetime:
     s = s.rstrip("Z")
     if "." in s:
         a, b = s.split(".")
-        s = a + "." + b[:6]
+        s = a + "." + b[:6].ljust(6, "0")
     return dt.datetime.fromisoformat(s).replace(tzinfo=dt.timezone.utc)
 
 
