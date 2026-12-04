@@ -108,6 +108,9 @@ none
   recorded for hours (each measured bar ran on a young process with a small heap),
   or macOS sleep and power throttling. Shadow sessions record `unsent_late` per call,
   so the first sessions measure the real thing; check that count after Monday 2026-12-07.
+- CI can stay green when the real-clock check skips, so a persistent delay that the
+  deterministic test cannot see may merge. Production `unsent_late` counts are the real
+  safeguard.
 - Other real-time budgets remain in this test file (for example
   `test_classifying_any_reply_is_cheap`, under 10 ms). They were not part of this task.
 

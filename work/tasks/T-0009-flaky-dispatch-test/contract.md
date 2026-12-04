@@ -1,7 +1,7 @@
 ---
 id: T-0009
 title: Make the expensive-reply dispatch test deterministic, and check the live margin
-status: in-review
+status: done
 objective: INIT-001
 assignee: worker
 reviewer: reviewer
