@@ -1,0 +1,21 @@
+{
+ "eligible_symbols": 387,
+ "sessions": 10,
+ "articles_unique": 1377,
+ "article_symbol_pairs_per_session": 136.1,
+ "pairs_arriving_0855_1600_ET_per_session": 66.7,
+ "eligible_tags_per_article_mean": 1,
+ "articles_with_2plus_eligible_tags": 0,
+ "news_bars_per_session_total": 2908.4,
+ "news_bars_per_pair_in_hours": 43.6,
+ "symbols_with_zero_news_bars": 106,
+ "news_bars_per_symbol_session_p50_p90_max": [
+  6.0,
+  18.0,
+  45.4
+ ],
+ "calls": 33,
+ "http_status_counts": {
+  "200": 33
+ }
+}
