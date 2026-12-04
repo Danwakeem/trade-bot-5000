@@ -94,3 +94,4 @@ About 150 tool calls. If over budget, deliver in this order and list the rest: A
 ## Changes
 
 - 2026-12-04 (founder): charts use TanStack Charts (`@tanstack/charts`, MIT, version pinned), not Recharts or the shadcn chart components.
+- 2026-12-04 (executive): fix the existing time-of-day-dependent end-to-end test, which failed on main before 08:55 ET.
