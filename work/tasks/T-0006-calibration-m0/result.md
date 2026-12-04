@@ -104,6 +104,8 @@ none
   - Every other writer walks its path, refuses any symlink and any real path under `manifest/`; `write_once` also stages in its own file.
   - The real `data/manifest/` and `superseded/` are locked this way.
   - Limit: this stops accidents and program defects. The same user can still `chmod` it back.
+- **Linked marker (nonblocking, from review round 3).** A marker such as `shadow/EVALUATION` that is a link to `M0.json` lets `authorize` change M0's modification time, but not its contents. `open_paths` checks the smoke marker's path even in evaluation mode. A follow-up should check the marker actually touched and refuse linked markers.
+- **Hard kill during publish (nonblocking, from review round 3).** `SIGKILL` during a publication can leave `data/manifest/` unlocked (`0755`) with a `.partial` staging file; published files are unchanged. The next publication then refuses loudly. To recover: verify the published files' hashes, remove the stray `.partial`, and restore `0555` without replacing any file. Document this before M1 and M2.
 - **Later manifests.** `write_manifest` accepts only `M0.json` and `b4_no_news.json`. The M1 and M2 tasks must add their names there.
 - **B4 fit file.** M0 holds only the coefficient hash. The fit itself is `data/manifest/b4_no_news.json`, which later tasks need to score B4; it is gitignored and has no other copy.
 - **Interrupted calls.** A call in flight when the machine stopped is not recorded and was sent again on resume, so the provider may have billed a few more calls than are logged.
