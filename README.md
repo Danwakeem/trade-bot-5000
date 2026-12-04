@@ -121,6 +121,19 @@ Data lands under `data/` (gitignored, never commit it; `--data DIR` before the c
 | `stream.py`, `alpaca_data.py`, `download.py`, `store.py` | Alpaca streams and REST, Parquet files |
 | `afterclose.py`, `shadowlog.py` | execution coverage and the decision log |
 
+## Calibration and the freeze manifest (no orders)
+
+`scripts/calibrate` produces `data/manifest/M0.json`, which the shadow recorder requires (edge-test plan §6.2). It uses data from before the evaluation window only and refuses any request time at or after 2026-11-14T00:00:00Z.
+
+```bash
+scripts/calibrate download            # bars, news and quote windows; resumes; several hours
+scripts/calibrate calls               # paid model calls (D-0008 cap; stops above $4)
+scripts/calibrate freeze              # thresholds, the B4-no-news fit, then M0 (written once)
+scripts/calibrate                     # all three; add --data DIR or set TRADEBOT_DATA
+```
+
+Re-running is safe: finished downloads and recorded calls are not repeated, and an existing M0 is never replaced. The operating system enforces that: files in `data/manifest/` are `0444` and the directory `0555`, and only `store.write_manifest` unlocks it, briefly, to add a file. If it finds the directory unlocked it refuses. It prints counts, statuses, spend and hashes only; thresholds, coefficients and call logs stay under `data/` (D-0016). Quotes are not downloaded in full: only the 5 seconds before each decision and label time, which gives the same `q_IEX`.
+
 ## Keys (never committed)
 
 The bot will read its keys from `~/.config/trade-bot-5000/bot.env` (mode 600), outside the repository. Agents create it from sources the founder points to and load it only through `scripts/with-keys`, which refuses anything but the paper endpoint (D-0026). Keys are never printed or committed.

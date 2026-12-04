@@ -17,6 +17,7 @@ M0 must be a regular file, not a link, at exactly `<data>/manifest/M0.json`:
                             "identity": {"model": "...", "provider": "..."} | null,
                             "not_tested": null | "<reason>"}},
         "news_entitlement": "yes" | "no",
+        "pin_rule": PIN_RULE,
         "thresholds": {"<id>|no_news": T, "<id>|news": T, ... all four models, "b3": T},
         "b4_no_news": {"C": 0.001 | 0.01 | 0.1 | 1 | 10, "coefficients_sha256": "<64 hex>",
                        "threshold": T} | {"not_computable": "<reason>"}}}
@@ -53,6 +54,18 @@ _ET = ZoneInfo("America/New_York")
 WINDOW_START_NS = int(datetime(2026, 11, 17, tzinfo=_ET).timestamp()) * 1_000_000_000
 SMOKE_MARKER = "SMOKE"
 EVALUATION_MARKER = "EVALUATION"
+
+# Plan §3.4, verbatim: "The listing, the chosen tag and the rule are written to M0."
+PIN_RULE = (
+    "- **Pinned tag:** the first entry, in list order, whose `tag` equals the model's author "
+    "(`typesafe`, `cloudflare`, `liquid`, `perplexity`). If there is none, the first entry in "
+    "list order.\n"
+    "- **Expected provider:** that entry's `provider_name`."
+)
+# An append-only log is named, never given as a path: `Permit.require_call_log`.
+# The only files that go into <data>/manifest/, and only through `store.write_manifest`.
+MANIFEST_FILES = ("M0.json", "b4_no_news.json")
+_CALL_LOG_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
 
 
 class GateError(Exception):
@@ -172,7 +185,7 @@ def load_m0(data_root: Path) -> M0:
         _need(set(document) == {"manifest", "sha256", "body"}, "unknown or missing fields")
         body = document["body"]
         keys = {"plan_commit", "exec_feed", "probe_lines", "panel", "models",
-                "news_entitlement", "thresholds", "b4_no_news"}  # fmt: skip
+                "news_entitlement", "pin_rule", "thresholds", "b4_no_news"}  # fmt: skip
         _need(isinstance(body, dict) and set(body) == keys, "unknown or missing fields")
         _need(document["manifest"] == "M0", "manifest is not 'M0'")
         _need(document["sha256"] == manifest_hash(body), "hash does not match the body")
@@ -187,6 +200,7 @@ def load_m0(data_root: Path) -> M0:
         _need(outcomes == [feed], "probe_lines do not record this exec_feed")
         _need(body["panel"] == list(PINNED_MODELS), "panel is not the D-0021 panel")
         _need(body["news_entitlement"] in ("yes", "no"), "news_entitlement")
+        _need(body["pin_rule"] == PIN_RULE, "pin_rule is not the rule of plan §3.4")
         _need(set(body["models"]) == set(PINNED_MODELS), "models")
         models = {m: _model_pin(m, body["models"][m]) for m in PINNED_MODELS}
         thresholds = body["thresholds"]
@@ -255,6 +269,9 @@ def open_paths(root: Path, smoke: bool) -> Paths:
             if _inside(directory, real.shadow) or _inside(directory, real.market):
                 raise GateError("the smoke directory resolves into the evaluation data")
     for directory in (paths.shadow, paths.market):
+        manifest = paths.base / "manifest"
+        if _inside(directory, manifest) or _inside(directory / SMOKE_MARKER, manifest):
+            raise GateError(f"{directory} resolves into the manifest directory")
         directory.mkdir(parents=True, exist_ok=True)
         if (directory / other).exists():
             raise GateError(f"{directory} belongs to {other.lower()} runs")
@@ -263,6 +280,23 @@ def open_paths(root: Path, smoke: bool) -> Paths:
         # A symlink or hard link could point one kind of run at the other's log.
         raise GateError("the decision log is a link; refusing to open it")
     return paths
+
+
+def _refuse_links_and_manifest(path: Path, base: Path) -> None:
+    """Walk from `base` to `path`: no component may be a symlink, and the real path of
+    none may be the manifest directory or under it (ignoring case, as macOS does)."""
+    full, root = Path(path).absolute(), Path(base).absolute()
+    if full.parts[: len(root.parts)] != root.parts or ".." in full.parts[len(root.parts) :]:
+        raise GateError(f"refusing to write outside {base}")
+    manifest = [p.casefold() for p in Path(os.path.realpath(root / "manifest")).parts]
+    current = root
+    for part in ("", *full.parts[len(root.parts) :]):
+        current = current / part
+        if os.path.islink(current):
+            raise GateError("refusing to write through a symbolic link")
+        real = [p.casefold() for p in Path(os.path.realpath(current)).parts]
+        if real[: len(manifest)] == manifest:
+            raise GateError("only the manifest writer may write under the manifest directory")
 
 
 _ISSUED = object()
@@ -315,10 +349,33 @@ class Permit:
         base = self.paths.base
         if not _inside(Path(path), base):
             raise GateError(f"refusing to write outside {base}")
+        _refuse_links_and_manifest(Path(path), base)
         if self.smoke:
             real = Paths(self.paths.root, False)
             if _inside(Path(path), real.shadow) or _inside(Path(path), real.market):
                 raise GateError("smoke output resolves into the evaluation data")
+
+    def require_manifest_file(self, name: str) -> Path:
+        """For `store.write_manifest` alone, which only ever creates: never replaces."""
+        if self.smoke or name not in MANIFEST_FILES:
+            raise GateError("not a manifest file")
+        base = self.paths.base
+        folder = base / "manifest"
+        if base.is_symlink() or folder.is_symlink() or (folder / name).is_symlink():
+            raise GateError("the manifest is reached through a link")
+        return folder / name
+
+    def require_call_log(self, name: str) -> Path:
+        """The only place an append-only log may be opened: `<base>/calib/calls/<name>.jsonl`,
+        reached through no link. So it is never the manifest or anything dated."""
+        if not isinstance(name, str) or not _CALL_LOG_NAME.fullmatch(name):
+            raise GateError("not a call log name")
+        base = self.paths.base
+        path = base / "calib" / "calls" / f"{name}.jsonl"
+        if any(p.is_symlink() for p in (base, base / "calib", path.parent, path)):
+            raise GateError("the call log is reached through a link")
+        self.require_path(path)
+        return path
 
 
 def authorize(data_root: Path, smoke: bool) -> Permit:

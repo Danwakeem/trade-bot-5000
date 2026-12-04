@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# The one entry point for calibration, the B4-no-news fit and manifest M0 (T-0006).
+# Pre-window data only. NO ORDERS are ever placed. Re-run to resume.
+# Runs through scripts/with-keys (paper only, D-0026) and, where caffeinate exists,
+# keeps the Mac awake until the command ends.
+#
+#   scripts/calibrate                 download, call the models, fit, write M0
+#   scripts/calibrate download        data only
+#   scripts/calibrate calls           data must exist; model calls only
+#   scripts/calibrate freeze          fit and write M0 from what is stored
+#   scripts/calibrate ... --data DIR  data directory (default: TRADEBOT_DATA or ./data)
+set -euo pipefail
+
+if [ "${1-}" = -h ] || [ "${1-}" = --help ]; then
+  sed -n '2,11s/^# \{0,1\}//p' "$0"
+  exit 0
+fi
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+awake=()
+# -i no idle sleep, -m no disk sleep, -s no system sleep on AC power
+if command -v caffeinate >/dev/null 2>&1; then
+  awake=(caffeinate -i -m -s)
+fi
+
+exec "$repo/scripts/with-keys" ${awake[@]+"${awake[@]}"} \
+  uv run --project "$repo" --locked python -m tradebot.calibrate "$@"

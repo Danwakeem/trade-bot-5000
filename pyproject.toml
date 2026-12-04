@@ -9,6 +9,7 @@ dependencies = [
     "duckdb>=2.0",
     "numpy>=2",
     "pandas>=2",
+    "scikit-learn==1.7.2",  # B4 (edge-test plan §5.5)
     "websockets>=14",
 ]
 

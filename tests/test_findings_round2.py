@@ -59,7 +59,8 @@ KAPPA, SIGMA = SESSION.kappa(BAR), SESSION.sigma(BAR)
 WRITERS = {"store.py", "shadowlog.py", "gate.py"}  # each asks a Permit
 HARNESS = {"market.py", "declog.py", "cli.py"}  # T-0002's synthetic replay, not shadow mode
 WRITE_CALLS = {"write_text", "write_bytes", "to_parquet", "to_csv", "mkdir", "makedirs",
-               "touch", "unlink", "rmtree", "rename", "symlink", "link", "hardlink_to",
+               "touch", "unlink", "rmtree", "rename", "symlink", "link", "hardlink_to", "truncate",
+               "ftruncate", "mkstemp", "chmod", "fchmod",
                "symlink_to", "copyfile", "move"}  # fmt: skip
 
 
@@ -130,6 +131,9 @@ def test_no_shadow_module_reaches_the_harness_writers():
         "p.mkdir()",
         "p.touch()",
         "p.unlink()",
+        "os.truncate(p, 0)",
+        "os.ftruncate(fd, 0)",
+        "handle.truncate()",
         "shutil.rmtree(p)",
     ],  # fmt: skip
 )
@@ -141,9 +145,45 @@ def test_store_writers_take_a_permit_first():
     tree = ast.parse((SRC / "store.py").read_text())
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     writing = {n for n, f in functions.items() if set(writes(ast.unparse(f))) - {"duckdb.connect"}}
-    assert writing == {"write_table", "write_once", "write_json", "discard"}
+    assert writing == {
+        "write_table", "_create", "write_json", "append_line", "read_lines", "discard",
+        "write_manifest"
+    }  # fmt: skip
+    writing |= {"write_once"}  # writes through `_create`
     for name in writing:
         assert functions[name].args.args[0].arg == "permit", name
+
+
+def _calls(node) -> set[str]:
+    return {
+        getattr(n.func, "attr", getattr(n.func, "id", ""))
+        for n in ast.walk(node)
+        if isinstance(n, ast.Call)
+    }
+
+
+def _callers(name: str) -> set[tuple[str, str]]:
+    return {
+        (path.name, node.name)
+        for path in SRC.glob("*.py")
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.FunctionDef) and name in _calls(node)
+    }
+
+
+def test_nothing_but_the_manifest_writer_can_reach_the_manifest():
+    tree = ast.parse((SRC / "store.py").read_text())
+    functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    # Every writer asks the gate; `require_path` and `require_call_log` refuse the manifest.
+    checks = {"require_path", "require_call_log", "require_manifest_file"}
+    for name, node in functions.items():
+        if set(writes(ast.unparse(node))) - {"duckdb.connect"} and name != "_create":
+            assert _calls(node) & checks, name
+    assert "require_path" in _calls(functions["write_once"])
+    assert "require_manifest_file" in _calls(functions["write_manifest"])
+    assert _callers("_create") == {("store.py", "write_once"), ("store.py", "write_manifest")}
+    assert _callers("require_manifest_file") == {("store.py", "write_manifest")}
+    assert _callers("write_manifest") == {("calibrate.py", "_write_manifest")}
 
 
 STATEMENTS = [
