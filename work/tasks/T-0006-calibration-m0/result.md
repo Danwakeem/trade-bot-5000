@@ -52,7 +52,7 @@ Every other response was an identity match; there were no mismatches and no inva
    - `calibdata.PreWindowData` refuses any Alpaca request naming an instant at or after 2026-11-14T00:00:00Z, separately from the gate, and every loader refuses a date after 2026-11-13.
    - Tests: `test_no_request_is_dated_after_the_last_calibration_session`, `test_later_dates_are_refused_everywhere`, `test_no_request_can_name_an_instant_at_or_after_the_cutoff`.
    - On the real data, the latest `date=` partition under `data/` was 2026-11-13.
-5. **Spend:** `/api/v1/key` was checked before each batch of 1,000 calls per model, the projection re-run at the same points, and it never exceeded $1.32.
+5. **Spend:** `/api/v1/key` was checked at each model's start and after every 1,000 of its calls, with the projection re-run at the same points. No check reached the $4 stop (which would have halted the run). The projections logged while calls ran were $1.16 to $1.32; before any call, the estimate from assumed tokens is higher.
 6. **Lint:** `scripts/work-check lint` passes.
 
 **Thresholds and B4 (§5.5, §6.1)** use `strategies.choose_threshold` (exact rationals) and `Momentum`. Tests cover the plan's fixture 30, degenerate and failed cases, an independent rational implementation, the block folds against an independent implementation, ties in `C`, and the half-hour bins.
