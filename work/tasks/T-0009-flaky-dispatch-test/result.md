@@ -49,7 +49,7 @@ $ uv run --locked --with pytest-repeat pytest -q -p no:cacheprovider tests/test_
     -k "delays_no_dispatch or case_on_the_real_clock" --count 200 -rs
 ........................................                                 [100%]
 ```
-(all dots, no F or s; 6 min 50 s wall time. `-q` printed no count line in the captured tail.)
+(400 dots, 5 lines of 72 and one of 40, no F or s; 6 min 50 s wall time. The repository's `-q` plus this one suppresses the count line.)
 
 Deliberate regressions, each applied to `src/` alone and then reverted:
 
@@ -105,8 +105,8 @@ none
   skip, so **a repeated REAL-CLOCK DISPATCH OVERRUN warning needs a look**.
 - The measurement does not cover: real TLS and network writes, the real stream thread (a
   stand-in parses frames at about 2,000/s), a garbage-collection pause in a process that has
-  recorded for hours (each measured bar had a small, fresh heap apart from
-  that bar's own setup), or macOS sleep and power throttling. Shadow sessions record `unsent_late` per call,
+  recorded for hours (each measured bar ran on a young process with a small heap),
+  or macOS sleep and power throttling. Shadow sessions record `unsent_late` per call,
   so the first sessions measure the real thing; check that count after Monday 2026-12-07.
 - Other real-time budgets remain in this test file (for example
   `test_classifying_any_reply_is_cheap`, under 10 ms). They were not part of this task.
