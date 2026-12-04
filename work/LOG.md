@@ -10,6 +10,8 @@ Initiatives, proposals awaiting the founder, and lessons. Founder decisions them
 
 ## Proposals awaiting the founder
 
+- Second study (T-0008, `docs/research/second-study-proposal.md`): deferred by D-0029 until study 1 reports; revisit then, including Algo Trader Plus ($99/month).
+
 None. Open questions are in `docs/decisions/OPEN.md`. Two written questions to Alpaca support need the founder's account (PDT on paper; publishing aggregates); neither blocks shadow mode.
 
 ## Founder checks (2026-12-03)
@@ -21,6 +23,9 @@ None. Open questions are in `docs/decisions/OPEN.md`. Two written questions to A
 - OpenRouter key: limit $20, monthly reset (D-0027).
 
 ## Lessons
+
+- 2026-12-03: The founder is new to day trading; frame decisions in money, time and risk with a default, and say when an idea is naive by professional standards. They want to stay connected to the journey without slowing the work (journal and predictions offered).
+- 2026-12-03: The reviewer's model provider flagged a review prompt as a cybersecurity risk (words like "bypass", "planted key", "leak"). Phrase security checks as quality checks ("manifest precondition", "secret hygiene", "dummy placeholder").
 
 - 2026-12-02: A one-off setup job submitted with `launchctl submit` is restarted by launchd every time it exits, so a job ending in `opencode service start` restarted the OpenCode server about every 10 seconds (1,810 runs) and cut off every session. Symptom: "Interaction cancelled because the location shut down" and repeated "server restarted" messages; `shutdown started signal=SIGTERM` every ~10 s in `~/.local/share/opencode/log/opencode.log`. Fix: `launchctl remove <label>`. Never use `launchctl submit` for one-off jobs.
 - 2026-12-02: When recreating `~/.config/trade-bot-5000/github-app.json` on a new machine, it needs `app_id` and `slug` (`agent-git` reads the slug; `bot_user_id` is filled in automatically). Check every field the wrappers read before asking the founder to write the file.

@@ -39,3 +39,4 @@ Facts in these files were checked on the date shown. Re-verify them before relyi
 | [D-0026](D-0026-agents-do-the-work.md) | Agents do the work, including work that needs keys (through `scripts/with-keys`); the founder only decides |
 | [D-0027](D-0027-openrouter-cap-20.md) | OpenRouter cap raised to $20 per month (amends D-0008) |
 | [D-0028](D-0028-unattended-monitoring.md) | Unattended shadow sessions: no third-party alerts, a scheduled check after each close |
+| [D-0029](D-0029-second-study-deferred.md) | Second study deferred until study 1 reports; no overlap; proposal defaults accepted |
