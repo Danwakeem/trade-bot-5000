@@ -1,7 +1,7 @@
 ---
 id: T-0010
 title: Test that a headline judgment usable before τ reaches that bar's snapshot
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: worker
 reviewer: reviewer

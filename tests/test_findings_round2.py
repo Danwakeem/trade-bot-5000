@@ -1058,8 +1058,8 @@ def session_with_kappa_at(kappa):
 
 
 def headline_before_bar_30(root, session):
-    """Bar 30 of AAPL and MSFT, and a headline reply that is expensive to classify exactly
-    and feeds that bar's snapshot."""
+    """Bar 30 of AAPL and MSFT, and a queued headline whose reply is expensive to classify
+    exactly. Replies published after tau cannot feed that bar's features (plan §2.2)."""
     world = World(root, symbols=("AAPL", "MSFT"), session=session)
     runner = world.runner
     runner.on_news_connection(True, session.news_connect)
@@ -1092,8 +1092,9 @@ def publish_reply(dispatcher, runner, inbox, clock, job, body):
 def test_an_expensive_headline_reply_before_kappa_delays_no_dispatch(
     tmp_path, classifier, monkeypatch
 ):
-    """The reviewer's case. The reply arrives just before kappa and feeds the snapshot, so
-    it is classified first; every model must still be sent by kappa+100.
+    """The reviewer's case. The reply arrives just before kappa, so step 1 classifies it
+    before the snapshot; every model must still be sent by kappa+100. It arrives after tau,
+    so it cannot feed this bar's news features (see test_news_cutoff).
 
     Time here is simulated, so the machine's speed does not matter. It passes only while
     the loop waits for input and when the loop or a dispatch worker sleeps."""
