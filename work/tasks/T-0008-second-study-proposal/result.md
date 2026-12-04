@@ -5,29 +5,31 @@ author: architect
 
 ## Summary
 
-The proposal is in `docs/research/second-study-proposal.md`. It is decision-ready and was measured on pre-window data only.
+The proposal is in `docs/research/second-study-proposal.md`, now at revision 2 after the failed review of PR #16. It is decision-ready and was measured on pre-window data only.
 
-**Findings:**
+**Findings (labels as in the proposal):**
 
-- **The free plan is inadequate for mid-caps.** An IEX bar exists for only 51–72% of decision minutes, and a fresh IEX quote for 55–71% (study 1's names: 99.7% and 98.8%). Median IEX spreads are 22–33 bps, against 10–11 bps on SIP.
-- **Mid-caps cost about 9 times more to trade.** The mean SIP spread is 16–18 bps, against 2.0 bps for study 1's names.
-- **Mid-caps have less Alpaca news.** The most-covered liquid mid-caps get 0.83 headlines per symbol per day; study 1's names get 2.24.
-- **Even SIP quotes on mid-caps are ≤ 5 s old at only 74–87% of bar closes**, so study 1's freshness and sample-day rules must change for study 2.
+- **The free plan is inadequate for mid-caps [measured].** An IEX bar exists for only 51–72% of decision minutes, and a fresh IEX quote for 55–71% (study 1's names: about 99%).
+- **Mid-caps cost about 7 times more to trade [measured spreads; sourced fee rates].** Cost per trade is about 16.6–17.8 bps (mean SIP spread plus 0.25 bps fees), against about 2.2 bps for study 1's names.
+- **Index-wide news volume [measured].** All 387 eligible names give **2,908 news bars per session**, from 136 article–symbol pairs per session. The central case is about 19.3 trades/day.
+- **Detectable edge [assumed dispersion].** One paired comparison over 20 days can detect about **10.7 bps per trade one-sided, or 16.4 bps at Holm's cutoff**; the range is 7–31 bps across the low case and the 40–80 bps SD assumptions. It is not a pass threshold.
+- **OpenRouter.** Study 2 costs **$0.491/session**, or **$10.31/month**, including headlines and the feed ablation. Combined with study 1: December $15.0, January $17.55; with a Haiku arm, $25.9.
+- **Break-even for Algo Trader Plus [arithmetic].** About **1.24 bps per trade**, model cost included. The feed ablation can only detect differences of at least 18.6 bps, so the study cannot show that the $99 paid for itself.
 
-**Recommendation: Option B (paid).** It is news-triggered across the whole S&P MidCap 400 and uses SIP data, which needs Algo Trader Plus at $99/month. News comes by REST polling, so study 2 never touches study 1's stream connections. A feed-ablation comparison on the same cases shows whether the $99 mattered: break-even is 1.5 bps per trade.
+**Recommendation: Option B (paid).** It is news-triggered across the whole S&P MidCap 400 and needs Algo Trader Plus at $99/month. Study 1 gets explicit priority gates on Alpaca rate limits, streams, OpenRouter credit and capacity, and Mac compute (§6).
 
 **Alternatives:**
 
-- A (free): 15 liquid mid-caps, every bar, IEX features. Degraded.
-- C (free): earnings and news events on 15 names. Too few trades.
+- A (free): every bar on U1. Degraded.
+- C (free): earnings-day news bars. Too few trades.
 
-**Paid news, sentiment and cloud hosting are assessed and not recommended at one decision per minute.** A fifth model (Claude Haiku 5.5) is assessed as optional.
+**Paid news, sentiment and hosting:** not now. Each comes with a free check to run first.
 
 **Confidence:**
 
-- High for the measured coverage and spread numbers: 5 sessions and 60 sampled bar closes per symbol.
-- Medium for the index-wide news-bar estimate (about 2,350 a session; an extrapolation).
-- Low for the per-trade volatility assumptions (40 and 60 bps) that drive the detectable edge.
+- High for the coverage, spread and news counts (measured).
+- Medium for using Nov 2–13 news volume as a January forecast; it is bracketed at half.
+- Low for the per-trade SD assumptions that drive the detectable edge.
 
 ## Acceptance criteria
 
@@ -38,13 +40,14 @@ The proposal is in `docs/research/second-study-proposal.md`. It is decision-read
    - SIP daily bars, 2026-08-03 to 2026-10-30, 400 symbols: `t`, `v`, `vw` only, for the price band and dollar-volume rank;
    - Alpaca news: 2026-10-01 to 10-31 (400 symbols) and 2026-11-02 to 11-13 (candidates plus study 1's ten): `id`, `symbols`, `updated_at` only, no headline text;
    - IEX 1-minute bars, 2026-11-09 to 11-13: `t` only (presence);
-   - IEX and SIP quotes in `[τ − 5 s, τ]` at 12 bar closes per day on the same 5 sessions: `t`, `bp`, `ap`, reduced in memory to spread bps, age and a fresh flag.
+   - IEX and SIP quotes in `[τ − 5 s, τ]` at 12 bar closes per day on the same 5 sessions: `t`, `bp`, `ap`, reduced in memory to spread bps, age and a fresh flag;
+   - revision 2: SIP daily bars again (eligibility, `t`, `v`, `vw`) and Alpaca news for the 387 eligible names, 2026-11-02T05:00Z to 11-14T05:00Z (`id`, `symbols`, `updated_at`), 33 calls, all HTTP 200.
 
-   No open, high, low or close values were read, and no return, P&L or price was computed or printed. Selection used only volume, the price band and headline counts. I confirm this.
+   No open, high, low or close values were read, and no return or P&L was computed. No raw price was inspected by the author; the code used VWAP and bid/ask values only to compute the price band, dollar volume and spreads. Selection used only volume, the price band and headline counts. I confirm this.
 4. **Nothing data-derived beyond counts and summary statistics committed.** `experiments/T-0008/summary.json` holds symbol lists, headline counts and aggregate statistics only. Scratch data under `$TMPDIR/trade-bot-5000/T-0008/` was deleted after the run.
 5. **`scripts/work-check lint` and `scripts/ci-local` pass.** Both pass; output in the PR.
 
-**Rate limits.** The run made 200 Alpaca calls (plus 79 in a first run that stopped on a parsing bug) at no more than 14 calls/min, while study 1's download was running. There were no 429s. Study 1's data, code and plan were not touched.
+**Rate limits.** The runs made 200 Alpaca calls, 79 in a first run that stopped on a parsing bug, and 33 in revision 2's `index-news` run, at no more than 14 calls/min, while study 1's download was running. There were no 429s. Study 1's data, code and plan were not touched.
 
 ## How to verify
 
@@ -62,16 +65,18 @@ None required to merge. Decisions are in proposal §7, with defaults:
 1. Run study 2: **yes, Option B**, shadow from 2027-01-04 at the earliest.
 2. Buy Algo Trader Plus ($99/month): **yes, only with B**.
 3. Universe rule (S&P 400 as of revision 1385144038, plus the eligibility filter) in place of a fixed list: **approve**.
-4. Separate OpenRouter key for study 2: **yes, $15/month cap**. Study 1's key stays at $20.
-5. Fifth model (Claude Haiku 5.5): **no** by default (+$7.4/month if yes).
-6. Paid news or sentiment: **no**.
-7. Cloud hosting for latency: **no**.
-8. Study 2 freshness rule (60 s in-force SIP quote plus halt check): **approve**.
+4. Separate OpenRouter key for study 2: **yes, $15/month cap**. Study 1's key stays at $20. This approves combined spend of up to $35/month, against about $15–18 expected.
+5. Fifth model (Claude Haiku 5.5): **no** by default. If yes, raise study 2's cap to $25 (+$8.34 in January).
+6. Paid news or sentiment: **no, not yet**. Check the source mix and delivery age first.
+7. Cloud hosting for latency: **no, not yet**. Check study 1's latency telemetry first.
+8. Freshness rule: **approve** choosing it in calibration from 5/15/30/60 s, starting from 60 s plus a halt check.
+9. Study-1-priority gates (proposal §6): **approve**, as a condition of starting study 2.
 
 ## Limitations and follow-ups
 
 - Quotes were sampled at 60 bar closes per symbol, not all 349. Quote ages beyond 5 s were not measured.
-- The index-wide news-bar count is extrapolated from the October totals and the per-headline ratios of U1 and U2.
+- The index-wide news-bar count is measured on Nov 2–13, the tail of the Q3 earnings season. Live news bars also need judged headlines, so January may be lower; it is bracketed at half.
+- The joint bar-and-quote availability, ages beyond 5 s and the IEX-vs-SIP ask order were not measured.
 - Spreads around news were not measured separately; they are probably wider.
 - Before study 2's plan, run a key-only capability probe for real-time REST latest bars and quotes (Basic) and for REST news delay.
 

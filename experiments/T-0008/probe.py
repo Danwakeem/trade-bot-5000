@@ -116,7 +116,93 @@ def log(msg):
     print(f"[{dt.datetime.now(dt.timezone.utc):%H:%M:%S}] calls={calls} {msg}", flush=True)
 
 
+def eligible_by_dv(universe):
+    """Eligibility filter and dollar-volume order (selection period daily bars)."""
+    dv: dict[str, list] = {s: [] for s in universe}
+    px: dict[str, list] = {s: [] for s in universe}
+    sessions = set()
+    for chunk in (universe[i:i + 100] for i in range(0, len(universe), 100)):
+        for bars in paged("/v2/stocks/bars", {
+            "symbols": ",".join(chunk), "timeframe": "1Day", "start": SEL_BARS[0],
+            "end": SEL_BARS[1], "feed": "sip", "adjustment": "raw", "limit": 10000,
+        }, "bars"):
+            for sym, rows in bars.items():
+                for b in rows:
+                    sessions.add(b["t"][:10])
+                    dv[sym].append(b["v"] * b["vw"])
+                    px[sym].append(b["vw"])
+    elig = [s for s in universe if len(dv[s]) >= 0.8 * len(sessions)
+            and 10 <= statistics.median(px[s]) <= 500]
+    if not elig:
+        raise SystemExit("eligibility rule produced an empty set")
+    med = {s: statistics.median(dv[s]) for s in elig}
+    return sorted(elig, key=lambda s: (-med[s], s))
+
+
+def index_news(universe, out_dir):
+    """Index-wide news-bar count on one basis: (article, symbol) pairs.
+
+    Every eligible symbol, full ET calendar days 2026-11-02..2026-11-13
+    (05:00Z..05:00Z, EST). One article tagged with k eligible symbols gives k pairs,
+    and each pair can make news bars for its own symbol. Same clock as plan v1.2:
+    arrival = updated_at + 120 s; news bar = eligible tau (bars 30..378) with an
+    arrival in [max(tau - 60 min, 08:55), tau).
+    """
+    elig = eligible_by_dv(universe)
+    eset = set(elig)
+    pairs: dict[str, list] = {s: [] for s in elig}
+    seen, n_art, tags = set(), 0, []
+    for chunk in (elig[i:i + 100] for i in range(0, len(elig), 100)):
+        for arts in paged("/v1beta1/news", {
+            "symbols": ",".join(chunk), "start": "2026-11-02T05:00:00Z",
+            "end": "2026-11-14T05:00:00Z", "limit": 50, "sort": "asc",
+        }, "news"):
+            for a in arts:
+                if a["id"] in seen:  # global de-duplication across chunks
+                    continue
+                seen.add(a["id"])
+                n_art += 1
+                syms = sorted(set(a.get("symbols") or []) & eset)
+                tags.append(len(syms))
+                arr = ts(a["updated_at"]) + dt.timedelta(seconds=120)
+                for s in syms:
+                    pairs[s].append(arr)
+    days = [dt.date(2026, 11, d) for d in range(2, 14) if dt.date(2026, 11, d).weekday() < 5]
+    nb_total, pair_total, pair_hours, sym_nb = 0, 0, 0, []
+    for s in elig:
+        nb_s = 0
+        for day in days:
+            mins = sorted(et_minutes(a) for a in pairs[s]
+                          if (a + dt.timedelta(hours=UTC_OFFSET_H)).date() == day)
+            pair_total += len(mins)
+            pair_hours += sum(1 for m in mins if 8 * 60 + 55 <= m < 16 * 60)
+            for i in range(30, 379):
+                tau = 9 * 60 + 30 + i + 1
+                if any(max(tau - 60, 8 * 60 + 55) <= m < tau for m in mins):
+                    nb_s += 1
+        sym_nb.append(nb_s / len(days))
+        nb_total += nb_s
+    res = {
+        "eligible_symbols": len(elig), "sessions": len(days),
+        "articles_unique": n_art,
+        "article_symbol_pairs_per_session": rnd(pair_total / len(days), 1),
+        "pairs_arriving_0855_1600_ET_per_session": rnd(pair_hours / len(days), 1),
+        "eligible_tags_per_article_mean": rnd(statistics.mean(tags), 3),
+        "articles_with_2plus_eligible_tags": sum(1 for k in tags if k >= 2),
+        "news_bars_per_session_total": rnd(nb_total / len(days), 1),
+        "news_bars_per_pair_in_hours": rnd(nb_total / pair_hours if pair_hours else None, 2),
+        "symbols_with_zero_news_bars": sum(1 for x in sym_nb if x == 0),
+        "news_bars_per_symbol_session_p50_p90_max": [rnd(q(sym_nb, .5), 1), rnd(q(sym_nb, .9), 1), rnd(max(sym_nb), 1)],
+        "calls": calls, "http_status_counts": status_counts,
+    }
+    json.dump(res, open(os.path.join(out_dir, "index_news.json"), "w"), indent=1)
+    log("index news done")
+
+
 def main():
+    if sys.argv[1] == "index-news":
+        universe = [s.strip() for s in open(sys.argv[2]) if s.strip()]
+        return index_news(universe, sys.argv[3])
     universe = [s.strip() for s in open(sys.argv[1]) if s.strip()]
     out_dir = sys.argv[2]
     out: dict = {"universe_size": len(universe)}
@@ -174,6 +260,8 @@ def main():
     top_half = set(by_dv[: len(by_dv) // 2])
     u2_pool = [s for s in elig if s in top_half]
     u2 = sorted(u2_pool, key=lambda s: (-oct_counts[s], -med_dv[s], s))[:N_PICK]
+    if not u1 or not u2:
+        raise SystemExit("a selection rule produced an empty group")
     oct_all = [oct_counts[s] for s in elig]
     out["october_headlines_eligible"] = {
         "n": len(oct_all), "zero": sum(1 for c in oct_all if c == 0),
