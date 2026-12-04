@@ -6,7 +6,7 @@ Initiatives, proposals awaiting the founder, and lessons. Founder decisions them
 
 | ID | Initiative | Status | Notes |
 | --- | --- | --- | --- |
-| INIT-001 | Find out whether decision models have any edge on recorded data | In progress | D-0001, D-0017, D-0018, D-0025. No paper orders until a model passes. Done: T-0001 (plan pre-registered 2026-12-03, six review rounds), T-0002 (offline harness, four rounds). In progress: T-0003 (simulator), T-0004 (shadow recorder, critical path for 2026-12-07). In progress: T-0005 (plan v1.1 clarifications). Next: T-0006 (calibration and M0). |
+| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.2 pre-registered; M0 frozen 2026-12-04 (calibration $1.16). Shadow sessions from 2026-12-04; earliest qualifying run about 2027-01-05, deadline session 60. T-0010 in progress. Study 2 deferred (D-0029). |
 
 ## Proposals awaiting the founder
 
@@ -23,6 +23,8 @@ None. Open questions are in `docs/decisions/OPEN.md`. Two written questions to A
 - OpenRouter key: limit $20, monthly reset (D-0027).
 
 ## Lessons
+
+- 2026-12-04: Review rounds on file-integrity work converged only when protection moved to the OS (atomic link publish, read-only directory). Prefer OS-enforced invariants to Python checks for anything that must never change.
 
 - 2026-12-03: The founder is new to day trading; frame decisions in money, time and risk with a default, and say when an idea is naive by professional standards. They want to stay connected to the journey without slowing the work (journal and predictions offered).
 - 2026-12-03: The reviewer's model provider flagged a review prompt as a cybersecurity risk (words like "bypass", "planted key", "leak"). Phrase security checks as quality checks ("manifest precondition", "secret hygiene", "dummy placeholder").
