@@ -17,7 +17,8 @@ Each claim below is labelled **[measured]** (by this task's probe, on the stated
   - Across all 387 eligible S&P 400 names there are **2,908 news bars per session**: 136 article–symbol pairs per session, measured directly on 2026-11-02 to 11-13.
 - **Recommendation: Option B (paid).** It runs a news-triggered study across the S&P MidCap 400, deciding only in the 60 minutes after a headline, on real-time SIP data.
   - It needs Alpaca Algo Trader Plus at $99/month and about $10.3/month of OpenRouter calls.
-  - Study 2 uses shared resources only in fixed windows study 1 does not use, and under hard budgets sized against study 1's peak use (§6).
+  - Study 2's Alpaca use is confined to windows and budgets that cannot collide with study 1.
+  - For model calls, study 2 has a hard cap of 16 in flight, a canary before overlap and a watchdog. That is detection, not prevention, and the residual risk is a founder decision (§6).
 - **What the test can detect.** One paired comparison over 20 sample days can detect a mean edge of about **11–16 bps per trade** (range 7–22 bps under other assumptions; §3.2) [assumed dispersion]. Smaller edges, including any edge near the 1.2 bps it would take for the data subscription to pay for itself, are below what the study can show.
 - **An edge is still unlikely.** If there is one within this project's reach, news windows in less-covered stocks are the most plausible place for it [assumption, not evidence].
 
@@ -307,7 +308,7 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 | Decisions | B: only on news bars (`news_any_60m ≥ 1`, judged headlines). Both variants are called on every news bar. "With vs without news" stays the D-0018 comparison. |
 | Features | From SIP bars and quotes (B) or IEX (A). B4 drops its symbol one-hots (387 would be needed). |
 | Freshness | Candidate: in-force SIP quote ≤ 60 s plus a fail-closed halt check. Chosen in calibration from 5/15/30/60 s, with execution-quote freshness specified separately (§2.3). |
-| Decision clock | Study 2's snapshot `κ₂ = τ + 1.7 s`, dispatch by `κ₂ + 100 ms`, submission `σ₂ = τ + 2.8 s`. This is shifted after study 1's window so the two never call models at the same time (§6). Orders are therefore submitted 1.3 s later than in study 1. |
+| Decision clock | Study 2's snapshot is at `κ₂ = τ + 1.7 s`. Price calls are dispatched in `[τ + 1.7 s, τ + 11.7 s]` under a 16-call cap, with at most 13 cases per bar. Each case is submitted 1,000 ms after its last call is sent, at most `τ + 12.7 s` (§6.2). This keeps study 2's calls out of study 1's dispatch window; it does not guarantee upstream separation. Orders go in about 1–11 s later than in study 1. |
 | Threshold `q` | 0.01, as in study 1. |
 | Window start | The first session after study 2's plan is merged and its M0 is written. Never earlier than the newest model's `created`. |
 | Sample and deadline | At least 300 qualifying trades and 20 sample days. Deadline: 60 sessions from the window start. Central case: 300 trades in about 16 sessions, so the 20-day minimum binds. Low case: about 32 sessions. |
@@ -319,7 +320,10 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 
 ## 6. Running alongside study 1: study 1 has priority
 
-**Principle:** study 2 uses each shared resource only **inside windows that study 1 cannot use** and **under hard budgets sized against study 1's peak**. So contention is prevented by construction, not detected afterwards. The reactive stops below are a second line only.
+**Principle:** these are **requirements for study 2's pre-registered plan**; this document only proposes them.
+
+- **Alpaca:** contention is **prevented** by fixed windows and hard budgets.
+- **OpenRouter:** contention is **not** fully preventable from our side. A client timeout does not guarantee that upstream capacity is released, and study 1's headline calls run all session. For model calls, study 2 gets a hard concurrency cap, a pre-overlap canary and a watchdog: that is **detection and limitation, not prevention**. The residual risk is a founder tradeoff (§6.5).
 
 - A session study 2 skips or abandons is excluded from study 2's sample and still counts toward its deadline.
 - Study 2 never writes to study 1's data, manifests or processes.
@@ -338,10 +342,11 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 
 | Resource | Study 2's rule (fixed in its plan) | Worst-case arithmetic |
 | --- | --- | --- |
-| **OpenRouter, price calls** | Study 2's own clock: snapshot `κ₂ = τ + 1.7 s`, all calls dispatched by `κ₂ + 100 ms`, 1,000 ms timeout, so all closed by `τ + 2.8 s`; submission `σ₂ = τ + 2.8 s`. **At most 20 cases per bar** (beyond that, cases are dropped in a fixed hash order of the symbol, outcome-free); at most 12 calls per case (8, plus 4 ablation calls on ablation cases; 15 with a fifth model), so **at most 240 (300) in flight**. | Study 1's price calls are all closed by `τ + 1.6 s`, and study 2's open at `τ + 1.7 s`. **Overlap = 0 calls**, with a 100 ms gap. During study 2's burst, study 1 has at most its 4 headline calls in flight. The measured average is 8.3 news-bar cases per bar (`2,908 / 349`); the per-bar maximum was not measured, so calibration will report how many cases the 20-case cap drops. |
-| **OpenRouter, headline calls** | Dispatched only in `[τ + 2.9 s, τ + 58.4 s]` of each minute, at most 4 in flight (one per model; 5 with a fifth arm). A pair waiting at `τ + 58.4 s` waits for `τ + 62.9 s`. | 1,000 ms timeout, so every study 2 call is closed by `τ + 59.4 s`, before study 1's next window opens at `τ + 60.5 s`. **In study 1's window `[τ + 0.5, τ + 1.6]`, study 2 has 0 calls in flight.** Outside it, at most 4 + 4 (5) headline calls plus study 2's own burst. |
+| **OpenRouter, all model calls (price, ablation, headline)** | **Hard cap: at most 16 study 2 calls in flight at any instant**, through one shared semaphore across all models and kinds. Price and ablation calls are **dispatched only in `[τ + 1.7 s, τ + 11.7 s]`**, after study 1's dispatch deadline (`τ + 0.6 s`) and its 1,000 ms timeout. Study 2's snapshot is taken at `τ + 1.7 s`. Each case's submission is 1,000 ms after its last call is sent, at most `τ + 12.7 s`. **At most 13 cases per bar** (fixed hash order of the symbol, outcome-free), because 16 slots × 10 s ÷ 1 s per call = 160 call-slots, and `160 / 12` calls per ablation case = 13. Headline calls are dispatched only in `[τ + 12.8 s, τ + 58.4 s]`. | Study 2 adds **at most 16** in-flight calls at any instant, against study 1's peak of 84 (80 price plus 4 headline). Its price calls never start before `τ + 1.7 s`, after study 1's own calls have timed out. **That does not prove separation:** upstream requests may outlive client timeouts, and study 1's headline calls overlap study 2's whole window. The measured average is 8.3 news-bar cases per bar (`2,908 / 349`); the per-bar maximum was not measured, so calibration reports the share dropped by the 13-case cap, and the plan re-sizes the trade forecast from it. |
+| **OpenRouter capacity and rate limits** | Per account and per key, for the Decisions API and the pinned endpoints: **unverified**. [OpenRouter limits](https://openrouter.ai/docs/api/reference/limits) (checked by the reviewer 2026-12-04) describes credit limits, rate limits and capacity that extra keys do not increase; the values that apply to this account and these models are not published there. | Unknown, so the canary (§6.3) and the watchdog (§6.4) are required. |
 | **OpenRouter credit** | Separate key and cap ($15, or $25 with the fifth arm). Before each session: account balance ≥ study 1's projected spend for the rest of the month + study 2's session estimate + $5, or skip the session. | Study 2's monthly draw is capped by its key, and the pre-session check reserves study 1's projected spend before study 2 spends anything that day. |
-| **Alpaca REST, during sessions** | **No study 2 REST call dispatched in `[τ − 0.6 s, τ + 1.6 s]` of any bar**, with a 500 ms client timeout. Hard budget: **60 calls/min** (news polling every 5 s = 12/min, plus pagination; it never retries faster than every 5 s). | Study 1 makes no REST calls in session (startup only). Option B (10,000/min): `171.4 + 60 = 231.4` ≤ 10,000, even if a study 1 one-off job runs. |
+| **Alpaca REST, during study 1's sessions (08:25 ET to the after-close job)** | **Option A (Basic): zero study 2 REST calls.** **Option B (Algo Trader Plus):** no call dispatched in `[τ − 0.6 s, τ + 1.6 s]` of any bar, a 500 ms client timeout and a hard budget of **60 calls/min** (news polling every 5 s = 12/min, plus pagination; never retried faster than every 5 s). | Option A: 0 calls, so no contention. Option B: `171.4 + 60 = 231.4` ≤ 10,000, even if a study 1 one-off job runs. |
+| **Option A's in-session data on Basic** | Streams only. But Basic allows one connection per endpoint [sourced], and study 1 holds both `v2/iex` and the news stream. | **Option A cannot run during study 1's sessions on Basic.** It cannot open its own IEX or news stream, real-time SIP is not on Basic, and REST is excluded above. Sharing study 1's connections would change study 1's live code. So **Option A can only run after study 1 ends**, or on a paid plan. |
 | **Alpaca REST, bulk jobs** | **Fixed window: 19:00–07:30 ET only**, after study 1's after-close job for the session has written its coverage record. Study 2's daily startup history fetch runs 07:30–08:15 ET and must finish by 08:15, before study 1's 08:25 startup, or study 2 skips the session. **Hard budget: 5,000 calls/min with Algo Trader Plus; 25 calls/min on Basic (Option A).** | Algo Trader Plus: even with **three** study 1 processes at once, `3 × 171.4 + 5,000 = 5,514` ≤ 10,000. Basic: with one study 1 process, `171.4 + 25 = 196.4` ≤ 200. On Basic, two study 1 processes would already exceed 200 on their own (342.8), so Option A also relies on study 1 running one REST process at a time. That is an assumption about study 1's scheduling, which study 2 cannot enforce. |
 | **Alpaca streams** | Option B connects only to `v2/sip`, subscribing bars for the 387 symbols and quotes only for symbols in a news window (average `2,908 / 349` ≈ 8.3, hard cap 30). **No subscription change in `[τ − 0.6 s, τ + 1.6 s]`.** Never connects to `v2/iex` or the news stream. | Study 1's connections are untouched. Whether Algo Trader Plus allows the extra `v2/sip` connection is unverified, so it is settled by the non-scoring check below before any overlap. |
 | **Mac CPU, disk and network** | Per-bar work is in study 2's own window (from `τ + 1.7 s`). The live process runs under `nice -n 10`. Bulk jobs run only in the 19:00–07:30 window under `nice -n 19` and `taskpolicy -b`. During study 1's window, study 2's only activity is stream ingest: about 387 bars/min plus quotes for about 8 symbols, similar to study 1's own 10 symbols. | Ingest cost is bounded by the non-scoring load test below, not assumed. |
@@ -350,16 +355,31 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 
 1. **Connections (on a weekend or holiday, when study 1 is not running).** Test clients open `v2/iex`, the news stream and `v2/sip` at the same time with the paper keys: authorize, subscribe, hold for 10 minutes. Pass means no 406 and no disconnect on any of them. If it fails, Option B cannot overlap study 1, and study 2 waits.
 2. **Load (offline, outside session hours).** Replay a pre-window session's SIP bars and quotes for the planned subscription set at **3 times** the measured peak message rate through study 2's recorder. Alongside it, run study 1's `smoke` mode on fakes. Pass means study 2's ingest uses under 10% of one core, and study 1's per-bar work finishes by `σ` in every bar of the replayed session.
-3. **Budgets.** Study 2's limiter and windows are unit-tested with a fake clock: no call inside a blackout window, and no minute above its budget.
+3. **Budgets.** Study 2's limiter, windows and 16-call semaphore are unit-tested with a fake clock: no call inside a blackout window, no minute above its budget and never more than 16 in flight.
+4. **Model-call canary (required before any overlap with a real study 1 session).**
+   - Run study 2 for one full non-evaluation day while study 1 is **not recording**: either a weekend replay of recorded stream data through both live code paths, or study 1's `--smoke` mode running at the same time.
+   - In alternating 30-minute blocks with study 2 on and off, measure study 1's **timeout rate** and **`unsent_late` rate** (as shares of its dispatched price calls).
+   - **Pass:** each rate with study 2 on is within **0.5 percentage points** of the rate with study 2 off, and no block has a 429 or 402.
+   - **Fail:** no overlap. Study 2 waits until study 1 ends, or the founder decides.
+   - The pre-overlap **baseline** for the watchdog is study 1's rates over its last 5 shadow sessions before study 2's first overlapping session.
 
 ### 6.4 Second line (reactive; only if the prevention fails)
 
 - On any Alpaca 429: study 2 stops REST calls for 5 minutes; after the third 429 in a day, it stops for the day.
-- On any OpenRouter 402 or 429 seen by study 1, or a rise in study 1's price-call timeouts above its maximum over its 5 preceding sessions: study 2 stops for the day.
+- **Model-call watchdog (detection, not prevention).** During the session, study 2 reads study 1's counts-only call log after every bar.
+  - **Trigger:** study 1's cumulative timeout rate or `unsent_late` rate for that session exceeds its pre-overlap baseline (§6.3) by **more than 0.5 percentage points** after at least 500 dispatched calls, or study 1 sees any 402 or 429.
+  - **Action:** study 2 stops all model calls at once, for the rest of the session and for every later session, until the cause is found and the founder clears a restart.
 - If study 1 logs a 406, a slow-client warning or a reconnect while study 2 is connected, study 2 disconnects at once and stays down until the founder reviews.
 - If any study 1 counts-only telemetry (outage cases, late snapshots, commit-stamp margin) is worse than its maximum over its 5 preceding sessions, study 2 does not start the next session until the founder reviews.
 
-### 6.5 Unchanged isolation
+### 6.5 Residual risk (a founder tradeoff)
+
+- Overlapping the two studies may cost study 1 some model calls, as timeouts or late sends, through upstream capacity we cannot see.
+- The canary makes this unlikely before overlap starts, and the watchdog limits the damage to **at most one session**, because study 2 stops at the first trigger and stays stopped.
+- Study 1's losses would be model-local no-decisions (plan v1.2 §1.7), not excluded days. They still reduce its trades on that day.
+- The alternative with no risk is to run study 2 only after study 1's sample is fixed (`S*`).
+
+### 6.6 Unchanged isolation
 
 - Study 2's data lives in `data/study2/…` (gitignored), with its own M0–M2, sealed logs and `session_id` `edge-test-v2`, and its own plan file. Nothing in study 1's plan, code or manifests changes.
 - Study 1 holds the IEX WebSocket subscriptions; study 2 holds none, so the 30-symbol limit is not shared.
@@ -373,7 +393,7 @@ Study 2 may pin its own panel. Each model keeps a pinned endpoint and no fallbac
 | Monthly cost | $99 data + $10.3 OpenRouter | $8.1 OpenRouter | under $1 OpenRouter |
 | Cost per trade [measured spread + fees] | ≈ 16.6 bps | ≈ 17.8 bps | ≈ 16.6 bps |
 | Detectable edge, one comparison, 20 days [assumed sd] | 10.7/16.4 bps (sd 60); 15.2/23.2 in the low case | 7.2/11.0 bps (sd 40, 55% decidable scenario) | Not testable in a 60-session study: its cases are a subset of U2's 245 news bars a session, so at most `245 × 0.00665 = 1.63` trades/day, which needs at least 185 sessions to reach 300 trades. The earnings intersection itself was not measured. |
-| Tradeoff in plain English | Costs money and about 2 weeks of harness work, but tests models where news happens, on clean inputs, with study 1 protected by explicit gates. It cannot prove the $99 paid for itself. | Free and closest to study 1, but about half the cases are lost and the inputs are distorted, so a "no edge" result says little. | Free and focused, but too small. Better reported as a subset of B. |
+| Tradeoff in plain English | Costs money and about 2 weeks of harness work, but tests models where news happens, on clean inputs. Study 1 is protected by fixed Alpaca windows and, for model calls, by a cap, a canary and a watchdog (some risk remains). It cannot prove the $99 paid for itself. | Free, but **cannot run alongside study 1 on Basic** (§6.2), so it runs only after study 1 ends. About half the cases are lost and the inputs are distorted, so a "no edge" result says little. | Free and focused, but too small. Better reported as a subset of B. |
 
 Declining or deferring study 2 is also an option. Study 1 is unaffected either way.
 
@@ -387,7 +407,8 @@ Declining or deferring study 2 is also an option. Study 1 is unaffected either w
 6. **Paid news or sentiment?** Default: **no, not yet**. First run the free checks in §4.2 (source mix, delivery age).
 7. **Cloud hosting for latency?** Default: **no, not yet**. First check study 1's latency telemetry (§4.4).
 8. **Freshness rule:** default **approve** choosing it in calibration from 5/15/30/60 s, with 60 s plus a halt check as the starting candidate (§2.3).
-9. **Study 1 priority gates (§6):** default **approve**, as written, as a condition of starting study 2.
+9. **Study-1-priority requirements for study 2's plan (§6):** fixed Alpaca windows and budgets, zero in-session REST on Basic, a 16-call model cap, the canary and the watchdog. Default: **approve**, as a condition of starting study 2.
+10. **Accept the residual model-call risk (§6.5)?** Overlap may cost study 1 some calls, limited to one session by the watchdog. Default: **accept, but only after the canary passes**. The alternative is to start study 2 only after study 1's `S*`.
 
 ## 8. Facts checked
 
@@ -405,6 +426,11 @@ Declining or deferring study 2 is also an option. Study 1 is unaffected either w
 ## Revision history
 
 - **Revision 1 (2026-12-04):** first proposal (PR #16).
+- **Revision 4 (2026-12-04), after review round 3:**
+  - Option A makes zero in-session REST calls, and therefore cannot run alongside study 1 on Basic;
+  - model-call separation is no longer claimed: replaced by a 16-call cap, OpenRouter limits marked unverified, a canary and a watchdog;
+  - the residual risk is added as founder decision 10;
+  - §6 is stated as requirements for study 2's plan.
 - **Revision 3 (2026-12-04), after review round 2:**
   - §6 rewritten as fixed time windows and hard budgets that prevent contention, with worst-case arithmetic;
   - the fifth arm's feed-ablation and one-time costs added (January combined $27.28);

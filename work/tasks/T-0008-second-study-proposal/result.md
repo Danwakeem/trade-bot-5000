@@ -16,13 +16,17 @@ The proposal is in `docs/research/second-study-proposal.md`, now at revision 2 a
 - **OpenRouter.** Study 2 costs **$0.491/session**, or **$10.31/month**, including headlines and the feed ablation. Combined with study 1: December $15.0, January $17.55. With a Haiku arm (its feed-ablation calls included): December $18.9, January $27.28, and study 2's own key spends $19.06 in January against a $25 cap.
 - **Break-even for Algo Trader Plus [arithmetic].** About **1.24 bps per trade**, model cost included. The feed ablation can only detect differences of at least 18.6 bps, so the study cannot show that the $99 paid for itself.
 
-**Recommendation: Option B (paid).** It is news-triggered across the whole S&P MidCap 400 and needs Algo Trader Plus at $99/month. Revision 3: study 2 uses shared resources only in fixed windows study 1 cannot use, under hard budgets sized against study 1's peak (proposal §6), with worst-case arithmetic:
+**Recommendation: Option B (paid).** It is news-triggered across the whole S&P MidCap 400 and needs Algo Trader Plus at $99/month. Revision 4 states the study-1-priority rules as requirements for study 2's plan (proposal §6):
 
-- **OpenRouter:** no study 2 model call is in flight during study 1's per-bar window (`τ + 0.5` to `τ + 1.6 s`). Study 2's calls run from `τ + 1.7 s`.
-- **Alpaca REST:** no study 2 call in `[τ − 0.6, τ + 1.6 s]` of any bar.
-- **Alpaca bulk jobs:** 19:00–07:30 ET only, at 5,000/min (Algo Trader Plus). Worst case `3 × 171.4 + 5,000 = 5,514` ≤ 10,000. On Basic, 25/min, so `171.4 + 25 = 196.4` ≤ 200.
-- **Mac compute:** per-bar work only in study 2's own window, at lower priority.
-- **Before any overlap:** non-scoring connection and load checks outside study 1's sessions.
+- **Alpaca contention is prevented.**
+  - Option A (Basic) makes **zero** REST calls during study 1's sessions, and so **cannot run alongside study 1 on Basic**: no free connection for its own streams.
+  - Option B: blackout around each bar close and 60/min in session; bulk jobs at 5,000/min, 19:00–07:30 ET. Worst case `3 × 171.4 + 5,000 = 5,514` ≤ 10,000.
+- **Model-call contention is detected and limited, not prevented.**
+  - A hard cap of 16 study 2 calls in flight, dispatched after study 1's window.
+  - OpenRouter per-account and per-key capacity and rate limits are marked **unverified**.
+  - A canary on a non-evaluation day (alternating on and off blocks; pass if study 1's timeout and `unsent_late` rates stay within 0.5 points).
+  - A watchdog that stops study 2 at a rise of more than 0.5 points over the pre-overlap baseline, for the rest of the session and until the cause is found.
+- **Residual risk:** overlap may cost study 1 some calls, limited to one session. This is founder decision 10.
 
 **Alternatives:**
 
@@ -76,7 +80,8 @@ None required to merge. Decisions are in proposal §7, with defaults:
 6. Paid news or sentiment: **no, not yet**. Check the source mix and delivery age first.
 7. Cloud hosting for latency: **no, not yet**. Check study 1's latency telemetry first.
 8. Freshness rule: **approve** choosing it in calibration from 5/15/30/60 s, starting from 60 s plus a halt check.
-9. Study-1-priority rules (proposal §6: fixed windows, hard budgets and non-scoring checks before any overlap): **approve**, as a condition of starting study 2.
+9. Study-1-priority requirements for study 2's plan (proposal §6): **approve**, as a condition of starting study 2.
+10. Accept the residual model-call risk (at most one session's degradation for study 1): **accept only after the canary passes**. The alternative is to start study 2 after study 1's `S*`.
 
 ## Limitations and follow-ups
 
