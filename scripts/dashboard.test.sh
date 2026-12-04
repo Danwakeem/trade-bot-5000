@@ -72,34 +72,46 @@ check "only our job is touched" hasnt "$tmp/launchctl.log" shadow
 
 # --- the tunnel: the URL is never printed ---
 fake curl 'echo "<h1>Study dashboard</h1>"'
-# A stateful fake: its routes are lines "NAME TARGET" in $tmp/routes. As documented,
-# adding a target that is already routed keeps the existing route.
+# A stateful fake with one tunnel and one route table per profile: lines "NAME TARGET" in
+# $tmp/routes.PROFILE. As documented, adding an already routed target keeps that route.
+# It refuses a call that does not name its profile.
 cat >"$tmp/opentunnel" <<'FAKE'
 #!/usr/bin/env bash
 echo "$*" >>"$STATE/tunnel.log"
-touch "$STATE/routes"
-host=example0tunnel.opentunnel.xyz
-case "$1 $2" in
+args=() profile=''
+while [ $# -gt 0 ]; do
+  if [ "$1" = --profile ]; then profile=$2; shift 2; else args+=("$1"); shift; fi
+done
+[ -n "$profile" ] || { echo "no --profile" >&2; exit 9; }
+set -- "${args[@]}"
+table=$STATE/routes.$profile
+touch "$table"
+host=$(cat "$STATE/host.$profile" 2>/dev/null || echo "$profile.example0tunnel.opentunnel.xyz")
+case "$1 ${2-}" in
+  "status ") echo "Tunnel ID: $(cat "$STATE/id.$profile" 2>/dev/null || echo "id-$profile")" ;;
   "route add")
-    if found=$(grep " $3\$" "$STATE/routes"); then
+    if found=$(grep " $3\$" "$table"); then
       echo "Route ${found%% *} → $3 already exists"
       echo "https://${found%% *}.$host"
     else
-      echo "abcd1234abcd1234 $3" >>"$STATE/routes"
+      echo "abcd1234abcd1234 $3" >>"$table"
       echo "Added route abcd1234abcd1234 → $3"
       echo "https://abcd1234abcd1234.$host"
     fi
     ;;
-  "route list") while read -r name target; do echo "$name.$host  →  $target"; done <"$STATE/routes" ;;
+  "route list") while read -r name target; do echo "$name.$host  →  $target"; done <"$table" ;;
   "route remove")
-    grep -v "^$3 " "$STATE/routes" >"$STATE/routes.new" || true
-    mv "$STATE/routes.new" "$STATE/routes"
+    [ -e "$STATE/stuck" ] && exit 0 # claims success and removes nothing
+    grep -v "^$3 " "$table" >"$table.new" || true
+    mv "$table.new" "$table"
     ;;
 esac
 FAKE
 chmod +x "$tmp/opentunnel"
 export STATE=$tmp
-echo "other0000other00 127.0.0.1:9900" >"$tmp/routes"
+unset OPENTUNNEL_PROFILE
+echo "other0000other00 127.0.0.1:9900" >"$tmp/routes.default"
+secret=https://abcd1234abcd1234.default.example0tunnel.opentunnel.xyz
 export CURL=$tmp/curl OPENTUNNEL=$tmp/opentunnel
 file=$HOME/.config/trade-bot-5000/dashboard-tunnel
 : >"$tmp/all"
@@ -116,32 +128,88 @@ check "no failures" hasnt "$tmp/all" "rc "
 check "URL never printed" hasnt "$tmp/all" "opentunnel.xyz"
 check "status saw the route" has "$tmp/all" "up: the URL is in"
 check "file removed" test ! -e "$file"
-check "only our route is removed" has "$tmp/tunnel.log" "route remove abcd1234abcd1234"
-check "the other route survives" has "$tmp/routes" "other0000other00 127.0.0.1:9900"
+check "only our route is removed" has "$tmp/tunnel.log" "route remove abcd1234abcd1234 --profile default"
+check "the other route survives" has "$tmp/routes.default" "other0000other00 127.0.0.1:9900"
 check "the service is never taken down" test -z "$(grep -E '^(down|delete|up)' "$tmp/tunnel.log")"
+check "every call names its profile" test -z "$(grep -v -- '--profile ' "$tmp/tunnel.log")"
+
+tunnel() { "$here/dashboard-tunnel" "$@" >"$tmp/out" 2>&1; }
+ours="abcd1234abcd1234 127.0.0.1:8787"
+reset() {
+  rm -f "$file" "$tmp"/routes.* "$tmp"/id.* "$tmp"/host.* "$tmp/stuck"
+  : >"$tmp/tunnel.log"
+}
+
+# --- the active profile changes after 'up' ---
+reset
+tunnel up
+check "records the profile" has "$file" "profile=default"
+check "records the tunnel ID" has "$file" "tunnel=id-default"
+check "records the hostname" has "$file" "host=abcd1234abcd1234.default.example0tunnel"
+OPENTUNNEL_PROFILE=other tunnel status
+check "status uses the recorded profile" has "$tmp/out" "up: the URL is in"
+OPENTUNNEL_PROFILE=other tunnel down
+check "down after a profile switch succeeds" test $? -eq 0
+check "and removed our route" hasnt "$tmp/routes.default" "$ours"
+check "never asking the active profile" hasnt "$tmp/tunnel.log" "--profile other"
+
+# --- another profile holds a route of the same name and port ---
+reset
+tunnel up
+echo "$ours" >"$tmp/routes.other"
+OPENTUNNEL_PROFILE=other tunnel down
+check "removes ours" hasnt "$tmp/routes.default" "$ours"
+check "leaves the other profile's namesake" has "$tmp/routes.other" "$ours"
+
+# ... and ours is already gone: the namesake is still not touched.
+reset
+tunnel up
+echo "$ours" >"$tmp/routes.other"
+: >"$tmp/routes.default"
+cp "$file" "$tmp/kept"
+for command in status down; do
+  OPENTUNNEL_PROFILE=other tunnel "$command"
+  check "$command: non-zero when not found" test $? -eq 1
+  check "$command: says state kept" has "$tmp/out" "not found, state kept"
+  check "$command: keeps the state" cmp -s "$file" "$tmp/kept"
+done
+check "nothing removed" hasnt "$tmp/tunnel.log" "route remove"
+check "namesake survives" has "$tmp/routes.other" "$ours"
+tunnel up
+check "up does not overwrite a record it cannot find" test $? -eq 1 -a ! -s "$tmp/routes.default"
+
+# --- same name and port, but another hostname or tunnel: not our route ---
+for changed in host id; do
+  reset
+  tunnel up
+  echo "changed.example0tunnel.opentunnel.xyz" >"$tmp/$changed.default"
+  tunnel down
+  check "another $changed: refused" test $? -eq 1
+  check "another $changed: route left" has "$tmp/routes.default" "$ours"
+  check "another $changed: state kept" test -e "$file"
+  check "another $changed: URL not printed" hasnt "$tmp/out" "opentunnel.xyz"
+done
+
+# --- the state goes only once the route is confirmed gone ---
+reset
+tunnel up
+: >"$tmp/stuck"
+tunnel down
+check "unconfirmed removal fails" test $? -eq 1
+check "unconfirmed removal keeps the state" test -e "$file"
 
 # --- ownership: a route that already points at the port is not ours ---
-echo "mine0000before00 127.0.0.1:8787" >"$tmp/routes"
-: >"$tmp/tunnel.log"
-"$here/dashboard-tunnel" up >"$tmp/out" 2>&1
+reset
+echo "mine0000before00 127.0.0.1:8787" >"$tmp/routes.default"
+tunnel up
 check "up refuses to adopt a pre-existing route" test $? -eq 1
 check "and says why" has "$tmp/out" "did not create"
 check "records nothing" test ! -e "$file"
 check "never calls add on it" hasnt "$tmp/tunnel.log" "route add"
-"$here/dashboard-tunnel" down >"$tmp/out" 2>&1
-check "down leaves it" has "$tmp/routes" "mine0000before00 127.0.0.1:8787"
+tunnel down
+check "down leaves it" has "$tmp/routes.default" "mine0000before00 127.0.0.1:8787"
 check "and calls no remove" hasnt "$tmp/tunnel.log" "route remove"
-printf 'gone0000gone0000\nhttps://gone.invalid\n' >"$file"
-"$here/dashboard-tunnel" down >"$tmp/out" 2>&1
-check "a stale record removes nothing" hasnt "$tmp/tunnel.log" "route remove"
-check "the pre-existing route is still there" has "$tmp/routes" "mine0000before00"
-echo "moved000moved000 127.0.0.1:5555" >"$tmp/routes"
-mkdir -p "$(dirname "$file")"
-printf 'moved000moved000\nhttps://moved.invalid\n' >"$file"
-"$here/dashboard-tunnel" down >"$tmp/out" 2>&1
-check "a recorded name with another target is left" test $? -eq 1
-check "still routed" has "$tmp/routes" "moved000moved000"
-rm -f "$file" "$tmp/routes"
+reset
 
 fake opentunnel 'echo "error at '"$secret"'" >&2; exit 1'
 "$here/dashboard-tunnel" up >"$tmp/out" 2>&1
