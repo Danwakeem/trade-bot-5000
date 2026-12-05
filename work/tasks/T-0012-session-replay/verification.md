@@ -16,6 +16,7 @@ verdict: pass-with-notes
 - A genuine recorder-written live part in a scratch root with **no** database or later coverage raised `GateError` for the missing shadow log instead of returning a successful no-op.
 - `PYTHONPATH=tests uv run --locked pytest -o addopts='' -q --basetemp <scratch>/pytest <scratch>/test_inventory_negative.py tests/test_evidence.py`: **6 passed**. The scratch wrapper added an unclassified synthetic artifact after the real recorder ran; the inventory failed at the expected assertion naming that artifact. No code under review was changed.
 - `uv run --locked pytest -o addopts='' -q tests/test_evidence.py tests/test_evaluate.py tests/test_status.py tests/test_gate_download.py`: **227 passed**.
+- `scripts/ci-local`: **PASS** on temporary merge `dcb26cf`, including **2023 Python tests** and **8 frontend tests**.
 - Fetched the branch; the worktree was already at `b896ce8`, and `git diff --check origin/main` was clean. Both GitHub checks were `SUCCESS` at `b896ce8b5918cb9389a354f30df7c09869a6b32a`. All study inputs and outputs used for review were synthetic; no real study data, keys, dashboard process or provisional values were accessed.
 
 ## Alignment — round 7
