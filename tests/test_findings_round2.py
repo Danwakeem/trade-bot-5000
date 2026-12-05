@@ -19,6 +19,7 @@ import pytest
 from plan_helpers import (
     JEV,
     SESSION,
+    Warm,
     World,
     eligible,
     identity,
@@ -28,6 +29,7 @@ from plan_helpers import (
     outcome,
     pins,
     price_reply,
+    warm_up,
     write_m0,
 )
 
@@ -739,18 +741,24 @@ class Connection:
 
 @pytest.mark.parametrize("offset", [-2, -1, 0, 1])
 def test_nothing_happens_between_the_send_check_and_the_write(monkeypatch, offset):
-    """The reviewer's gap: time passing before the write (here, while connecting)."""
+    """The reviewer's gap: time passing while the watchdog starts."""
     clock = SimulatedClock(SESSION.open)
     expiry = SESSION.open + timedelta(seconds=1)
     clock.set(expiry + offset * US)
 
+    class Timer:
+        def __init__(self, *args):
+            self.daemon = True
+
+        def start(self):
+            clock.advance(0.001)  # 1 microsecond
+
+        def cancel(self):
+            pass
+
+    monkeypatch.setattr(decision.threading, "Timer", Timer)
     connection = Connection(clock)
-
-    def connect():
-        clock.advance(0.001)  # 1 microsecond
-        return connection
-
-    caller = PersistentCaller("k" * 20, clock, connect=connect)
+    caller = PersistentCaller("k" * 20, clock, connect=lambda: connection)
     monkeypatch.setattr(caller, "_dead", lambda: connection.sock is None)
     result = caller.call(b"{}", may_send=lambda at: "unsent_expired" if at >= expiry else None)
     if offset + 1 >= 0:
@@ -1118,7 +1126,8 @@ def test_an_expensive_headline_reply_before_kappa_delays_no_dispatch(
         return caller
 
     dispatcher = shadow.Dispatcher(make_caller, inbox, clock, workers=8, classifier=classifier)
-    ours = {threading.current_thread(), *dispatcher._threads}
+    warm_up(dispatcher, 8)
+    ours = {threading.current_thread(), *dispatcher._threads, *dispatcher._senders}
     real_sleep = time.sleep
 
     def sleep(seconds):
@@ -1169,19 +1178,11 @@ def test_the_expensive_headline_case_on_the_real_clock(tmp_path, classifier):
     inbox = stream.Inbox(clock)
     sent, arrived = [], []
 
-    class Caller:
-        def warm(self):
-            pass
-
-        def ready(self):
-            return False
-
-        def close(self):
-            pass
-
-        def call(self, body, may_send=None, publish=None, lock=None, sending=None):
+    class Caller(Warm):
+        def start(self, body, may_send=None):
             at = clock.now()
             sent.append((at - kappa, may_send(at)))
+            return "unsent_late"  # nothing to read: only the send times matter here
 
     dispatcher = shadow.Dispatcher(Caller, inbox, clock, workers=8, classifier=classifier)
 
@@ -1191,6 +1192,7 @@ def test_the_expensive_headline_case_on_the_real_clock(tmp_path, classifier):
 
     arrival = threading.Thread(target=arrive)
     arrival.start()
+    warm_up(dispatcher, 8)
     events = [(kappa, lambda: dispatcher.dispatch(runner, runner.snapshot(30)))]
     shadow.drive(events, runner, inbox, clock)
     arrival.join()

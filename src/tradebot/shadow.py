@@ -10,6 +10,7 @@ import logging
 import multiprocessing
 import os
 import queue
+import select
 import signal
 import statistics
 import sys
@@ -20,8 +21,10 @@ from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import wait as wait_for
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 from tradebot import redact, store, stream
@@ -38,6 +41,7 @@ from tradebot.decision import (
     KEY_PATH,
     PINNED_MODELS,
     SESSION_ESTIMATE_USD,
+    CallOutcome,
     PersistentCaller,
     api_get,
     classify,
@@ -56,6 +60,7 @@ from tradebot.shadowlog import ShadowLog
 
 PRICE_WORKERS = 4 * len(SYMBOLS) * 2  # peak: 80 price calls at one bar close (plan §8.4)
 WARM_BEFORE = timedelta(seconds=8)
+RECHECK_BEFORE = timedelta(seconds=2)  # time to rebuild what closed since it was warmed
 FINALIZE_AFTER = timedelta(seconds=4)
 # Never sleep up to an event on one long timer: macOS under launchd fires those up to
 # 150 ms late (T-0013), which loses a whole bar unless a frame happens to wake the driver.
@@ -98,12 +103,27 @@ class Classifier:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
-class Dispatcher:
-    """One thread and connection per concurrent price call, and one news worker per model.
+@dataclass(eq=False)
+class _Slot:
+    """One connection and the thread that connects it and reads its answers. `state` says
+    who may use the caller: "cold" and "ready" are idle, "taken" belongs to a call."""
 
-    Price requests are WRITTEN by the dispatching thread, one after another, on the
-    connections `warm` opened; the threads only wait for the answers. Waking 80 threads
-    to send at once made them queue for the interpreter lock (T-0013)."""
+    caller: object
+    work: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
+    state: str = "cold"
+    thread: threading.Thread | None = None
+
+
+class Dispatcher:
+    """The price calls, built so that no transport failure spreads (T-0013).
+
+    The driver only puts each model's calls on that model's queue. The model's SENDER
+    writes them on connections already warm, never blocking: one that cannot take its bytes
+    waits beside the others until kappa+100 ms and is then unsent. Each connection's own
+    thread does everything that can block: connecting, TLS and reading the answer. A call
+    with no warm connection is unsent; nothing is ever connected to send it.
+
+    News has one worker per model."""
 
     def __init__(
         self,
@@ -115,78 +135,162 @@ class Dispatcher:
     ):
         self._make_caller, self._inbox, self._clock = make_caller, inbox, clock
         self._classifier = classifier
-        self._queues = [queue.SimpleQueue() for _ in range(workers)]
-        self._callers = [make_caller() for _ in range(workers)]
-        # Items handed to each worker and not finished. Only the dispatching thread adds,
-        # so at zero its caller is not in use.
-        self._busy = [0] * workers
-        self._busy_lock = threading.Lock()
-        self._threads = [
-            threading.Thread(target=self._price_worker, args=(n,), daemon=True)
-            for n in range(workers)
+        each = -(-workers // len(PINNED_MODELS))
+        self._pools = {m: [_Slot(make_caller()) for _ in range(each)] for m in PINNED_MODELS}
+        self._lock = threading.Lock()  # slot states only; never held across I/O
+        self._outboxes = {m: queue.SimpleQueue() for m in PINNED_MODELS}
+        self._threads = []
+        for slot in self._slots():
+            slot.thread = threading.Thread(target=self._connection, args=(slot,), daemon=True)
+            self._threads.append(slot.thread)
+        self._senders = [
+            threading.Thread(target=self._sender, args=(m,), daemon=True) for m in PINNED_MODELS
         ]
         self._news_threads: list[threading.Thread] = []
         self._stop_news = threading.Event()
-        for thread in self._threads:
+        for thread in self._threads + self._senders:
             thread.start()
 
-    def _price_worker(self, n: int) -> None:
-        caller, items = self._callers[n], self._queues[n]
-        while True:
-            item = items.get()
-            if item is None:
-                caller.close()
-                return
+    def _slots(self):
+        return (slot for pool in self._pools.values() for slot in pool)
+
+    def ready_connections(self) -> int:
+        return sum(slot.state == "ready" for slot in self._slots())
+
+    def warm(self) -> None:
+        """Have every idle connection checked, and rebuilt if need be, in the background."""
+        for slot in self._slots():
+            slot.work.put(self._prepare)
+
+    def dispatch(self, runner: SessionRunner, jobs: Sequence) -> None:
+        """Hand over, in the given order. Never blocks and touches no socket."""
+        for model in PINNED_MODELS:
+            mine = [job for job in jobs if job.model == model]
+            if mine:
+                self._outboxes[model].put((runner, mine))
+
+    # --- the connection's thread ---------------------------------------------------
+
+    def _connection(self, slot: _Slot) -> None:
+        while (work := slot.work.get()) is not None:
             try:
-                item()
+                work(slot)
             except Exception as error:  # a thread that dies would lose every later call
-                print(f"price worker error: {error_class(error)}", file=sys.stderr)
-            finally:
-                with self._busy_lock:
-                    self._busy[n] -= 1
+                print(f"price connection error: {error_class(error)}", file=sys.stderr)
+        slot.caller.close()
 
-    def _hand(self, n: int, work: Callable[[], object]) -> None:
-        with self._busy_lock:
-            self._busy[n] += 1
-        self._queues[n].put(work)
+    def _prepare(self, slot: _Slot) -> None:
+        with self._lock:
+            if slot.state == "taken":
+                return
+            slot.state = "cold"
+        slot.caller.warm()
+        self._release(slot)
 
-    def _arguments(self, runner, job) -> dict:
-        """The receipt time and the publication share the inbox lock: receipt order."""
-        return {
-            "may_send": lambda at: runner.may_send(job, at),
-            "publish": lambda outcome: self._publish(runner, job, outcome),
-            "lock": self._inbox.lock,
-            "sending": runner.send_lock(job),
-        }
+    def _release(self, slot: _Slot) -> None:
+        state = "ready" if slot.caller.ready() else "cold"
+        with self._lock:
+            slot.state = state
+
+    def _receive(self, runner, job, sent_at, slot: _Slot) -> None:
+        try:
+            slot.caller.receive(sent_at, self._publisher(runner, job), self._inbox.lock)
+        finally:
+            self._release(slot)
+
+    # --- the model's sender ----------------------------------------------------------
+
+    def _sender(self, model: str) -> None:
+        while (item := self._outboxes[model].get()) is not None:
+            try:
+                self._write(self._pools[model], *item)
+            except Exception as error:
+                print(f"price sender error: {error_class(error)}", file=sys.stderr)
+
+    def _take(self, pool: list[_Slot]) -> _Slot | None:
+        """A warm connection. One found closed is dropped, to be rebuilt by `warm`."""
+        for slot in pool:
+            with self._lock:
+                if slot.state != "ready":
+                    continue
+                slot.state = "taken"
+            if slot.caller.ready():
+                return slot
+            self._drop(slot)
+        return None
+
+    def _drop(self, slot: _Slot) -> None:
+        slot.caller.close()
+        with self._lock:
+            slot.state = "cold"
+
+    def _write(self, pool: list[_Slot], runner, jobs: Sequence) -> None:
+        unsent, pending = [], []
+        for job in jobs:
+            slot = self._take(pool)
+            if slot is None:
+                unsent.append((job, "unsent_late"))
+                continue
+            try:
+                send = slot.caller.start(job.body, lambda at, j=job: runner.may_send(j, at))
+            except Exception as error:
+                print(f"price request error: {error_class(error)}", file=sys.stderr)
+                self._drop(slot)
+                unsent.append((job, "unsent_late"))
+                continue
+            if isinstance(send, str):
+                with self._lock:
+                    slot.state = "ready"
+                unsent.append((job, send))
+            elif not self._push(runner, job, slot, send):
+                pending.append((job, slot, send))
+        while pending:  # sockets that were full: until kappa+100, beside one another
+            select.select([], [send.sock for _, _, send in pending], [], 0.002)
+            waiting = []
+            for job, slot, send in pending:
+                why = runner.may_send(job, self._clock.now())
+                if why:
+                    self._drop(slot)  # part of a request may be in it
+                    unsent.append((job, why))
+                elif not self._push(runner, job, slot, send):
+                    waiting.append((job, slot, send))
+            pending = waiting
+        for job, why in unsent:
+            with self._inbox.lock:
+                self._publisher(runner, job)(CallOutcome(None, None, None, None, None, why))
+
+    def _push(self, runner, job, slot: _Slot, send) -> bool:
+        """True when there is nothing more to write: written, or broken."""
+        try:
+            if not send.push():
+                return False
+        except Exception as error:
+            publish = self._publisher(runner, job)
+            slot.caller.failed(error, send.sent_at, publish, self._inbox.lock)
+            with self._lock:
+                slot.state = "cold"
+            return True
+        slot.work.put(partial(self._receive, runner, job, send.sent_at))
+        return True
+
+    # --- results and news ------------------------------------------------------------
+
+    def _publisher(self, runner, job):
+        return lambda outcome: self._publish(runner, job, outcome)
 
     def _call(self, caller, runner, job) -> None:
-        caller.call(job.body, **self._arguments(runner, job))
+        """The receipt time and the publication share the inbox lock: receipt order."""
+        caller.call(
+            job.body,
+            may_send=lambda at: runner.may_send(job, at),
+            publish=self._publisher(runner, job),
+            lock=self._inbox.lock,
+            sending=runner.send_lock(job),
+        )
 
     def _publish(self, runner, job, outcome) -> None:
         pending = self._classifier.submit(runner, job, outcome) if self._classifier else None
         self._inbox.put("result", job.kind, (job, outcome, pending), at=outcome.received_at)
-
-    def warm(self) -> None:
-        for n, caller in enumerate(self._callers):
-            self._hand(n, caller.warm)
-
-    def dispatch(self, runner: SessionRunner, jobs: Sequence) -> None:
-        """In the given order, one per worker. A caller that is idle and connected is
-        written to here; any other job is left whole to its worker, so that a handshake
-        never holds up the sends behind it."""
-        work, taken = [], set()
-        try:
-            for k, job in enumerate(jobs):
-                n = k % len(self._queues)
-                caller = self._callers[n]
-                if n not in taken and self._busy[n] == 0 and caller.ready():
-                    work.append((n, caller.begin(job.body, **self._arguments(runner, job))))
-                else:
-                    work.append((n, lambda c=caller, j=job: self._call(c, runner, j)))
-                taken.add(n)
-        finally:  # woken only when the writing is over; what was written is always read
-            for n, item in work:
-                self._hand(n, item)
 
     def start_news(self, runner: SessionRunner) -> None:
         for model in PINNED_MODELS:
@@ -210,8 +314,12 @@ class Dispatcher:
     def stop(self) -> None:
         """Wait for calls in flight; nothing new is started."""
         self._stop_news.set()
-        for items in self._queues:
-            items.put(None)
+        for outbox in self._outboxes.values():
+            outbox.put(None)
+        for thread in self._senders:  # they hand work to the connections: first
+            thread.join(5)
+        for slot in self._slots():
+            slot.work.put(None)
         for thread in self._threads + self._news_threads:
             thread.join(5)
 
@@ -348,6 +456,7 @@ def bar_events(
     events = []
     for i in bars:
         events.append((session.kappa(i) - WARM_BEFORE, dispatcher.warm))
+        events.append((session.kappa(i) - RECHECK_BEFORE, dispatcher.warm))
         events.append(
             (session.kappa(i), lambda i=i: dispatcher.dispatch(runner, runner.snapshot(i)))
         )

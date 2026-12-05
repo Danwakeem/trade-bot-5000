@@ -10,12 +10,14 @@ author: worker
 Three changes, none to a plan rule:
 
 1. **Timers:** the driver sleeps only until 400 ms before an event, then waits in 1 ms slices.
-2. **Send path:** the driver writes every price request itself, in plan order, on the connections `warm` opened; worker threads only wait for answers. The per-call watchdog thread now starts after the write. A caller that is busy or not connected still goes to its worker, so a handshake cannot hold up other sends.
+2. **Send path (revised after the failed review):** the driver only puts each model's calls on that model's queue and touches no socket. One sender thread per model writes them, non-blocking, on connections already warm. A socket that cannot take its bytes waits in `select` beside the others until κ+100 ms, then is dropped and the call is `unsent_late`. Each connection's own thread does everything that can block (TCP, TLS, reading the reply). A call with no warm connection of its model is `unsent_late`; nothing connects in order to send. Readiness is checked at κ−8 s and again at κ−2 s, which also rebuilds dropped connections. News and calibration use `PersistentCaller.call`, whose behaviour is unchanged.
 3. **GC:** automatic collection is off during the session; a full collection runs at :30 of each minute.
 
-Added at the executive's direction during the task: `scripts/shadow-schedule` now sets `ProcessType` `Interactive` for the session job (after-close stays `Standard`). The live jobs were **not** reinstalled or touched.
+The first version of change 2 had the driver write every request itself. The reviewer showed that one stalled socket then cost 79 other calls (and a reconnect race put setup on the driver). It is gone.
 
-Files: `src/tradebot/shadow.py`, `src/tradebot/decision.py` (`ready`, `begin`; `call` = `begin` then wait), `scripts/shadow-schedule` and its test, `README.md`, `tests/dispatch_load.py` (new, load reproduction), `tests/test_dispatch_latency.py` (new), `tests/test_shadow.py` and `tests/test_findings_round2.py` (fake callers gained `ready`; one test's injected delay moved from the watchdog start, which no longer precedes the send check, to connection setup).
+Per the contract's Changes note, `scripts/shadow-schedule` sets `ProcessType` `Interactive` for the session job (after-close stays `Standard`). The live jobs were **not** reinstalled or touched.
+
+Files: `src/tradebot/shadow.py`, `src/tradebot/decision.py` (`ready`, `start`, `receive`, `Send`; the reply-reading half of `call` factored out), `scripts/shadow-schedule` and its test, `README.md`, `tests/dispatch_load.py` (load reproduction), `tests/test_dispatch_latency.py`, `tests/plan_helpers.py`, and setup changes in `tests/test_shadow.py`, `tests/test_findings_round2.py`, `tests/test_news_cutoff.py`: their fake connections are now warmed before a snapshot and the fake callers implement the new calls. Their assertions are unchanged.
 
 ## Acceptance criteria
 
@@ -53,27 +55,35 @@ Load just before κ did not differ (median 349 against 324 quotes in the last 50
 
 ### 2. Send offsets at 1× and 2×
 
-Offsets after κ in ms; every bar made a news bar (80 calls, the peak); all runs as launchd jobs.
+**The candidate** (as launchd `Interactive` jobs, today's recorded quotes, bars 66–110, every symbol a news bar):
 
-| run | code / `ProcessType` | bars | unsent | p99 | max |
-| --- | --- | --- | --- | --- | --- |
-| 1× | old / Standard | 8 | 80 | 91 | 94 (of those sent) |
-| 1× | new / Standard | 10 | 0 | 26.6 | 27.0 |
-| 1× | new / Standard | 22 | 0 | 40.3 | 41.3 |
-| 2× | new / Standard | 22 | **80 (one bar)** | 48.9 | 50.0 (of those sent) |
-| 2× | new / Standard | 22 | 0 | 45.9 | 46.5 |
-| 2× | new / Standard | 45 | 0 | 53.4 | 55.5 |
-| 2× | new / Interactive | 45 | 0 | 43.1 | 45.2 |
+| load | bars | calls expected / sent | unsent | median | p99 | max ms after κ |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1× | 45 | 3,528 / 3,528 | 0 | 35.3 | 45.8 | **49.7** |
+| 2× | 45 | 3,528 / 3,528 | 0 | 38.4 | 50.1 | **52.6** |
 
-**One unexplained miss.** In the first 2× run one snapshot took 97 ms, of which 20 ms was CPU, with no GC: the main thread was off the processor. It did not recur in 112 further 2× bars, so it is not diagnosed. Under `Standard` that is 1 of 89 bars at twice today's load; under `Interactive` 0 of 45, which is too few bars to show that the setting prevents it. At 1× no miss was seen with the new code (32 bars).
+3,528 is 8 calls × 441 decidable cases of 450; the live record of the same bars also has 441. The benchmark printed `FAIL` on these two runs only because its new completeness check then assumed 80 calls on every bar; it now counts from decidable cases. No GC fell in a send window.
 
 2× means every recorded quote delivered twice within its frame.
 
+**Earlier code, for context** (not the candidate): old code at 1× under `Standard` lost 1 of 8 bars (max of those sent 94 ms). The first version of this PR missed one whole bar in 89 at 2× under `Standard` (a 97 ms snapshot, 20 ms of it CPU, no GC; main thread off the processor) and none in 45 under `Interactive`. That stall is **not diagnosed**. The candidate was run for 90 bars under `Interactive` without it, which does not show it cannot happen; it concerns the snapshot, which this revision did not change.
+
+**Fault isolation** (`tests/test_dispatch_latency.py`, 80 calls, real local sockets, send rule on the real clock; each also asserts the dispatch call returns in under 20 ms and the other 79 are sent within 60 ms):
+
+| fault in one connection | result |
+| --- | --- |
+| prewarmed socket full, never drains (the reviewer's case; connection 0, 1 and 19) | that call `unsent_late`, 79 sent |
+| closed by the server after the last check | that call `unsent_late`, 79 sent, no connect |
+| setup that does not finish | that call `unsent_late`, 79 sent, no connect |
+| TLS socket full | `push` reports not written, without blocking |
+
+In the first three the peak bar leaves no spare connection in that model. With fewer calls, a spare warm connection of the model takes the call instead.
+
 ### 3. Checks
 
-`pytest`: 1804 passed. `scripts/ci-local` output and GitHub checks: see the PR.
+`pytest` passes. `scripts/ci-local` output and GitHub checks: see the PR.
 
-The new driver-timing test fails on the old wait logic (6 of 6 cases). `test_snapshot_to_last_send_under_recorded_rate_load` is the in-CI benchmark: one real-time bar at 1,150 quotes/s with 80 calls, budget 50 ms from snapshot done to last send, all written by the driver (observed 5 ms). It does not include driver wake-up lateness, which the deterministic test covers.
+The driver-timing test fails on the old wait logic (6 of 6 cases). `test_snapshot_to_last_send_under_recorded_rate_load` is the in-CI benchmark: one real-time bar at 1,150 quotes/s with 80 calls, budget 50 ms from snapshot done to last send. It does not include driver wake-up lateness, which the deterministic test covers. Under load at launchd the same span is 14–15 ms median, 20 ms max (5.5 ms median in the rejected single-writer version: the price of the isolation).
 
 ### 4. Merge deadline
 
@@ -96,10 +106,12 @@ None. After the merge, for the executive: update the main checkout, then run `sc
 
 ## Limitations and follow-ups
 
-- The unexplained off-processor stall above. Check `unsent_late` counts after Monday's session.
-- The reproduction answers locally; nothing was sent to OpenRouter. One TLS handshake to `openrouter.ai` with no request or key showed TLS 1.2 and an idle connection not readable after 8 s, so `ready()` should hold in live use. If it does not, calls take the old per-worker path.
-- Writes are now sequential: a write that blocked would delay those behind it, bounded by the 1 s socket timeout.
-- A collection at :30 stops all threads for 60–170 ms; anything received then (a headline or its judgment) is stamped that much later. No snapshot or price call is near :30.
+- The unexplained off-processor stall above. After each session check `unsent_late`, distinguishing whole from partial bars.
+- The reproduction answers locally; nothing was sent to OpenRouter. One TLS handshake to `openrouter.ai` with no request or key showed TLS 1.2 and an idle connection not readable after 8 s. If OpenRouter's connections did read as closed, those calls would now be `unsent_late`, not slow: **check Monday's first bar**.
+- `sent_at` is stamped at the send-rule check, immediately before the first write, as before. The rule is checked again before every retry, so no byte is offered to a socket after κ+100 ms; the kernel's own transmission time is not observed.
+- "Written" means accepted by the socket. A connection whose peer vanished silently accepts the write and that one call times out.
+- A deadline expiry may be recorded up to a timer's lateness after κ+100 ms; nothing is written then.
+- A collection at :30 stops all threads for 60–160 ms; anything received then is stamped that much later. No snapshot or price call is near :30.
 - The driver wakes about 200–1,000 times a second for the 400 ms before each event.
 
 ## Proposals

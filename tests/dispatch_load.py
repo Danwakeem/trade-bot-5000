@@ -28,7 +28,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from datetime import UTC, date, datetime, timedelta
 from http.client import HTTPSConnection
@@ -288,14 +287,15 @@ def run(
         return jobs
 
     SessionRunner.snapshot = timed
-    inline: list = []
-    begin = PersistentCaller.begin
+    written: list = []
+    start_request = PersistentCaller.start
 
     def counted(self, *args, **kwargs):
-        inline.append(threading.current_thread() is threading.main_thread())
-        return begin(self, *args, **kwargs)
+        out = start_request(self, *args, **kwargs)
+        written.append(not isinstance(out, str))
+        return out
 
-    PersistentCaller.begin = counted
+    PersistentCaller.start = counted
     gc.callbacks.append(watch)
     try:
         runner = shadow.run_session(
@@ -314,7 +314,7 @@ def run(
     finally:
         gc.callbacks.remove(watch)
         SessionRunner.snapshot = take
-        PersistentCaller.begin = begin
+        PersistentCaller.start = start_request
         market.kill()
         server.kill()
         market.join()
@@ -326,7 +326,10 @@ def run(
     )
     return result | {
         "stages": stages,
-        "written_by_driver": f"{sum(inline)}/{len(inline)}",
+        "written_without_blocking": sum(written),
+        # every case snapshotted, and 4 models x 2 variants for each decidable one
+        "cases_missing": len(SYMBOLS) * len(indexes) - runner.counts["cases"],
+        "expected_price_calls": 8 * runner.counts["decidable"],
     }
 
 
@@ -407,7 +410,9 @@ def main() -> int:
     for name, value in result.items():
         print(f"{name}: {value}")
     worst = result["send_ms"].get("max", float("inf"))
-    ok = not result["unsent"] and worst <= args.budget_ms
+    calls, expected = result["price_calls"], result["expected_price_calls"]
+    complete = not result["cases_missing"] and calls == expected > 0
+    ok = complete and not result["unsent"] and worst <= args.budget_ms
     print(f"{'PASS' if ok else 'FAIL'}: unsent {result['unsent']}, worst send {worst} ms "
           f"after kappa (budget {args.budget_ms} ms)")  # fmt: skip
     return 0 if ok else 1

@@ -5,11 +5,13 @@ import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from plan_helpers import (
     SESSION,
     D,
+    Warm,
     World,
     earlier,
     identity,
@@ -150,18 +152,21 @@ def test_nothing_in_the_shadow_code_can_place_an_order():
                 assert node.value.rstrip("/") != "https://api.alpaca.markets", name
 
 
-class FakeCaller:
+class FakeCaller(Warm):
     def __init__(self, clock):
         self.clock = clock
 
-    def warm(self):
-        pass
+    def start(self, body, may_send=None):
+        sent = self.clock.now()
+        if refusal := may_send(sent):
+            return refusal
+        self.body = body
+        return SimpleNamespace(sent_at=sent, push=lambda: True)
 
-    def ready(self):
-        return False
-
-    def close(self):
-        pass
+    def receive(self, sent_at, publish, lock):
+        reply = self._reply(json.loads(self.body))
+        with lock:
+            publish(CallOutcome(sent_at, self.clock.now(), 5.0, 200, reply, None))
 
     def call(self, body, may_send=None, publish=None, lock=None, sending=None):
         sent = self.clock.now()
@@ -169,12 +174,13 @@ class FakeCaller:
         if refusal:
             publish(CallOutcome(None, None, None, None, None, refusal))
             return
-        request = json.loads(body)
-        model = request["model"]
-        news = "material" in request["questions"]
-        reply = news_reply(model) if news else price_reply(model)
+        reply = self._reply(json.loads(body))
         with lock:
             publish(CallOutcome(sent, self.clock.now(), 5.0, 200, reply, None))
+
+    def _reply(self, request):
+        model = request["model"]
+        return news_reply(model) if "material" in request["questions"] else price_reply(model)
 
 
 def test_one_session_end_to_end_with_real_threads(tmp_path, monkeypatch):

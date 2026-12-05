@@ -2,18 +2,25 @@
 driver slept on one timer up to kappa, and macOS under launchd fires those up to 150 ms
 late unless a frame happens to wake it."""
 
+import contextlib
 import gc
+import http.client
 import json
+import os
 import socket
+import ssl
 import threading
-from datetime import timedelta
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 import dispatch_load
 import pytest
-from plan_helpers import SESSION, ms
+from plan_helpers import SESSION, ms, warm_up
 
 from tradebot import shadow, stream
-from tradebot.clock import SimulatedClock
+from tradebot.clock import SimulatedClock, SteadyClock
+from tradebot.decision import PINNED_MODELS, PersistentCaller, Send
 
 # taken at import, before conftest's guard replaces them for each test
 REAL = {name: getattr(socket.socket, name) for name in ("connect", "connect_ex")}
@@ -67,71 +74,233 @@ def test_the_driver_is_on_time_when_long_timers_fire_late(away_ms):
     assert timedelta() <= ran[0] - when <= ms(10), ran[0] - when
 
 
+REQUEST_BUDGET = ms(100)
+ANSWER = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+
+
+@dataclass
 class Job:
-    kind, model = "price", "m"
+    model: str
+    n: int
+    kappa: datetime
+    kind: str = "price"
 
-    def __init__(self, n):
-        self.body, self.n = str(n).encode(), n
+    @property
+    def body(self):
+        return str(self.n).encode()
 
 
-class Runner:
-    def send_lock(self, job):
-        return None
+class Rules:
+    """The send rule of the plan, on the real clock; records nothing else."""
+
+    def __init__(self, clock):
+        self.clock, self.sent = clock, {}
 
     def may_send(self, job, at):
+        if at > job.kappa + REQUEST_BUDGET:
+            return "unsent_late"
+        self.sent[job.n] = (at - job.kappa) / ms(1)
         return None
 
 
-def test_every_request_is_written_before_any_answer_is_awaited():
-    log: list = []
-    done = threading.Semaphore(0)
+class Peer:
+    """A real socket pair per connection: our `HTTPConnection` end and a server end."""
 
-    class Caller:
-        made = 0
+    def __init__(self, stalled=False, closed=False):
+        self.near, self.far = socket.socketpair()
+        self.near.settimeout(1.0)  # production's, which a blocking write would wait out
+        if stalled:  # the peer reads nothing and our send buffer is already full
+            self.near.setblocking(False)
+            with contextlib.suppress(BlockingIOError):
+                while True:
+                    self.near.send(b"x" * 65536)
+            self.near.settimeout(1.0)
+        elif closed:  # a stale keep-alive connection: the server has hung up
+            self.far.close()
+        else:
+            threading.Thread(target=self._serve, daemon=True).start()
 
-        def __init__(self):
-            self.n, Caller.made = Caller.made, Caller.made + 1
+    def _serve(self):
+        with contextlib.suppress(OSError):
+            while self.far.recv(65536):  # a request is one write
+                time.sleep(0.3)  # a real answer takes hundreds of milliseconds
+                self.far.sendall(ANSWER)
 
-        def ready(self):
-            return self.n != 2  # caller 2 needs a handshake
 
-        def warm(self):
-            pass
+class PairConnection(http.client.HTTPConnection):
+    def __init__(self, peer, connected, slow_s=0.0):
+        super().__init__("local", timeout=1)
+        self.peer, self.connected, self.slow_s = peer, connected, slow_s
 
-        def close(self):
-            pass
+    def connect(self):  # stands for TCP and TLS setup
+        self.connected.append(threading.current_thread())
+        time.sleep(self.slow_s)
+        self.sock = self.peer.near
 
-        def begin(self, body, **kwargs):
-            log.append(("write", int(body), threading.current_thread()))
 
-            def receive():
-                log.append(("read", int(body), threading.current_thread()))
-                done.release()
+def fan_out(fault=None, slot=0, per_model=20):
+    """The peak bar: 80 calls, 20 for each model. `fault` spoils one connection of the
+    first model. Returns the rules, the outcomes, the dispatch time and who connected."""
+    clock = SteadyClock()
+    inbox = stream.Inbox(clock)
+    connected: list = []
+    made: list = []
 
-            return receive
+    def make_caller():
+        n = len(made)
+        made.append(n)
+        faulty = fault if n == slot else None
+        peers = [Peer(stalled=faulty == "stalled")]
 
-        def call(self, body, **kwargs):
-            log.append(("call", int(body), threading.current_thread()))
-            done.release()
+        def connect():
+            if len(peers) > 1 or faulty != "never connects":
+                return PairConnection(peers[-1], connected)
+            return PairConnection(peers[-1], connected, slow_s=3)
 
-    clock = SimulatedClock(SESSION.open)
-    dispatcher = shadow.Dispatcher(Caller, stream.Inbox(clock), clock, workers=4)
-    dispatcher.dispatch(Runner(), [Job(n) for n in range(6)])  # 4 and 5 share callers 0, 1
-    for _ in range(6):
-        assert done.acquire(timeout=10)
+        caller = PersistentCaller("k" * 20, clock, connect=connect)
+        caller.peers = peers
+        if faulty == "stalled":
+            caller._dead = lambda caller=caller: caller._connection is None
+        return caller
+
+    dispatcher = shadow.Dispatcher(make_caller, inbox, clock, workers=4 * per_model)
+    usable = 4 * per_model - (fault == "never connects")
+    dispatcher.warm()
+    end = time.monotonic() + 10
+    while dispatcher.ready_connections() < usable:
+        assert time.monotonic() < end
+        time.sleep(0.005)
+    if fault == "stale":  # hung up after the last readiness check
+        dispatcher._pools[PINNED_MODELS[0]][slot].caller.peers[0].far.shutdown(socket.SHUT_RDWR)
+    before = len(connected)
+    kappa = clock.now()
+    jobs = [Job(m, k * 100 + n, kappa) for k, m in enumerate(PINNED_MODELS) for n in range(20)]
+    rules = Rules(clock)
+    began = time.perf_counter()
+    dispatcher.dispatch(rules, jobs)
+    took_ms = (time.perf_counter() - began) * 1000
+    outcomes: dict = {}
+    end = time.monotonic() + 10
+    while len(outcomes) < len(jobs):
+        assert time.monotonic() < end, f"{len(outcomes)} of {len(jobs)} published"
+        for _, _, _, (job, outcome, _) in inbox.drain(0.01, everything=True):
+            assert job.n not in outcomes
+            outcomes[job.n] = outcome
+    during = connected[before:]
     dispatcher.stop()
+    return rules, outcomes, took_ms, during
+
+
+def failures(outcomes):
+    return {n: o.failure for n, o in outcomes.items() if o.failure}
+
+
+def test_every_call_of_the_peak_bar_leaves_on_time():
+    rules, outcomes, took_ms, during = fan_out()
+    assert failures(outcomes) == {} and not during
+    assert max(rules.sent.values()) < 60 and took_ms < 20
+
+
+@pytest.mark.parametrize("slot", [0, 1, 19])
+def test_one_stalled_warm_socket_costs_only_its_own_call(slot):
+    """The reviewer's case: it held the one writer for a second and 79 calls were lost."""
+    rules, outcomes, took_ms, during = fan_out("stalled", slot)
+    assert took_ms < 20 and not during  # the dispatching thread never waits
+    assert list(failures(outcomes).values()) == ["unsent_late"]
+    (n,) = failures(outcomes)
+    assert n < 100 and outcomes[n].sent_at is None  # the first model's, counted unsent
+    others = [at for k, at in rules.sent.items() if k != n]
+    assert len(others) == 79 and max(others) < 60
+
+
+def test_a_stalled_tls_write_is_given_up_at_the_deadline_without_blocking(tmp_path):
+    """The same on TLS, where a full socket raises rather than returns."""
+    certificate, key = dispatch_load._certificate(tmp_path)
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(certificate, key)
+    client = ssl.create_default_context(cafile=certificate)
+    client.check_hostname = False
+    near, far = socket.socketpair()
+    accepted: list = []
+    thread = threading.Thread(
+        target=lambda: accepted.append(server.wrap_socket(far, server_side=True))
+    )
+    thread.start()
+    tls = client.wrap_socket(near, server_hostname="localhost")
+    thread.join(10)
+    tls.setblocking(False)
+    with contextlib.suppress(BlockingIOError):  # fill the socket under TLS; nobody reads
+        while True:
+            os.write(tls.fileno(), b"x" * 65536)
+    tls.settimeout(1.0)
+    send = Send(tls, SESSION.open, b"y" * 2000)
+    began = time.perf_counter()
+    assert [send.push(), send.push()] == [False, False]
+    assert (time.perf_counter() - began) * 1000 < 20
+    tls.close()
+    accepted[0].close()
+
+
+def test_a_stale_connection_costs_only_its_call_and_nothing_connects_to_send():
+    rules, outcomes, took_ms, during = fan_out("stale", slot=3)
+    assert took_ms < 20 and during == []  # no TCP or TLS setup anywhere near kappa
+    assert list(failures(outcomes).values()) == ["unsent_late"]
+    assert len(rules.sent) == 79 and max(rules.sent.values()) < 60
+
+
+def test_a_connection_that_never_comes_up_delays_nothing():
+    rules, outcomes, took_ms, during = fan_out("never connects", slot=0)
+    assert took_ms < 20 and during == []
+    assert list(failures(outcomes).values()) == ["unsent_late"]
+    assert len(rules.sent) == 79 and max(rules.sent.values()) < 60
+
+
+def test_the_dispatching_thread_touches_no_socket(monkeypatch):
+    touched: list = []
     me = threading.current_thread()
-    writes = [(n, thread) for what, n, thread in log if what == "write"]
-    assert writes == [(0, me), (1, me), (3, me)]  # in the given order, here
-    assert [what for what, _, _ in log[:3]] == ["write"] * 3  # before any worker woke
-    assert sorted((what, n) for what, n, thread in log if thread is not me) == [
-        ("call", 2),  # a handshake never holds up the others
-        ("call", 4),  # its caller already has a request in flight
-        ("call", 5),
-        ("read", 0),
-        ("read", 1),
-        ("read", 3),
-    ]
+    for owner, name in (
+        (PersistentCaller, "warm"),
+        (PersistentCaller, "ready"),
+        (PersistentCaller, "start"),
+        (PersistentCaller, "close"),
+    ):
+        plain = getattr(owner, name)
+
+        def spy(self, *args, _plain=plain, _name=name):
+            if threading.current_thread() is me:
+                touched.append(_name)
+            return _plain(self, *args)
+
+        monkeypatch.setattr(owner, name, spy)
+    fan_out()
+    assert touched == []
+
+
+def test_a_dropped_connection_is_rebuilt_by_the_next_warm_not_by_a_call():
+    clock = SteadyClock()
+    inbox = stream.Inbox(clock)
+    connected: list = []
+    peers: list = []
+
+    def connect():
+        peers.append(Peer())
+        return PairConnection(peers[-1], connected)
+
+    dispatcher = shadow.Dispatcher(
+        lambda: PersistentCaller("k" * 20, clock, connect=connect), inbox, clock, workers=4
+    )
+    warm_up(dispatcher, 4)
+    for peer in peers:
+        peer.far.shutdown(socket.SHUT_RDWR)
+    job = Job(PINNED_MODELS[0], 1, clock.now())
+    dispatcher.dispatch(Rules(clock), [job])
+    end = time.monotonic() + 10
+    while not (items := inbox.drain(0.01, everything=True)):
+        assert time.monotonic() < end
+    assert items[0][3][1].failure == "unsent_late" and len(connected) == 4
+    warm_up(dispatcher, 4)  # the scheduled check before the next bar
+    assert len(connected) == 8 and all(t is not threading.current_thread() for t in connected)
+    dispatcher.stop()
 
 
 def test_no_automatic_collection_during_a_session_and_scheduled_ones_between_snapshots():
@@ -160,6 +329,6 @@ def test_snapshot_to_last_send_under_recorded_rate_load(tmp_path, loopback):
     result = dispatch_load.run(tmp_path, bars=1, rate=1150, preroll_s=4)
     print(json.dumps(result, default=str))
     assert result["price_calls"] == 80 and not result["internal_errors"], result
-    assert result["written_by_driver"] == "80/80", result
+    assert result["written_without_blocking"] == 80, result
     assert result["unsent"] == 0, result
     assert result["snapshot_to_last_send_ms"]["max"] < 50, result
