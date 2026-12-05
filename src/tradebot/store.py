@@ -13,6 +13,7 @@ nanoseconds; `ts_ns` keeps the exact value. Column names of bars, quotes and new
 `tradebot.market` where it has them.
 """
 
+import contextlib
 import fcntl
 import json
 import os
@@ -181,20 +182,30 @@ def read_arrays(path: Path, sql_columns: str, where: str, order: str) -> dict:
         return db.execute(query, [str(path)]).fetchnumpy()
 
 
-def write_private(permit: Permit, path: Path, content: bytes) -> None:
-    """The founder's provisional file (D-0031): replaced atomically, mode 0600, where
-    `Permit.require_private_file` allows."""
-    path = permit.require_private_file(path)
+def write_private(permit: Permit, content: bytes) -> None:
+    """The founder's provisional file (D-0031), at the one path
+    `Permit.require_private_file` gives: published atomically, mode 0600. The directory is
+    opened once, never through a link, and both names are relative to it."""
+    path = permit.require_private_file()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, staged = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    staged = f".{path.name}.{os.getpid()}.{threading.get_ident()}.partial"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     try:
-        with os.fdopen(descriptor, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(content)
-        os.replace(staged, path)
+        descriptor = os.open(staged, flags, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staged, path.name, src_dir_fd=folder, dst_dir_fd=folder)
+            os.fsync(folder)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(staged, dir_fd=folder)
     finally:
-        if os.path.lexists(staged):
-            os.unlink(staged)
+        os.close(folder)
 
 
 def write_once(permit: Permit, path: Path, content: bytes) -> None:

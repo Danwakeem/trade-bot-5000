@@ -47,6 +47,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from tradebot import provisional
 from tradebot.decision import PINNED_MODELS, choose_pin
 
 WINDOW_START = date(2026, 11, 17)  # plan §1.3
@@ -368,16 +369,25 @@ class Permit:
             raise GateError("the manifest is reached through a link")
         return folder / name
 
-    def require_private_file(self, path: Path) -> Path:
-        """For `store.write_private` alone: an evaluation file OUTSIDE the data directory
-        and outside every git checkout."""
+    def require_private_file(self) -> Path:
+        """For `store.write_private` alone: the ONE fixed file of D-0031, under the real
+        home directory. Nothing below home may be a link, and it may not lie in a git work
+        tree or in the data directory. No caller can choose another path."""
         self.require_m0()
-        real, data = Path(path).resolve(), self.paths.root.resolve()
-        if data == real or data in real.parents:
+        relative = provisional.default_path().relative_to(Path.home())
+        home = Path.home().resolve()
+        path = home / relative
+        current = home
+        for part in relative.parts:
+            current = current / part
+            if os.path.islink(current):
+                raise GateError("the private file is reached through a symbolic link")
+        data = self.paths.root.resolve()
+        if data in path.parents:
             raise GateError("the private file would be inside the data directory")
-        if any((folder / ".git").exists() for folder in real.parents):
-            raise GateError("the private file would be inside a git checkout")
-        return Path(path)
+        if any(os.path.lexists(folder / ".git") for folder in path.parents):
+            raise GateError("the private file would be inside a git work tree")
+        return path
 
     def require_call_log(self, name: str) -> Path:
         """The only place an append-only log may be opened: `<base>/calib/calls/<name>.jsonl`,

@@ -38,12 +38,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data", type=Path, default=data, help="data directory, read only")
     parser.add_argument("--dist", type=Path, default=REPO / "web" / "dist")
     parser.add_argument("--port", type=int, default=PORT)
-    parser.add_argument(
-        "--provisional",
-        type=Path,
-        default=provisional.default_path(),
-        help="the founder's provisional file (D-0031)",
-    )
     args = parser.parse_args(argv)
     with redact.guard():
         password = take_password(os.environ)
@@ -60,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
             summaries,
             args.dist,
             report=report,
-            provisional_file=args.provisional,
+            provisional_file=provisional.default_path(),
         )
         try:
             server = Server(app, args.port)

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tradebot import store
+from tradebot import store, strictjson
 from tradebot.afterclose import SealError, sealed_completions, summary_path
 from tradebot.decision import PINNED_MODELS
 from tradebot.download import Unit
@@ -47,17 +47,19 @@ class SessionStatus:
     status: str
     resolved: bool  # §7.6 rule 3: evaluations may pass this session
     entries: list | None = field(default=None, repr=False)  # the SEALED completion entries
+    sha256: str | None = None  # the hash the coverage record names for them
 
 
 def session_status(paths: Paths, day: date, final: bool = False) -> SessionStatus:
     """What the coverage record and the sealed log say. With `final`, a mismatch raises."""
     try:
-        record = json.loads(summary_path(paths, day).read_text())
-        assert isinstance(record, dict)
+        record = strictjson.loads(summary_path(paths, day).read_text())
     except FileNotFoundError:
         return SessionStatus(UNRESOLVED, False)
     except Exception:
         record = {}  # unreadable: below, there is no hash to trust
+    if not isinstance(record, dict):
+        record = {}
     if record.get("unsealable") is True:
         return SessionStatus(UNSEALABLE, True)
     resolved = record.get("resolved") is True
@@ -73,9 +75,10 @@ def session_status(paths: Paths, day: date, final: bool = False) -> SessionStatu
             return SessionStatus(MISMATCHED, resolved or record.get("completed") is True)
         return SessionStatus(UNRESOLVED, False)  # being retried
     if not resolved:
-        return SessionStatus(UNRESOLVED, False, entries)
+        return SessionStatus(UNRESOLVED, False, entries, record["completion_log_sha256"])
     sample = record.get("sample_day") is True
-    return SessionStatus(SAMPLE if sample else NOT_SAMPLE, True, entries)
+    status = SAMPLE if sample else NOT_SAMPLE
+    return SessionStatus(status, True, entries, record["completion_log_sha256"])
 
 
 def _ns(stamp: datetime | None) -> int | None:
@@ -139,7 +142,9 @@ def load_session(db, session: Session, entries: Sequence[list] | None) -> Loaded
         record = next((r for r in rows if not commit_outage(written(r), session.sigma(i))), rows[0])
         chosen[i, symbol] = (record["run_id"], record, written(record))
 
-    calls = _rows(db, "SELECT * FROM calls WHERE session = ? ORDER BY sent_at, run_id, seq", day)
+    # Dispatch order: the recorder's sequence number within a run, as live processing breaks
+    # ties between receipts (step 1). Across runs: by run, whose ID starts with its start time.
+    calls = _rows(db, "SELECT * FROM calls WHERE session = ? ORDER BY run_id, seq", day)
     news_rows = _rows(db, "SELECT * FROM decisions WHERE session = ? AND variant = 'news'", day)
     # A case whose record never reached the log was still computed and dispatched.
     for call in calls:
@@ -220,7 +225,7 @@ def load_session(db, session: Session, entries: Sequence[list] | None) -> Loaded
             Answer(
                 _ns(call["received_at"]),
                 _ns(call["sent_at"]),
-                n,  # dispatch order
+                n,  # position in dispatch order (run, seq)
                 model,
                 call["class"],
                 call["score"] if price else None,

@@ -188,6 +188,8 @@ def test_nothing_but_the_manifest_writer_can_reach_the_manifest():
     assert _callers("write_manifest") == {("calibrate.py", "_write_manifest")}
     # The one writer outside the data directory is the founder's file (D-0031, T-0012).
     assert _callers("require_private_file") == {("store.py", "write_private")}
+    # ...and it takes no path: the one fixed file is the gate's to name.
+    assert [a.arg for a in functions["write_private"].args.args] == ["permit", "content"]
     assert _callers("write_private") == {("evaluate.py", "evaluate")}
 
 

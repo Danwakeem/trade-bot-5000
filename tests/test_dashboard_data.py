@@ -82,6 +82,28 @@ def test_only_counts_are_taken_from_the_evaluators_readiness_file(tmp_path):
     assert sent["coverage"]["strategies"] == [] and sent["dropped"] == 2
 
 
+@pytest.mark.parametrize(
+    "name", ["readiness.json", "model_status.json", "coverage/2026-12-01.json"]
+)
+def test_a_json_file_with_a_duplicate_key_is_not_read_at_all(tmp_path, name):
+    shadow = make_shadow(tmp_path)
+    entry = {"model": MODEL, "variant": "news", "trades": 7, "sample_days": 2}
+    (shadow / "readiness.json").write_text(json.dumps({"official": False, "strategies": [entry]}))
+    before = summarize(shadow)
+    path = shadow / name
+    # The same content with one key repeated: refused whole, not merged.
+    text = path.read_text()
+    key, value = next(iter(json.loads(text).items()))
+    path.write_text("{" + f"{json.dumps(key)}: {json.dumps(value)}, " + text[1:])
+    after = summarize(shadow)
+    if name == "readiness.json":
+        assert before["coverage"]["strategies"] and not after["coverage"]["strategies"]
+    elif name == "model_status.json":
+        assert {m["status"] for m in after["models"]} == {"unknown"}
+    else:
+        assert before["coverage"]["sample_days"] == 1 and after["coverage"]["sample_days"] == 0
+
+
 def test_nothing_from_forbidden_columns_or_fields_reaches_the_summary(tmp_path):
     shadow = make_shadow(tmp_path)
     with duckdb.connect(str(shadow / "decisions.duckdb"), config=DUCKDB_CONFIG) as db:

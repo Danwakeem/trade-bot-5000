@@ -27,13 +27,21 @@ from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
-from tradebot import b4, provisional, sealed, store
+from tradebot import b4, provisional, sealed, store, strictjson
 from tradebot import schedule as sch
 from tradebot.alpaca_data import AlpacaData
 from tradebot.costs import ZERO, Costs, exact
 from tradebot.dashboard import snapshot
 from tradebot.decision import PINNED_MODELS
-from tradebot.gate import M0, WINDOW_START, GateError, Permit, authorize, manifest_hash
+from tradebot.gate import (
+    M0,
+    WINDOW_START,
+    GateError,
+    Paths,
+    Permit,
+    authorize,
+    manifest_hash,
+)
 from tradebot.market import ET
 from tradebot.news import SYMBOLS
 from tradebot.sessions import Session
@@ -71,20 +79,28 @@ def load_m2(root: Path, m0: M0) -> Decimal | None:
     path = Path(root) / "manifest" / "M2.json"
     if not os.path.lexists(path):
         return None
+    refused = GateError("M2 exists but is not valid")
     try:
         if path.is_symlink() or path.parent.is_symlink():
-            raise ValueError
-        document = json.loads(path.read_bytes())
+            raise refused
+        document = strictjson.loads(path.read_bytes())
+        # Explicit checks, never `assert`: `python -O` must not skip them.
+        if not isinstance(document, dict) or set(document) != {"manifest", "sha256", "body"}:
+            raise refused
         body = document["body"]
-        assert set(document) == {"manifest", "sha256", "body"}
-        assert set(body) == {"m0_sha256", "cat_per_share"}
-        assert document["manifest"] == "M2" and body["m0_sha256"] == m0.sha256
-        assert document["sha256"] == manifest_hash(body)
-        assert isinstance(body["cat_per_share"], str)
+        if not isinstance(body, dict) or set(body) != {"m0_sha256", "cat_per_share"}:
+            raise refused
+        if document["manifest"] != "M2" or body["m0_sha256"] != m0.sha256:
+            raise refused
+        if document["sha256"] != manifest_hash(body):
+            raise refused
+        if not isinstance(body["cat_per_share"], str):
+            raise refused
         rate = Decimal(body["cat_per_share"])
-        assert rate.is_finite() and rate >= 0
+        if not (rate.is_finite() and rate >= 0):
+            raise refused
     except Exception:
-        raise GateError("M2 exists but is not valid") from None
+        raise refused from None
     return rate
 
 
@@ -100,7 +116,7 @@ def load_b4(root: Path, m0: M0) -> tuple[b4.Fit | None, Threshold | None]:
     if "not_computable" in entry:
         return None, None
     try:
-        document = json.loads((Path(root) / "manifest" / "b4_no_news.json").read_bytes())
+        document = strictjson.loads((Path(root) / "manifest" / "b4_no_news.json").read_bytes())
         fitted = b4.frozen(document, entry["coefficients_sha256"])
     except Exception:
         raise GateError("the B4 fit is missing or does not match M0") from None
@@ -325,6 +341,72 @@ def counts(
     }
 
 
+# --- the fixed selection: S* and its sample (§7.6) ---------------------------------------
+#
+# The first evaluation that finds S* writes it ONCE, with its counts and the seal hash of
+# every sample day. From then on nothing is re-selected or recounted: a seal or hash
+# mismatch found later is only the final run's "integrity failure" (`check_selected_seals`).
+
+SELECTION = "readiness-selection.json"  # under <data>/shadow/
+_SELECTION_KEYS = {"m0_sha256", "cat_per_share", "sample", "counts"}
+
+
+def selection_path(paths: Paths) -> Path:
+    return paths.shadow / SELECTION
+
+
+def load_selection(permit: Permit, rate: Decimal | None) -> dict | None:
+    """The fixed selection, or None if S* has never been found. One that is unreadable, or
+    was made under another M0 or CAT rate, is an error: it is never silently replaced."""
+    path = selection_path(permit.paths)
+    if not os.path.lexists(path):
+        return None
+    refused = GateError("the fixed readiness selection (S*) is unreadable or does not match")
+    try:
+        document = strictjson.loads(path.read_bytes())
+        body = document["body"]
+        if set(document) != {"sha256", "body"} or set(body) != _SELECTION_KEYS:
+            raise refused
+        if document["sha256"] != manifest_hash(body):
+            raise refused
+        if body["m0_sha256"] != permit.require_m0().sha256:
+            raise refused
+        if rate is None or Decimal(body["cat_per_share"]) != rate:
+            raise refused
+        if type(body["counts"]["trigger_session"]) is not int:
+            raise refused
+    except Exception:
+        raise refused from None
+    return body
+
+
+def fix_selection(permit: Permit, ev: Evaluation, summary: dict, rate: Decimal) -> None:
+    """Create the selection. `store.write_once` never replaces an existing one."""
+    trigger = summary["trigger_session"]
+    body = {
+        "m0_sha256": permit.require_m0().sha256,
+        "cat_per_share": str(rate),
+        "sample": [
+            {"date": d.isoformat(), "completion_log_sha256": ev.statuses[d].sha256}
+            for d in ev.sample_days()
+            if ev.numbers[d] <= trigger
+        ],
+        "counts": summary,
+    }
+    document = {"sha256": manifest_hash(body), "body": body}
+    store.write_once(permit, selection_path(permit.paths), json.dumps(document).encode())
+
+
+def check_selected_seals(paths: Paths, selection: Mapping) -> None:
+    """The final run's integrity check (§7.6), over the fixed sample: every sealed log must
+    still match its coverage record, and that must still name the hash fixed with S*."""
+    for entry in selection["sample"]:
+        day = date.fromisoformat(entry["date"])
+        status = sealed.session_status(paths, day, final=True)
+        if status.sha256 != entry["completion_log_sha256"]:
+            raise sealed.IntegrityFailure(f"integrity failure: sealed log of {day}")
+
+
 # --- B1 ----------------------------------------------------------------------------------
 
 
@@ -512,31 +594,38 @@ def evaluate(
     data: Path,
     calendar,
     now: datetime,
-    provisional_path: Path,
     report: Callable[[str], None] = print,
     symbols: Sequence[str] = SYMBOLS,
     replicates: int = 1000,
 ) -> int:
-    """Process every sealed session. Idempotent: it recomputes and replaces its outputs."""
+    """Process every sealed session. Idempotent: it recomputes and replaces its outputs,
+    except the selection of S*, which is made once."""
     permit = authorize(Path(data), smoke=False)
     m0 = permit.require_m0()
     rate = load_m2(permit.paths.root, m0)
+    selection = load_selection(permit, rate)
     # Before M2 the CAT rate is unknown: provisional output counts it as zero.
     costs = Costs(cat_per_share=ZERO if rate is None else rate)
     sessions = calendar_sessions(calendar)
     instant = store.to_ns(now)
     ev = simulate(permit, sessions, instant, costs, symbols)
-    if ev is None:
+    if ev is None and selection is None:
         report("nothing to evaluate: no recorded session has been through after-close")
         return 0
     # Counts first, from the simulation alone: nothing provisional can reach them.
-    summary = counts(ev, sessions, instant, rate is not None, now)
+    if selection is None:
+        summary = counts(ev, sessions, instant, rate is not None, now)
+        if summary["trigger_session"] is not None:
+            fix_selection(permit, ev, summary, rate)
+    else:  # fixed at S*: never re-selected or recounted
+        summary = selection["counts"]
     store.write_json(permit, permit.paths.shadow / "readiness.json", summary)
     for line in count_lines(summary):
         report(line)
-    document = provisional_document(permit, ev, costs, replicates)
-    store.write_private(permit, provisional_path, provisional.encode(document))
-    report("the founder's provisional file was replaced (its content is not shown)")
+    if ev is not None:
+        document = provisional_document(permit, ev, costs, replicates)
+        store.write_private(permit, provisional.encode(document))
+        report("the founder's provisional file was replaced (its content is not shown)")
     return 0
 
 
@@ -568,7 +657,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         now = datetime.now(UTC)
         calendar = AlpacaData().calendar(WINDOW_START, now.astimezone(ET).date())
-        return evaluate(args.data, calendar, now, provisional.default_path())
+        return evaluate(args.data, calendar, now)
     except (GateError, sealed.IntegrityFailure) as error:
         print(f"refused: {error}", file=sys.stderr)
     except KeyboardInterrupt:

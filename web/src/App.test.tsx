@@ -84,8 +84,12 @@ test('the provisional page is labelled and shows only the served fields', async 
   expect(await screen.findByText('Decision model')).toBeTruthy()
   expect(screen.getByText('Provisional — not the test')).toBeTruthy()
   const cells = [...view.container.querySelectorAll('tbody td')].map((c) => c.textContent)
+  const heads = [...view.container.querySelectorAll('thead th')].map((c) => c.textContent)
+  expect(heads).toEqual(
+    ['Strategy', 'Model', 'News', 'Trades', 'Gross', 'Spread', 'Fees', 'Model cost', 'Net'],
+  )
   expect(cells).toEqual(
-    ['Decision model', 'jev-1.14', 'with', '25', '1.3', '0.5', '0.3', '0.1', '0.4', '±10'],
+    ['Decision model', 'jev-1.14', 'with', '25', '1.3', '0.5', '0.3', '0.1', '0.4'],
   )
 })
 

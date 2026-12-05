@@ -4,7 +4,6 @@ probabilities and judgment content are never selected. From M0 only the pinned i
 are kept, so that a served name is shown only if it is exactly the pinned one.
 """
 
-import json
 import threading
 import time
 from collections.abc import Callable
@@ -12,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as clock_time
 from pathlib import Path
 
+from tradebot import strictjson
 from tradebot.dashboard import allow, snapshot
 from tradebot.decision import PINNED_MODELS
 from tradebot.gate import load_m0
@@ -76,7 +76,7 @@ def pinned_identities(data_root: Path) -> dict[str, tuple[str, str]]:
 
 def _read_json(path: Path) -> dict | None:
     try:
-        value = json.loads(path.read_text())
+        value = strictjson.loads(path.read_text())
     except (OSError, ValueError):
         return None
     return value if isinstance(value, dict) else None

@@ -1,11 +1,15 @@
 """T-0012: sealed shadow sessions through the simulator. Synthetic data only."""
 
+import ast
+import hashlib
+import itertools
 import json
 import logging
 import math
 import os
 import stat
 import subprocess
+import sys
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -28,12 +32,13 @@ from study_helpers import (
 )
 
 from tradebot import afterclose, b4, evaluate, provisional, sealed, store
+from tradebot import schedule as sch
 from tradebot.afterclose import after_close
 from tradebot.costs import Costs
 from tradebot.decision import PINNED_MODELS
 from tradebot.features import PLAN_FEATURES
-from tradebot.gate import GateError, authorize
-from tradebot.sessions import SEC, Session, et_ns
+from tradebot.gate import GateError, authorize, manifest_hash
+from tradebot.sessions import MS, SEC, Session, et_ns
 from tradebot.shadowlog import ShadowLog
 from tradebot.simulator import CLOSED
 from tradebot.strategies import Hold, b1_daily, b1_hold
@@ -52,16 +57,19 @@ def simulate(study):
     return evaluate.simulate(study.permit, SESSIONS, INSTANT, FREE, SYMBOLS)
 
 
-def page_path(tmp_path):
-    """Beside the data directory, as the real file is outside it."""
-    return tmp_path.parent / f"{tmp_path.name}-config" / "provisional.json"
+@pytest.fixture(autouse=True)
+def home(tmp_path_factory, monkeypatch):
+    """Every test writes the founder's file under a home of its own, never the real one."""
+    folder = tmp_path_factory.mktemp("home").resolve()
+    monkeypatch.setenv("HOME", str(folder))
+    return folder
 
 
-def run(study, tmp_path, replicates=5, now=NOW):
+def run(study, replicates=5, now=NOW):
     """The whole command on synthetic data; returns (output lines, readiness, page file)."""
-    lines, page = [], page_path(tmp_path)
+    lines, page = [], provisional.default_path()
     code = evaluate.evaluate(
-        study.root, CALENDAR, now, page, lines.append, SYMBOLS, replicates=replicates
+        study.root, CALENDAR, now, lines.append, SYMBOLS, replicates=replicates
     )
     assert code == 0
     readiness = json.loads((study.paths.shadow / "readiness.json").read_text())
@@ -244,7 +252,7 @@ def test_a_sealed_log_that_does_not_match_its_hash_excludes_the_session(tmp_path
     ev = simulate(study)
     assert ev.statuses[DAY].status == sealed.MISMATCHED and ev.statuses[DAY].resolved
     assert ev.result.positions(JEV, Z) == [] and ev.sample_days() == []
-    _, readiness, _ = run(study, tmp_path)
+    _, readiness, _ = run(study)
     assert trades(readiness)["trades"] == trades(readiness)["sample_days"] == 0
 
 
@@ -294,7 +302,7 @@ def test_official_counts_are_zero_while_the_first_session_is_unresolved(tmp_path
     study.session(DAYS[0], seal=False)
     study.session(DAYS[1])
     study.m2()
-    _, readiness, _ = run(study, tmp_path)
+    _, readiness, _ = run(study)
     assert readiness["official"] and readiness["evaluated_through_session"] == 0
     assert all(s["trades"] == s["sample_days"] == 0 for s in readiness["strategies"])
     assert simulate(study).qualifying(JEV, Z)  # day 2's trade exists, but waits its turn
@@ -305,7 +313,7 @@ def test_trades_accumulate_session_by_session(tmp_path):
     for day in DAYS:
         study.session(day)
     study.m2()
-    _, readiness, _ = run(study, tmp_path)
+    _, readiness, _ = run(study)
     assert readiness["evaluated_through_session"] == 3 and readiness["trigger_session"] is None
     assert (trades(readiness)["trades"], trades(readiness)["sample_days"]) == (3, 3)
     ev = simulate(study)
@@ -320,13 +328,13 @@ def test_official_readiness_is_refused_before_m2(tmp_path):
     study.session()
     with pytest.raises(GateError, match="M2"):
         evaluate.official_readiness(simulate(study), SESSIONS, INSTANT, False)
-    lines, readiness, _ = run(study, tmp_path)
+    lines, readiness, _ = run(study)
     assert readiness["label"] == "provisional counts, not readiness"
     assert readiness["official"] is False
     assert readiness["evaluated_through_session"] is None and readiness["trigger_session"] is None
     assert lines[0] == "== provisional counts, not readiness =="
     study.m2()
-    lines, readiness, _ = run(study, tmp_path)
+    lines, readiness, _ = run(study)
     assert readiness["official"] is True and lines[0] == "== official readiness counts =="
 
 
@@ -339,7 +347,7 @@ def test_a_wrong_m2_is_an_error_not_an_absent_one(tmp_path, changes):
     study.session()
     study.m2(**changes)
     with pytest.raises(GateError, match="M2"):
-        run(study, tmp_path)
+        run(study)
 
 
 def test_m2_sets_the_cat_rate(tmp_path):
@@ -471,7 +479,7 @@ def row(page, strategy, model=JEV, variant="no_news"):
 def test_the_provisional_values_of_a_hand_checked_trade(tmp_path):
     study = Study(tmp_path)
     study.session()
-    _, _, path = run(study, tmp_path)
+    _, _, path = run(study)
     page = provisional.read(path)
     got = row(page, "decision")
     # Fill 39 @ 50.02 on 50.00/50.02 (mid 50.01); stop at 49.94 on 49.94/49.96 (mid 49.95).
@@ -538,27 +546,72 @@ def test_anything_outside_the_d0031_list_is_refused_everywhere(tmp_path, documen
     assert provisional.read(path) is None
 
 
-def test_the_file_is_owner_only_and_never_inside_a_checkout_or_the_data(tmp_path):
+def test_the_file_is_the_one_fixed_path_and_owner_only(tmp_path, home):
     permit = Study(tmp_path / "data").permit
-    path = tmp_path / "config" / "provisional.json"
+    path = home / ".config" / "trade-bot-5000" / "provisional.json"
     content = provisional.encode({"rows": [GOOD]})
-    store.write_private(permit, path, content)
-    store.write_private(permit, path, content)  # replaced
+    store.write_private(permit, content)
+    store.write_private(permit, content)  # replaced atomically
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert provisional.read(path) == {"rows": [GOOD]}
     assert os.listdir(path.parent) == ["provisional.json"]
+    with pytest.raises(TypeError):
+        store.write_private(permit, path, content)  # no caller chooses a path
     path.chmod(0o644)
     assert provisional.read(path) is None
-    (tmp_path / "repo" / ".git").mkdir(parents=True)
-    refused = [tmp_path / "repo" / "p.json", REPO / "provisional.json"]
-    for target in (*refused, tmp_path / "data" / "provisional.json"):
-        with pytest.raises(GateError, match="checkout|data directory"):
-            store.write_private(permit, target, content)
-        assert not target.exists()
-    link = tmp_path / "link.json"
-    store.write_private(permit, tmp_path / "real.json", content)
-    link.symlink_to(tmp_path / "real.json")
-    assert provisional.read(link) is None
+
+
+@pytest.mark.parametrize("where", ["home", "config", "folder"])
+def test_a_path_inside_a_git_work_tree_is_refused(tmp_path, home, where):
+    permit = Study(tmp_path).permit
+    folder = home / ".config" / "trade-bot-5000"
+    folder.mkdir(parents=True)
+    top = {"home": home, "config": home / ".config", "folder": folder}[where]
+    if where == "config":
+        (top / ".git").write_text("gitdir: elsewhere")  # a linked work tree
+    else:
+        (top / ".git").mkdir()
+    with pytest.raises(GateError, match="work tree"):
+        store.write_private(permit, provisional.encode({"rows": []}))
+    assert not (folder / "provisional.json").exists()
+
+
+@pytest.mark.parametrize("target_exists", [False, True])
+@pytest.mark.parametrize("link", ["file", "folder", "config"])
+def test_a_symlink_anywhere_below_home_is_refused(tmp_path, home, link, target_exists):
+    """The reviewer's case: a link in a checkout pointing outside it, and the reverse."""
+    permit = Study(tmp_path / "data").permit
+    checkout = tmp_path / "repo"
+    (checkout / ".git").mkdir(parents=True)
+    config = home / ".config"
+    folder = config / "trade-bot-5000"
+    path = {"file": folder / "provisional.json", "folder": folder, "config": config}[link]
+    target = checkout / "target"
+    if target_exists:
+        target.write_text("kept") if link == "file" else target.mkdir()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    with pytest.raises(GateError, match="symbolic link"):
+        store.write_private(permit, provisional.encode({"rows": []}))
+    assert path.is_symlink()
+    assert sorted(p.name for p in checkout.rglob("*")) == sorted(
+        [".git"] + (["target"] if target_exists else [])
+    )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"rows": [{"extra": true}], "rows": []}',
+        '{"rows": [], "rows": []}',
+        '{"rows": [%s]}' % (json.dumps(GOOD)[:-1] + ', "net_bps": 0.2}'),
+    ],
+)
+def test_a_duplicate_key_refuses_the_whole_file(tmp_path, raw):
+    path = tmp_path / "provisional.json"
+    path.write_text(raw)
+    path.chmod(0o600)
+    assert provisional.read(path) is None
 
 
 def test_the_default_file_is_in_the_config_directory_of_home(monkeypatch, tmp_path):
@@ -582,7 +635,7 @@ def test_no_value_reaches_output_logs_the_data_directory_or_the_repository(tmp_p
     study = Study(tmp_path / "data")
     study.session(features={"10:15:00": {"ret_15m_bps": 20.0}})
     before = tree()
-    lines, _, path = run(study, tmp_path)
+    lines, _, path = run(study)
     assert tree() == before
     captured = capfd.readouterr()
     values = values_of(path)
@@ -597,22 +650,20 @@ def test_no_value_reaches_output_logs_the_data_directory_or_the_repository(tmp_p
             assert repr(value)[:8] not in text, where
         for word in (*provisional.VALUES, "pnl", "-3.17"):
             assert word not in text, where
-    assert (
-        captured.out == "" and path == page_path(tmp_path) and not path.is_relative_to(study.root)
-    )
+    assert captured.out == "" and path.is_file() and not path.is_relative_to(study.root)
 
 
 def test_the_counts_do_not_depend_on_the_provisional_page(tmp_path, monkeypatch):
     study = Study(tmp_path)
     study.session()
-    _, with_page, _ = run(study, tmp_path)
+    _, with_page, _ = run(study)
 
     def refuse(*args, **kwargs):
         raise RuntimeError("no page")
 
     monkeypatch.setattr(evaluate, "provisional_document", refuse)
     with pytest.raises(RuntimeError):
-        run(study, tmp_path)
+        run(study)
     assert json.loads((study.paths.shadow / "readiness.json").read_text()) == with_page
 
 
@@ -620,9 +671,9 @@ def test_running_twice_gives_the_same_outputs_and_leaves_the_log_alone(tmp_path)
     study = Study(tmp_path)
     study.session()
     before = (study.paths.log.read_bytes(), sorted(os.listdir(study.root / "manifest")))
-    _, first, path = run(study, tmp_path)
+    _, first, path = run(study)
     page = path.read_bytes()
-    _, second, path = run(study, tmp_path)
+    _, second, path = run(study)
     assert (first, page) == (second, path.read_bytes())
     assert (study.paths.log.read_bytes(), sorted(os.listdir(study.root / "manifest"))) == before
 
@@ -646,12 +697,163 @@ def test_a_failure_prints_its_type_and_nothing_of_its_message(monkeypatch, capsy
 
 def test_nothing_recorded_means_nothing_is_written(tmp_path):
     study = Study(tmp_path)
-    lines, page = [], page_path(tmp_path)
-    assert evaluate.evaluate(study.root, CALENDAR, NOW, page, lines.append, SYMBOLS) == 0
-    assert lines[0].startswith("nothing to evaluate") and not page.exists()
+    lines = []
+    assert evaluate.evaluate(study.root, CALENDAR, NOW, lines.append, SYMBOLS) == 0
+    assert lines[0].startswith("nothing to evaluate") and not provisional.default_path().exists()
     assert not (study.paths.shadow / "readiness.json").exists()
 
 
 def test_without_m0_nothing_is_evaluated(tmp_path):
     with pytest.raises(GateError, match="M0"):
-        evaluate.evaluate(tmp_path, CALENDAR, NOW, tmp_path / "p.json", print, SYMBOLS)
+        evaluate.evaluate(tmp_path, CALENDAR, NOW, print, SYMBOLS)
+
+
+# --- S* is fixed once found (§7.6) -------------------------------------------------------
+
+
+def two_ready_sessions(root, monkeypatch):
+    """Minima scaled to one trade and one day: S* is session 1."""
+    monkeypatch.setattr(sch, "MIN_TRADES", 1)
+    monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
+    study = Study(root)
+    for day in DAYS[:2]:
+        study.session(day, models=PINNED_MODELS)
+    study.m2()
+    return study
+
+
+def unchanged(readiness):
+    return {k: v for k, v in readiness.items() if k != "generated_at"}
+
+
+def test_a_mismatch_after_s_star_moves_nothing_and_fails_the_final_check(tmp_path, monkeypatch):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    _, first, _ = run(study)
+    assert first["trigger_session"] == 1 and trades(first)["sample_days"] == 1
+    fixed = evaluate.selection_path(study.paths).read_bytes()
+    selection = evaluate.load_selection(study.permit, Decimal(0))
+    assert [e["date"] for e in selection["sample"]] == [DAYS[0].isoformat()]
+    evaluate.check_selected_seals(study.paths, selection)
+
+    tamper(study, DAYS[0])  # found after S*
+    lines, second, _ = run(study)
+    assert unchanged(second) == unchanged(first)  # S* stays 1; the session stays in
+    assert "trigger session S*: 1" in lines
+    assert evaluate.selection_path(study.paths).read_bytes() == fixed
+    with pytest.raises(sealed.IntegrityFailure):
+        evaluate.check_selected_seals(study.paths, selection)
+
+
+def test_a_coverage_record_rewritten_after_s_star_fails_the_final_check(tmp_path, monkeypatch):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    run(study)
+    selection = evaluate.load_selection(study.permit, Decimal(0))
+    tamper(study, DAYS[0])
+    record = afterclose.summary_path(study.paths, DAYS[0])
+    new = hashlib.sha256(afterclose.seal_path(study.paths, DAYS[0]).read_bytes()).hexdigest()
+    store.write_json(
+        study.permit, record, json.loads(record.read_text()) | {"completion_log_sha256": new}
+    )
+    with pytest.raises(sealed.IntegrityFailure):
+        evaluate.check_selected_seals(study.paths, selection)
+
+
+def test_a_mismatch_before_s_star_excludes_the_session(tmp_path, monkeypatch):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    tamper(study, DAYS[0])  # before any evaluation has found S*
+    _, readiness, _ = run(study)
+    assert readiness["trigger_session"] == 2
+    assert [s["status"] for s in readiness["sessions"]] == [sealed.MISMATCHED, sealed.SAMPLE]
+    selection = evaluate.load_selection(study.permit, Decimal(0))
+    assert [e["date"] for e in selection["sample"]] == [DAYS[1].isoformat()]
+
+
+def test_a_selection_that_does_not_match_is_refused_not_replaced(tmp_path, monkeypatch):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    run(study)
+    path = evaluate.selection_path(study.paths)
+    fixed = path.read_bytes()
+    study.m2("0.000009")  # another CAT rate
+    with pytest.raises(GateError, match="S\\*"):
+        run(study)
+    study.m2()
+    for broken in (b"{}", fixed.replace(b'"trigger_session": 1', b'"trigger_session": 2')):
+        path.write_bytes(broken)
+        with pytest.raises(GateError, match="S\\*"):
+            run(study)
+        assert path.read_bytes() == broken
+
+
+# --- tied receipts (step 1) --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+@pytest.mark.parametrize("mismatch_seq", [0, 2])
+def test_tied_receipts_are_processed_in_dispatch_order(tmp_path, order, mismatch_seq):
+    """Three replies received at one instant, written to the log in any order and sent in
+    the reverse of their sequence: the recorded sequence alone orders them."""
+    study = Study(tmp_path)
+    study.session(models=())
+    i = index(DAY, "10:15:00")
+    kappa = Session(DAY).kappa(i)
+    received = kappa + 600 * MS
+    price = {PINNED_MODELS[0]: None, PINNED_MODELS[1]: None}
+    seqs = [s for s in range(3) if s != mismatch_seq]
+    rows = [
+        study.call(DAY, i, model, "no_news", 0.9, seq=seq, sent=kappa + (3 - seq) * MS,
+                   received=received)
+        for model, seq in zip(price, seqs, strict=True)
+    ]  # fmt: skip
+    rows.append(
+        study.call(DAY, None, JEV, None, None, kind="news", klass="mismatch", seq=mismatch_seq,
+                   sent=kappa + (3 - mismatch_seq) * MS, received=received)
+    )  # fmt: skip
+    for n in order:
+        study.add("calls", rows[n])
+    ev = simulate(study)
+    assert ev.result.freezes == {JEV: received}
+    recorded = {model for model, _ in ev.result.decisions.get((DAY, i, SYMBOL), {})}
+    # JEV's price reply counts only if it was dispatched before its own mismatch.
+    expected = {PINNED_MODELS[1]} | (set() if mismatch_seq == 0 else {JEV})
+    assert recorded == expected
+
+
+# --- validation never rests on assert ----------------------------------------------------
+
+
+@pytest.mark.parametrize("flags", [[], ["-O"], ["-OO"]])
+def test_an_unsealed_m2_is_refused_under_python_optimisation(tmp_path, flags):
+    study = Study(tmp_path)
+    path = study.root / "manifest" / "M2.json"
+    code = (
+        "import sys; from pathlib import Path\n"
+        "from tradebot import evaluate; from tradebot.gate import load_m0, GateError\n"
+        "root = Path(sys.argv[1])\n"
+        "try:\n"
+        "    evaluate.load_m2(root, load_m0(root))\n"
+        "except GateError:\n"
+        "    sys.exit(7)\n"
+    )
+
+    def check():
+        command = [sys.executable, *flags, "-c", code, str(study.root)]
+        return subprocess.run(command, capture_output=True).returncode
+
+    good = {"m0_sha256": study.permit.m0.sha256, "cat_per_share": "0"}
+    for document in (
+        {"body": {"cat_per_share": "0"}},
+        {"manifest": "M2", "sha256": "0" * 64, "body": good},
+        {"manifest": "M0", "sha256": manifest_hash(good), "body": good},
+    ):
+        path.write_text(json.dumps(document))
+        assert check() == 7, document
+    path.write_text('{"body": 1, "body": 2}')
+    assert check() == 7
+    study.m2()
+    assert check() == 0
+
+
+def test_no_product_code_uses_assert():
+    for path in (REPO / "src").rglob("*.py"):
+        nodes = ast.walk(ast.parse(path.read_text()))
+        assert not [n.lineno for n in nodes if isinstance(n, ast.Assert)], path.name

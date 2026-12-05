@@ -3,6 +3,7 @@
 # Prints counts only and writes data/shadow/readiness.json and the founder's file
 # ~/.config/trade-bot-5000/provisional.json. NO AGENT MAY READ THAT FILE (D-0031).
 # Runs through scripts/with-keys for the paper calendar. Run it after after-close.
+# --data does not move the founder's file: to run on synthetic data, set HOME too.
 #
 #   scripts/evaluate-sessions [--data DIR]
 set -euo pipefail
@@ -10,7 +11,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 case ${1-} in
   -h | --help)
-    sed -n '2,7s/^# \{0,1\}//p' "$0"
+    sed -n '2,8s/^# \{0,1\}//p' "$0"
     exit 0
     ;;
 esac

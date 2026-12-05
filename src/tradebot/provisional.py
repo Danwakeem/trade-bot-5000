@@ -15,6 +15,7 @@ import os
 import stat
 from pathlib import Path
 
+from tradebot import strictjson
 from tradebot.decision import PINNED_MODELS
 
 VARIANTS = ("no_news", "news")
@@ -87,6 +88,6 @@ def read(path: Path) -> dict | None:
             if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
                 return None
             raw = handle.read(MAX_BYTES + 1)
-        return check(json.loads(raw)) if len(raw) <= MAX_BYTES else None
+        return check(strictjson.loads(raw)) if len(raw) <= MAX_BYTES else None
     except Exception:  # never let a message carry the content
         return None
