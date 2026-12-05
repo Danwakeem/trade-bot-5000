@@ -1,6 +1,8 @@
 """Synthetic sessions, pins and replies for the edge-test tests. All numbers are invented."""
 
 import json
+import threading
+import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -145,6 +147,29 @@ def earlier(sessions=20, volume=100.0) -> list[dict]:
 
 
 NEXT_SESSION = parse_calendar([{"date": "2026-12-08", "open": "09:30", "close": "16:00"}])[0]
+
+
+class Warm:
+    """A fake price caller that is always connected."""
+
+    def warm(self):
+        pass
+
+    def ready(self):
+        return True
+
+    def close(self):
+        pass
+
+
+def warm_up(dispatcher, count):
+    """Warm every connection and wait: a call without a warm one is never sent."""
+    end = time.monotonic() + 10
+    dispatcher.warm()
+    while dispatcher.ready_connections() < count:
+        dispatcher.warm()  # one still reading an answer was skipped
+        assert time.monotonic() < end, "connections did not warm"
+        threading.Event().wait(0.005)
 
 
 class World:

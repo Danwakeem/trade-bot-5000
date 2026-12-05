@@ -10,7 +10,7 @@ import threading
 from datetime import timedelta
 
 import pytest
-from plan_helpers import JEV, SESSION, World, identity, ms, news_reply
+from plan_helpers import JEV, SESSION, World, identity, ms, news_reply, warm_up
 
 from tradebot import shadow, stream
 from tradebot.decision import CallOutcome, PersistentCaller, classify
@@ -90,6 +90,7 @@ class Session:
         self.dispatcher._publish(self.runner, self.news_job, outcome)
 
     def snapshot(self, i):
+        warm_up(self.dispatcher, 8)  # in a session, scheduled before each kappa
         jobs = self.runner.snapshot(i)
         self.news[i] = self.runner._cases[i]["AAPL"]["news"][JEV]
         self.dispatcher.dispatch(self.runner, jobs)

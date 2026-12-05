@@ -56,6 +56,8 @@ a=$(cat "$A/com.tradebot5000.after-close.plist" 2>/dev/null)
 has "$s" "<key>Hour</key><integer>7</integer><key>Minute</key><integer>25</integer>" && ok || bad "Chicago session time"
 has "$a" "<key>Hour</key><integer>15</integer><key>Minute</key><integer>25</integer>" && ok || bad "Chicago after-close time"
 [ "$(grep -c '<key>Weekday</key>' <<<"$s")" -eq 5 ] && ok || bad "five weekdays"
+has "$s" "<key>ProcessType</key><string>Interactive</string>" && ok || bad "session job not Interactive"
+has "$a" "<key>ProcessType</key><string>Standard</string>" && ok || bad "after-close job type"
 has "$s$a" "KeepAlive" && bad "KeepAlive present" || ok
 has "$s$a" "RunAtLoad" && bad "RunAtLoad present" || ok
 has "$a" "shadow-session after-close" && ok || bad "after-close subcommand"

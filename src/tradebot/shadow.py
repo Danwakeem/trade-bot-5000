@@ -4,6 +4,8 @@ Shadow mode places NO ORDERS: there is no broker, order type or trading request 
 """
 
 import argparse
+import contextlib
+import gc
 import logging
 import multiprocessing
 import os
@@ -18,8 +20,10 @@ from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures import wait as wait_for
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 from tradebot import redact, store, stream
@@ -36,6 +40,7 @@ from tradebot.decision import (
     KEY_PATH,
     PINNED_MODELS,
     SESSION_ESTIMATE_USD,
+    CallOutcome,
     PersistentCaller,
     api_get,
     classify,
@@ -54,7 +59,14 @@ from tradebot.shadowlog import ShadowLog
 
 PRICE_WORKERS = 4 * len(SYMBOLS) * 2  # peak: 80 price calls at one bar close (plan §8.4)
 WARM_BEFORE = timedelta(seconds=8)
+RECHECK_BEFORE = timedelta(seconds=2)  # time to rebuild what closed since it was warmed
 FINALIZE_AFTER = timedelta(seconds=4)
+# Never sleep up to an event on one long timer: macOS under launchd fires those up to
+# 150 ms late (T-0013), which loses a whole bar unless a frame happens to wake the driver.
+NEAR_S = 0.4  # from this long before an event, wait in short slices
+SLICE_S = 0.001
+RETRY_S = 0.002  # between attempts on a socket that was full
+COLLECT_PHASE = timedelta(seconds=30)  # after each minute: as far from tau and kappa as can be
 HISTORY_SESSIONS = 25  # at least the 20 earlier full sessions rel_volume_5m needs
 SMOKE_BUDGET_USD = 0.05
 
@@ -91,8 +103,27 @@ class Classifier:
         self._pool.shutdown(wait=True, cancel_futures=True)
 
 
+@dataclass(eq=False)
+class _Slot:
+    """One connection and the thread that connects it and reads its answers. `state` says
+    who may use the caller: "cold" and "ready" are idle, "taken" belongs to a call."""
+
+    caller: object
+    work: queue.SimpleQueue = field(default_factory=queue.SimpleQueue)
+    state: str = "cold"
+    thread: threading.Thread | None = None
+
+
 class Dispatcher:
-    """One thread and connection per concurrent price call, and one news worker per model."""
+    """The price calls, built so that no transport failure spreads (T-0013).
+
+    The driver only puts each model's calls on that model's queue. The model's SENDER
+    writes them on connections already warm, never blocking: one that cannot take its bytes
+    is retried, without holding up the others, until kappa+100 ms and is then unsent. Each
+    connection's own thread does everything that can block: connecting, TLS and reading the
+    answer. A call with no warm connection is unsent; nothing is ever connected to send it.
+
+    News has one worker per model."""
 
     def __init__(
         self,
@@ -104,35 +135,186 @@ class Dispatcher:
     ):
         self._make_caller, self._inbox, self._clock = make_caller, inbox, clock
         self._classifier = classifier
-        self._queues = [queue.SimpleQueue() for _ in range(workers)]
-        self._threads = [
-            threading.Thread(target=self._price_worker, args=(q,), daemon=True)
-            for q in self._queues
+        each = -(-workers // len(PINNED_MODELS))
+        self._pools = {m: [_Slot(make_caller()) for _ in range(each)] for m in PINNED_MODELS}
+        self._lock = threading.Lock()  # slot states only; never held across I/O
+        self._outboxes = {m: queue.SimpleQueue() for m in PINNED_MODELS}
+        self._threads = []
+        for slot in self._slots():
+            slot.thread = threading.Thread(target=self._connection, args=(slot,), daemon=True)
+            self._threads.append(slot.thread)
+        self._senders = [
+            threading.Thread(target=self._sender, args=(m,), daemon=True) for m in PINNED_MODELS
         ]
         self._news_threads: list[threading.Thread] = []
         self._stop_news = threading.Event()
-        for thread in self._threads:
+        for thread in self._threads + self._senders:
             thread.start()
 
-    def _price_worker(self, jobs: queue.SimpleQueue) -> None:
-        caller = self._make_caller()
-        while True:
-            item = jobs.get()
-            if item is None:
-                caller.close()
+    def _slots(self):
+        return (slot for pool in self._pools.values() for slot in pool)
+
+    def ready_connections(self) -> int:
+        return sum(slot.state == "ready" for slot in self._slots())
+
+    def warm(self) -> None:
+        """Have every idle connection checked, and rebuilt if need be, in the background."""
+        for slot in self._slots():
+            slot.work.put(self._prepare)
+
+    def dispatch(self, runner: SessionRunner, jobs: Sequence) -> None:
+        """Hand over, in the given order. Never blocks and touches no socket."""
+        for model in PINNED_MODELS:
+            mine = [job for job in jobs if job.model == model]
+            if mine:
+                self._outboxes[model].put((runner, mine))
+
+    # --- the connection's thread ---------------------------------------------------
+
+    def _connection(self, slot: _Slot) -> None:
+        while (work := slot.work.get()) is not None:
+            try:
+                work(slot)
+            except Exception as error:  # a thread that dies would lose every later call
+                print(f"price connection error: {error_class(error)}", file=sys.stderr)
+        slot.caller.close()
+
+    def _prepare(self, slot: _Slot) -> None:
+        with self._lock:
+            if slot.state == "taken":
                 return
-            job, runner = item if item != "warm" else ("warm", None)
-            if job == "warm":
-                caller.warm()
-                continue
-            self._call(caller, runner, job)
+            slot.state = "cold"
+        slot.caller.warm()
+        self._release(slot)
+
+    def _release(self, slot: _Slot) -> None:
+        state = "ready" if slot.caller.ready() else "cold"
+        with self._lock:
+            slot.state = state
+
+    def _receive(self, runner, job, sent_at, slot: _Slot) -> None:
+        try:
+            slot.caller.receive(sent_at, self._publisher(runner, job), self._inbox.lock)
+        finally:
+            self._release(slot)
+
+    # --- the model's sender ----------------------------------------------------------
+
+    def _sender(self, model: str) -> None:
+        while (item := self._outboxes[model].get()) is not None:
+            self._write(self._pools[model], *item)
+
+    def _take(self, pool: list[_Slot]) -> _Slot | None:
+        """A warm connection. One found closed is dropped, to be rebuilt by `warm`."""
+        for slot in pool:
+            with self._lock:
+                if slot.state != "ready":
+                    continue
+                slot.state = "taken"
+            try:
+                usable = slot.caller.ready()
+            except Exception:
+                usable = False
+            if usable:
+                return slot
+            self._drop(slot)
+        return None
+
+    def _drop(self, slot: _Slot) -> None:
+        try:
+            slot.caller.close()
+        except Exception as error:
+            print(f"price close error: {error_class(error)}", file=sys.stderr)
+        finally:
+            with self._lock:
+                slot.state = "cold"
+
+    def _write(self, pool: list[_Slot], runner, jobs: Sequence) -> None:
+        """Whatever raises, every job gets one outcome and no connection stays taken."""
+        unsent: dict[int, str] = {}  # published once nothing more is to be written
+        held: dict[int, tuple] = {}  # (slot, send): taken here and not yet handed on
+        done: set[int] = set()  # the connection's side publishes, or has
+        broke = "client_error:unknown"
+        try:
+            for k, job in enumerate(jobs):
+                slot = self._take(pool)
+                if slot is None:
+                    unsent[k] = "unsent_no_connection"
+                    continue
+                held[k] = (slot, None)
+                try:
+                    send = slot.caller.start(job.body, lambda at, j=job: runner.may_send(j, at))
+                except Exception as error:
+                    print(f"price request error: {error_class(error)}", file=sys.stderr)
+                    self._drop(held.pop(k)[0])
+                    unsent[k] = f"client_error:{error_class(error)}"
+                    continue
+                if isinstance(send, str):  # refused: nothing written, the connection is good
+                    del held[k]
+                    with self._lock:
+                        slot.state = "ready"
+                    unsent[k] = send
+                    continue
+                held[k] = (slot, send)
+                self._push(runner, job, k, held, done)
+            while held:  # sockets that were full: until kappa+100, beside one another
+                # A pause, not `select`: a socket reported writable that still takes
+                # nothing would make this loop spin and starve the other senders.
+                time.sleep(RETRY_S)
+                for k in list(held):
+                    self._push(runner, jobs[k], k, held, done, retry=True, unsent=unsent)
+        except Exception as error:
+            broke = f"client_error:{error_class(error)}"
+            print(f"price sender error: {error_class(error)}", file=sys.stderr)
+        finally:
+            for k, job in enumerate(jobs):
+                if k in done:
+                    continue
+                sent_at = None
+                if k in held:
+                    slot, send = held.pop(k)
+                    sent_at = getattr(send, "sent_at", None)
+                    self._drop(slot)
+                outcome = CallOutcome(sent_at, None, None, None, None, unsent.get(k, broke))
+                try:
+                    with self._inbox.lock:
+                        self._publisher(runner, job)(outcome)
+                except Exception as error:  # the rest are still published
+                    print(f"price publish error: {error_class(error)}", file=sys.stderr)
+
+    def _push(self, runner, job, k, held, done, retry=False, unsent=None) -> None:
+        """One attempt at what is held for job `k`; it stays held if the socket is full."""
+        slot, send = held[k]
+        try:
+            if retry and (why := runner.may_send(job, self._clock.now())):
+                del held[k]
+                unsent[k] = why
+                self._drop(slot)  # part of a request may be in it
+                return
+            if not send.push():
+                return
+        except Exception as error:  # as `call` records it: connection_error, client_error
+            slot.caller.failed(error, send.sent_at, self._publisher(runner, job), self._inbox.lock)
+            del held[k]
+            done.add(k)
+            with self._lock:
+                slot.state = "cold"
+            return
+        slot.work.put(partial(self._receive, runner, job, send.sent_at))
+        del held[k]
+        done.add(k)
+
+    # --- results and news ------------------------------------------------------------
+
+    def _publisher(self, runner, job):
+        return lambda outcome: self._publish(runner, job, outcome)
 
     def _call(self, caller, runner, job) -> None:
         """The receipt time and the publication share the inbox lock: receipt order."""
         caller.call(
             job.body,
             may_send=lambda at: runner.may_send(job, at),
-            publish=lambda outcome: self._publish(runner, job, outcome),
+            publish=self._publisher(runner, job),
             lock=self._inbox.lock,
             sending=runner.send_lock(job),
         )
@@ -140,15 +322,6 @@ class Dispatcher:
     def _publish(self, runner, job, outcome) -> None:
         pending = self._classifier.submit(runner, job, outcome) if self._classifier else None
         self._inbox.put("result", job.kind, (job, outcome, pending), at=outcome.received_at)
-
-    def warm(self) -> None:
-        for jobs in self._queues:
-            jobs.put("warm")
-
-    def dispatch(self, runner: SessionRunner, jobs: Sequence) -> None:
-        """In the given order, one per worker."""
-        for n, job in enumerate(jobs):
-            self._queues[n % len(self._queues)].put((job, runner))
 
     def start_news(self, runner: SessionRunner) -> None:
         for model in PINNED_MODELS:
@@ -172,8 +345,12 @@ class Dispatcher:
     def stop(self) -> None:
         """Wait for calls in flight; nothing new is started."""
         self._stop_news.set()
-        for jobs in self._queues:
-            jobs.put(None)
+        for outbox in self._outboxes.values():
+            outbox.put(None)
+        for thread in self._senders:  # they hand work to the connections: first
+            thread.join(5)
+        for slot in self._slots():
+            slot.work.put(None)
         for thread in self._threads + self._news_threads:
             thread.join(5)
 
@@ -249,7 +426,7 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
         when, action = pending[0]
         now = clock.now()  # read before draining: if over, the drain has all of `when`
         wait = (when - now).total_seconds()
-        timeout = 0 if wait < 0 else min(max(wait, 0.001), 0.2)
+        timeout = wait_slice(wait)
         if held:  # something may be waiting only for its classification
             timeout = min(timeout, 0.005)
         held += inbox.drain(timeout)
@@ -264,6 +441,42 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
     process(runner, held)
 
 
+def wait_slice(wait_s: float) -> float:
+    """How long the driver may block when its next event is `wait_s` away."""
+    if wait_s < 0:
+        return 0
+    return min(wait_s - NEAR_S, 0.2) if wait_s > NEAR_S + SLICE_S else SLICE_S
+
+
+@contextlib.contextmanager
+def collector_paused():
+    """No automatic garbage collection: a full one stops every thread for tens of
+    milliseconds, at any moment. `collect_events` collects between snapshots instead.
+    What exists now is set aside, so that those collections stay short."""
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.freeze()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+        if was_enabled:
+            gc.enable()
+
+
+def collect_events(session: Session, start: datetime, end: datetime) -> list[tuple]:
+    """A collection in the middle of every minute from `start` to `end`."""
+    minute = timedelta(minutes=1)
+    at = session.open + COLLECT_PHASE
+    at += -((at - start) // minute) * minute  # the first such instant not before `start`
+    events = []
+    while at < end:
+        events.append((at, gc.collect))
+        at += minute
+    return events
+
+
 def bar_events(
     session: Session,
     bars: Sequence[int],
@@ -274,6 +487,7 @@ def bar_events(
     events = []
     for i in bars:
         events.append((session.kappa(i) - WARM_BEFORE, dispatcher.warm))
+        events.append((session.kappa(i) - RECHECK_BEFORE, dispatcher.warm))
         events.append(
             (session.kappa(i), lambda i=i: dispatcher.dispatch(runner, runner.snapshot(i)))
         )
@@ -471,9 +685,11 @@ def run_session(
             while at < end:
                 events.append((at, check_clock))
                 at += timedelta(minutes=30)
+        events += collect_events(session, now, end)
         events.append((session.close, runner.close))
         events.append((end, lambda: None))
-        drive([e for e in events if e[0] <= end], runner, inbox, clock)
+        with collector_paused():
+            drive([e for e in events if e[0] <= end], runner, inbox, clock)
     finally:
         if stop_streams:
             stop_streams()
