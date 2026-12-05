@@ -25,6 +25,7 @@ from tradebot.download import Unit
 from tradebot.gate import Paths
 from tradebot.news import SYMBOLS
 from tradebot.sessions import Session
+from tradebot.shadowlog import TABLES
 from tradebot.simulator import Answer, Case, commit_outage
 from tradebot.strategies import NO_NEWS, WITH_NEWS
 from tradebot.support import Tick
@@ -325,9 +326,24 @@ class SymbolQuotes:
 
 
 def log_days(db) -> set[date]:
-    """The sessions the shadow recorder ran in."""
-    rows = db.execute("SELECT session FROM runs UNION SELECT session FROM snapshots").fetchall()
-    return {date.fromisoformat(r[0]) for r in rows}
+    """The sessions the shadow log holds any row of."""
+    union = " UNION ".join(f"SELECT session FROM {table}" for table in TABLES)
+    return {date.fromisoformat(r[0]) for r in db.execute(union).fetchall()}
+
+
+def file_days(paths: Paths) -> set[date]:
+    """The sessions with execution-quote files, finished or not, or recorded stream files.
+    Bars are left out: the next sessions' warm-up downloads them too."""
+    out = set()
+    folders = [*paths.market.glob("quotes/feed=*/date=*"), *paths.shadow.glob("recorded/date=*")]
+    for folder in folders:
+        try:
+            day = date.fromisoformat(folder.name.removeprefix("date="))
+        except ValueError:
+            continue
+        if any(p.is_file() for p in folder.rglob("*")):
+            out.add(day)
+    return out
 
 
 def coverage_days(shadow: Path) -> set[date]:

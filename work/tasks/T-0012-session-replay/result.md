@@ -67,22 +67,22 @@ This supersedes rounds 2 and 3 where they differ. `status.session_status(Inputs)
 | # | Condition | Outcome | Plan |
 | --- | --- | --- | --- |
 | 1 | no coverage, but the ledger or genesis knows it | refuse (coverage missing) | §1.7 sealed log |
-| 2 | no coverage, but a seal or execution data exists | refuse (coverage missing) | §1.7, §7.6 rule 3 |
+| 2 | no coverage, but something of the session exists | refuse (coverage missing) | §1.7, §7.6 rule 3 |
 | 3 | no coverage, nothing, still inside the retry window | pending | §7.6 rule 3 |
 | 4 | no coverage, nothing, window over | refuse (coverage missing) | §7.6 rule 3 |
-| 5 | a seal that is named or relied on has no file | refuse (seal missing) | §1.7 hash check |
-| 6 | already excluded: for good | excluded | §1.7 excluded from then on |
-| 7 | already unsealable: terminal | unsealable | §1.7 permanent seal failure |
-| 8 | record unreadable or not a written form | refuse (coverage record unreadable) | §1.7; C8.5 |
-| 9 | completed sample day, seal now wrong: excluded, still resolved | excluded (sealed log does not match its hash) | §1.7 hash check |
-| 10 | completed sample day whose execution data is gone | refuse (execution data of a sample day is missing) | §1.7 execution coverage |
-| 11 | mismatch, retries over: excluded | excluded (sealed log does not match its hash) | §1.7 hash check; §7.6 rule 3 |
-| 12 | mismatch, retries still due | pending (sealed log does not match its hash) | §7.6 rule 3 |
-| 13 | finished record disagrees with the files | refuse (stored flags contradict the files) | §1.7 sample day |
-| 14 | completed sample day, all as before | sample_day | §1.7 sample day |
-| 15 | completed sample day that no longer computes as one | refuse (stored flags contradict the files) | §1.7 sample day |
-| 16 | after-close sealed and has not finished | pending | §1.7 sealed before download |
-| 17 | terminal unsealable record, retries over | unsealable | §1.7 permanent seal failure |
+| 5 | terminal unsealable, retries over: any seal hash left in the record is ignored | excluded; unsealable | §1.7 permanent seal failure; §7.6 |
+| 6 | a seal that is named or relied on has no file | refuse (seal missing) | §1.7 hash check |
+| 7 | already excluded: for good | excluded | §1.7 excluded from then on |
+| 8 | already unsealable: terminal | unsealable | §1.7 permanent seal failure |
+| 9 | record unreadable or not a written form | refuse (coverage record unreadable) | §1.7; C8.5 |
+| 10 | completed sample day, seal now wrong: excluded, still resolved | excluded (sealed log does not match its hash) | §1.7 hash check |
+| 11 | completed sample day whose execution data is gone | refuse (execution data of a sample day is missing) | §1.7 execution coverage |
+| 12 | mismatch, retries over: excluded | excluded (sealed log does not match its hash) | §1.7 hash check; §7.6 rule 3 |
+| 13 | mismatch, retries still due | pending (sealed log does not match its hash) | §7.6 rule 3 |
+| 14 | finished record disagrees with the files | refuse (stored flags contradict the files) | §1.7 sample day |
+| 15 | completed sample day, all as before | sample_day | §1.7 sample day |
+| 16 | completed sample day that no longer computes as one | refuse (stored flags contradict the files) | §1.7 sample day |
+| 17 | after-close sealed and has not finished | pending | §1.7 sealed before download |
 | 18 | claims unsealable too early | refuse (stored flags contradict the files) | §1.7 permanent seal failure |
 | 19 | claims unsealable before the fifth later close | pending | §7.6 rule 3 |
 | 20 | no verified seal yet: being retried | pending | §1.7 a seal that fails is retried |
@@ -92,16 +92,18 @@ This supersedes rounds 2 and 3 where they differ. `status.session_status(Inputs)
 | 24 | download incomplete after every retry | excluded (download incomplete) | §7.6 rule 3 |
 | 25 | download incomplete, retries still due | pending | §7.6 rule 3 |
 
-Tests enumerate all 26,880 input combinations against a second, independently written version of the table, and every present/absent/true/false combination of the stored flags.
+Tests enumerate all 53,760 input combinations against a second, independently written version of the table, and every present/absent/true/false combination of the stored flags.
 
 After S\* the ledger's statuses are final; only a missing coverage, seal or sample-day data stops a run.
 
-Changes of behaviour and judgement calls:
+Round 5 rules (replacing the round-4 notes on behaviour):
 
-- An unreadable or partial coverage record, and a contradicting flag, now **refuse** the run before S\* (round 2 excluded them).
-- A shadow session with no coverage, no seal and no data **refuses** once 5 later sessions have closed. After-close only retries sessions that have a record, so a day on which it never ran needs `scripts/shadow-session after-close --date D`.
-- If after-close is interrupted between a finished download and its record, or the evaluator runs while it is writing, the run may refuse until after-close completes.
-- Sessions after the last one with any trace (log, coverage, seal, ledger) are not examined.
+- **Unsealable wins.** A terminal unsealable record (never completed, 5 retries, 5 later closes) is unsealable whatever seal hash it still names. A completed sample day is not reopened this way.
+- **Prefix only.** Sessions are read and judged one at a time in order; evaluation N simulates sessions up to N. Nothing about a later session can affect it or S\* at N. After S\*, a missing file inside S\*'s prefix still stops a run; later sessions are ignored. A refusal before S\* ends the run with no counts and no page; evaluations already completed stay in the ledger.
+- **Evidence** of a session: its coverage, seal, execution-quote files with or without sidecars, recorded stream files, or any shadow-log row. With any of them and no coverage, the run refuses. Bars are not counted (later sessions' warm-up downloads them). So a run between a close and the end of after-close refuses.
+- **Catch-up** (`scripts/shadow-session after-close --date D`) is needed for an expected shadow day with no trace at all once five later sessions have closed; before that it is pending.
+- A run that meets an after-close write refuses and commits nothing about that session.
+- Sessions after the last one with any trace are not examined. Quote files alone do not start the study (history downloads create them).
 
 ## Acceptance criteria
 

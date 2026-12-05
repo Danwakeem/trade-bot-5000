@@ -47,7 +47,10 @@ class Inputs:
     execution_ok: bool  # recomputed: §1.7 execution coverage, every symbol
     support_ok: bool  # recomputed: §1.7, at least half the eligible cases, C8.5 outages
     contradiction: bool  # a finished record's flags disagree with the recomputation
-    claims_unsealable: bool  # the record's terminal "unsealable" (§1.7)
+    # any other file or row of the session: quote files with or without their marker,
+    # recorded stream files, shadow-log rows
+    traces: bool
+    claims_unsealable: bool  # the record's terminal "unsealable", never completed (§1.7)
     retries_used: bool  # the record lists all 5 retries
     window_over: bool  # 5 later regular sessions have closed (calendar)
 
@@ -101,8 +104,9 @@ TABLE: tuple[Row, ...] = (
     ("no coverage, but the ledger or genesis knows it", "§1.7 sealed log",
      lambda i: i.coverage == "absent" and i.recorded != NEW,
      _gives(REFUSE, NO_COVERAGE)),
-    ("no coverage, but a seal or execution data exists", "§1.7, §7.6 rule 3",
-     lambda i: i.coverage == "absent" and (i.seal != "absent" or i.downloads != "none"),
+    ("no coverage, but something of the session exists", "§1.7, §7.6 rule 3",
+     lambda i: i.coverage == "absent"
+     and (i.seal != "absent" or i.downloads != "none" or i.traces),
      _gives(REFUSE, NO_COVERAGE)),
     ("no coverage, nothing, still inside the retry window", "§7.6 rule 3",
      lambda i: i.coverage == "absent" and not i.window_over,
@@ -110,6 +114,11 @@ TABLE: tuple[Row, ...] = (
     ("no coverage, nothing, window over", "§7.6 rule 3",
      lambda i: i.coverage == "absent",
      _gives(REFUSE, NO_COVERAGE)),
+    ("terminal unsealable, retries over: any seal hash left in the record is ignored",
+     "§1.7 permanent seal failure; §7.6",
+     lambda i: i.claims_unsealable and i.retries_used and i.window_over
+     and i.recorded != SAMPLE_DAY,
+     lambda i: Outcome(EXCLUDED if i.recorded == EXCLUDED else UNSEALABLE, distrusted=True)),
     ("a seal that is named or relied on has no file", "§1.7 hash check",
      lambda i: i.seal == "gone",
      _gives(REFUSE, NO_SEAL)),
@@ -148,11 +157,8 @@ TABLE: tuple[Row, ...] = (
     ("after-close sealed and has not finished", "§1.7 sealed before download",
      lambda i: i.coverage == "sealing",
      _gives(PENDING)),
-    ("terminal unsealable record, retries over", "§1.7 permanent seal failure",
-     lambda i: i.claims_unsealable and i.retries_used and i.window_over and i.seal != "verified",
-     _gives(UNSEALABLE, distrusted=True)),
     ("claims unsealable too early", "§1.7 permanent seal failure",
-     lambda i: i.claims_unsealable and not (i.retries_used and i.seal != "verified"),
+     lambda i: i.claims_unsealable and not i.retries_used,
      _gives(REFUSE, CONTRADICTION)),
     ("claims unsealable before the fifth later close", "§7.6 rule 3",
      lambda i: i.claims_unsealable,

@@ -182,6 +182,7 @@ def inputs_of(
     previous: Mapping | None,
     later_closes: int,
     symbols: Sequence[str],
+    traces: bool,
 ) -> status.Inputs:
     """Everything the table asks, recomputed from the files (§1.7)."""
     paths, feed = permit.paths, permit.require_m0().exec_feed
@@ -224,7 +225,8 @@ def inputs_of(
         and status.contradicts(
             record, seal == "verified", downloads == "complete", execution_ok, support_ok
         ),
-        claims_unsealable=record.get("unsealable") is True,
+        traces=traces,
+        claims_unsealable=record.get("unsealable") is True and record.get("completed") is False,
         retries_used=len(record.get("retried_after", [])) >= sch.RETRIES,
         window_over=later_closes >= sch.RETRIES,
     )
@@ -253,53 +255,6 @@ def _view(entry: Mapping | None, found: sealed.Evidence) -> sealed.SessionStatus
         entry["seal_sha256"],
         hashes_of(found),
     )
-
-
-def decide(
-    permit: Permit,
-    book: ledger.Ledger,
-    db,
-    sessions: Sequence[Session],
-    closed: Sequence[date],
-    symbols: Sequence[str],
-) -> dict[date, sealed.SessionStatus]:
-    """Bring the ledger up to date (never after S*) and read each session's status from it."""
-    known = book.listed() | book.sessions()
-    statuses = {}
-    for session in sessions:
-        day = session.date
-        previous = known.get(day)
-        found = sealed.evidence(permit.paths, day)
-        later = sum(d > day for d in closed)
-        inputs = inputs_of(permit, db, session, found, previous, later, symbols)
-        outcome = status.session_status(inputs)
-        entry = previous if previous is not None and "status" in previous else None
-        if book.trigger is None:
-            if outcome.kind == status.REFUSE:
-                raise GateError(f"session {day}: refusing: {outcome.reason}")
-            new = {
-                "status": outcome.kind,
-                # a final status keeps the reason it was given
-                "reason": outcome.reason or (entry["reason"] if entry else None),
-                "distrusted": outcome.distrusted,
-                "seal_sha256": (previous or {}).get("seal_sha256") or found.sha256,
-            }
-            if outcome.kind == status.PENDING and inputs.coverage == "absent":
-                new = None  # nothing exists to record yet
-            if new and (entry is None or any(entry[k] != v for k, v in new.items())):
-                book.append("session", date=day.isoformat(), read=hashes_of(found), **new)
-                entry = book.entries[-1]
-        elif previous is not None and outcome.reason in (
-            status.NO_COVERAGE,
-            status.NO_SEAL,
-            status.LOST_DATA,
-        ):
-            raise GateError(f"session {day}: refusing: {outcome.reason}")
-        statuses[day] = _view(entry, found)
-    return statuses
-
-
-# --- the simulation ----------------------------------------------------------------------
 
 
 @dataclass
@@ -354,6 +309,94 @@ class Evaluation:
         return out
 
 
+class Refusal(GateError):
+    """A session of the prefix cannot be judged."""
+
+
+class Study:
+    """The sessions from the first shadow one, judged ONE AT A TIME in session order. An
+    evaluation of session N judges and simulates sessions up to N and nothing later: what
+    is wrong with a later session cannot touch it (§7.6)."""
+
+    def __init__(self, permit, book, db, calendar, now: int, costs: Costs, symbols):
+        m0, paths = permit.require_m0(), permit.paths
+        self.permit, self.book, self.db = permit, book, db
+        self.costs, self.symbols = costs, symbols
+        self.numbers = {s.date: n for n, s in enumerate(calendar, 1)}
+        self.closed = [s for s in calendar if s.close < now]
+        self.known = book.listed() | book.sessions()
+        logged = sealed.log_days(db)
+        started = logged | sealed.coverage_days(paths.shadow) | sealed.seal_days(paths.shadow)
+        self.traces = logged | sealed.file_days(paths)
+        # Downloaded history alone does not start the study.
+        began = [s.date for s in self.closed if s.date in started | set(self.known)]
+        seen = started | set(self.known) | self.traces
+        last = max((s.date for s in self.closed if s.date in seen), default=None)
+        self.sessions = [s for s in calendar if began and began[0] <= s.date <= last]
+        self.fitted, self.b4_threshold = load_b4(paths.root, m0)  # read once
+        self.statuses: dict[date, sealed.SessionStatus] = {}
+        self.loaded: dict = {}
+
+    def judge(self, session: Session, record: bool) -> None:
+        """Read the session's inputs once, take `status.session_status` of them, and with
+        `record` (never after S*) put a change in the ledger. Raises Refusal."""
+        day = session.date
+        if day in self.statuses:
+            return
+        previous = self.known.get(day)
+        try:
+            found = sealed.evidence(self.permit.paths, day)
+            later = sum(s.date > day for s in self.closed)
+            inputs = inputs_of(
+                self.permit, self.db, session, found, previous, later, self.symbols,
+                day in self.traces,
+            )  # fmt: skip
+            outcome = status.session_status(inputs)
+            entry = previous if previous is not None and "status" in previous else None
+            if self.book.trigger is None:
+                if outcome.kind == status.REFUSE:
+                    raise Refusal(f"session {day}: refusing: {outcome.reason}")
+                new = {
+                    "status": outcome.kind,
+                    # a final status keeps the reason it was given
+                    "reason": outcome.reason or (entry["reason"] if entry else None),
+                    "distrusted": outcome.distrusted,
+                    "seal_sha256": (previous or {}).get("seal_sha256") or found.sha256,
+                }
+                if outcome.kind == status.PENDING and inputs.coverage == "absent":
+                    new = None  # nothing exists to record yet
+                if new and (entry is None or any(entry[k] != v for k, v in new.items())):
+                    if record:
+                        self.book.append(
+                            "session", date=day.isoformat(), read=hashes_of(found), **new
+                        )
+                        entry = self.book.entries[-1]
+                    else:
+                        entry = new
+            elif previous is not None and outcome.reason in (
+                status.NO_COVERAGE,
+                status.NO_SEAL,
+                status.LOST_DATA,
+            ):
+                raise Refusal(f"session {day}: refusing: {outcome.reason}")
+            view = _view(entry, found)
+            loaded = sealed.load_session(self.db, session, view.entries)
+        except Refusal:
+            raise
+        except strictjson.IntegrityError as error:
+            raise Refusal(f"session {day}: refusing: {error}") from None
+        self.statuses[day], self.loaded[day] = view, loaded
+
+    def evaluation(self, through: date | None = None) -> Evaluation:
+        """The simulator from scratch over the judged sessions up to `through` (§7.6)."""
+        sessions = [
+            s
+            for s in self.sessions
+            if s.date in self.statuses and (through is None or s.date <= through)
+        ]
+        return _simulate(self, sessions)
+
+
 def simulate(
     permit: Permit,
     calendar: Sequence[Session],
@@ -362,30 +405,37 @@ def simulate(
     symbols: Sequence[str] = SYMBOLS,
     book: ledger.Ledger | None = None,
 ) -> Evaluation | None:
-    """Every regular session from the first shadow session to the last one the after-close
-    job has recorded, in one run of the simulator. None: there is nothing yet. Records in
-    the ledger what it newly decides."""
-    m0, paths = permit.require_m0(), permit.paths
-    numbers = {s.date: n for n, s in enumerate(calendar, 1)}
+    """Judge every session, recording it, and simulate them all. None: there is nothing."""
     book = ledger.load(permit) if book is None else book
-    known = set(book.sessions()) | set(book.listed())
-    coverage = sealed.coverage_days(paths.shadow)  # listed once
-    if not paths.log.is_file():
-        if known or coverage:
-            raise GateError("the shadow log is missing: refusing")
-        return None
-    fitted, b4_threshold = load_b4(paths.root, m0)  # read once
-    with snapshot.opened(paths.log) as db:  # a private copy: the original is never locked
-        recorded = sealed.log_days(db) | coverage | sealed.seal_days(paths.shadow) | known
-        closed = [s for s in calendar if s.close < now]
-        shadow = [s.date for s in closed if s.date in recorded]
-        if not shadow:
+    with opened(permit, book, calendar, now, costs, symbols) as study:
+        if study is None:
             return None
-        sessions = [s for s in calendar if shadow[0] <= s.date <= shadow[-1]]
-        statuses = decide(permit, book, db, sessions, [s.date for s in closed], symbols)
-        loaded = {}
-        for session in sessions:
-            loaded[session.date] = sealed.load_session(db, session, statuses[session.date].entries)
+        for session in study.sessions:
+            study.judge(session, record=True)
+        return study.evaluation()
+
+
+@contextmanager
+def opened(permit, book, calendar, now, costs, symbols):
+    """A `Study` over a private copy of the shadow log (never the original), or None."""
+    permit.require_m0()
+    paths = permit.paths
+    if not paths.log.is_file():
+        if set(book.sessions()) | set(book.listed()) | sealed.coverage_days(paths.shadow):
+            raise GateError("the shadow log is missing: refusing")
+        yield None
+        return
+    with snapshot.opened(paths.log) as db:
+        study = Study(permit, book, db, calendar, now, costs, symbols)
+        yield study if study.sessions else None
+
+
+def _simulate(study: Study, sessions: list[Session]) -> Evaluation:
+    permit, costs, symbols = study.permit, study.costs, study.symbols
+    m0, paths = permit.require_m0(), permit.paths
+    numbers, fitted, b4_threshold = study.numbers, study.fitted, study.b4_threshold
+    statuses = {s.date: study.statuses[s.date] for s in sessions}
+    loaded = {s.date: study.loaded[s.date] for s in sessions}
 
     not_tested = {m: pin.not_tested for m, pin in m0.models.items() if pin.not_tested}
     first_kappa = min((x.first_kappa for x in loaded.values() if x.first_kappa), default=None)
@@ -463,41 +513,42 @@ def session_rows(ev: Evaluation, through: float) -> list[dict]:
     ]
 
 
-def run_evaluations(
-    book: ledger.Ledger, ev: Evaluation, calendar: Sequence[Session], now: int
-) -> None:
-    """Append every readiness evaluation that can now run (§7.6), in session order. One
-    already in the ledger is never run again. Refused before M2."""
+def run_evaluations(study: Study) -> None:
+    """Append every readiness evaluation that can now run (§7.6), in session order, judging
+    each session only when its turn comes. One already in the ledger is never run again.
+    Stops at S*, or at a pending session. Raises Refusal at a session that cannot be judged.
+    Refused before M2."""
+    book = study.book
     if book.cat_per_share is None:
         raise GateError("M2 does not exist: no official readiness counts (plan §7.6)")
-    first = ev.sessions[0].date
-    closed = [s for s in calendar if s.close < now][: sch.DEADLINE_SESSION]
-    for number, session in enumerate(closed, 1):
+    within = {s.date: s for s in study.sessions}
+    first = study.sessions[0].date
+    for number, session in enumerate(study.closed[: sch.DEADLINE_SESSION], 1):
         if book.trigger is not None:
             return
+        day = session.date
+        if day in within:
+            study.judge(within[day], record=True)
         if number <= len(book.evaluations()):
             continue
-        recorded = ev.statuses.get(session.date)
-        if session.date >= first and (recorded is None or not recorded.resolved):
+        if day >= first and (day not in study.statuses or not study.statuses[day].resolved):
             return
+        ev = study.evaluation(day)
         progress = ev.progress(number)
         settled = {name: sch.settle(p, number) for name, p in progress.items()}
         if number == sch.DEADLINE_SESSION:
             settled = {n: s or sch.DEADLINE_SHORT for n, s in settled.items()}
-        covered = [s.date for s in ev.sessions if ev.numbers[s.date] <= number]
-        triggers = all(settled.values())
         book.append(
             "evaluation",
             number=number,
-            triggers=triggers,
+            triggers=all(settled.values()),
             strategies=strategy_rows(progress, settled),
             sessions=session_rows(ev, number),
             sample=[
                 {"date": d.isoformat(), "completion_log_sha256": ev.statuses[d].sha256}
                 for d in ev.sample_days()
-                if ev.numbers[d] <= number
             ],
-            inputs=[{"date": d.isoformat()} | ev.statuses[d].read for d in covered],
+            inputs=[{"date": d.isoformat()} | s.read for d, s in ev.statuses.items()],
         )
 
 
@@ -741,20 +792,35 @@ def evaluate(
         costs = Costs(cat_per_share=ZERO if rate is None else rate)
         sessions = calendar_sessions(calendar)
         instant = store.to_ns(now)
-        ev = simulate(permit, sessions, instant, costs, symbols, book)
-        if ev is None:
-            report("nothing to evaluate: no recorded session has been through after-close")
-            return 0
-        # Counts first, from the simulation alone: nothing provisional can reach them.
-        if rate is not None:
-            run_evaluations(book, ev, sessions, instant)
-        summary = counts(ev, book, now)
-        book.checkpoint(summary)
-        for line in count_lines(summary):
-            report(line)
-        document = provisional_document(permit, ev, costs, replicates)
-        store.write_private(permit, provisional.encode(document))
-        report("the founder's provisional file was replaced (its content is not shown)")
+        with opened(permit, book, sessions, instant, costs, symbols) as study:
+            if study is None:
+                report("nothing to evaluate: no recorded session has been through after-close")
+                return 0
+            if rate is None:  # no evaluations yet: judge and record every session
+                for session in study.sessions:
+                    study.judge(session, record=True)
+            else:
+                # A refusal here ends the run: no counts and no page.
+                run_evaluations(study)
+                # For the page only: judged without recording, up to the first refusal. One
+                # inside S*'s prefix still stops the run; one anywhere else touches nothing.
+                for session in study.sessions:
+                    try:
+                        study.judge(session, record=False)
+                    except Refusal:
+                        found = book.trigger
+                        if found and study.numbers[session.date] <= found["number"]:
+                            raise
+                        break
+            ev = study.evaluation()
+            # Counts first, from the simulation alone: nothing provisional can reach them.
+            summary = counts(ev, book, now)
+            book.checkpoint(summary)
+            for line in count_lines(summary):
+                report(line)
+            document = provisional_document(permit, ev, costs, replicates)
+            store.write_private(permit, provisional.encode(document))
+            report("the founder's provisional file was replaced (its content is not shown)")
     return 0
 
 
@@ -780,7 +846,8 @@ def initialise(data: Path) -> None:
     listed = []
     for day in sorted(sealed.coverage_days(shadow) | sealed.seal_days(shadow)):
         found = sealed.evidence(permit.paths, day)
-        if found.sha256 is not None and found.seal_file_sha256 is None:
+        terminal = found.record.get("unsealable") is True
+        if found.sha256 is not None and found.seal_file_sha256 is None and not terminal:
             raise GateError(f"session {day}: refusing: {status.NO_SEAL}")
         listed.append({"date": day.isoformat()} | hashes_of(found))
     ledger.initialise(permit, listed)

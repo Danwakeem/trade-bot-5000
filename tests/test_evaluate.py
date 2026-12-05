@@ -324,28 +324,32 @@ def test_readiness_runs_in_session_order_and_waits_on_an_unresolved_session(tmp_
     study.session(DAYS[1], seal=False)
     study.session(DAYS[2])
     # Only day 1 and day 3 have records: day 2's job never ran.
-    ev = evaluate.simulate(study.permit, SESSIONS, store.to_ns(after(DAYS[2])), FREE, SYMBOLS)
-    assert [ev.statuses[d].status for d in DAYS] == [
-        sealed.SAMPLE, sealed.UNRESOLVED, sealed.SAMPLE
-    ]  # fmt: skip
     study.m2()
-    _, readiness, _ = run(study, now=after(DAYS[2]))
-    assert readiness["evaluated_through_session"] == 1 and readiness["trigger_session"] is None
-    assert (trades(readiness)["trades"], trades(readiness)["sample_days"]) == (1, 1)
-    # the provisional counts take every sample day
-    assert ev.progress(3)[Z].trades == 2
+    with pytest.raises(GateError, match=status.NO_COVERAGE):
+        run(study, now=after(DAYS[2]))
+    (done,) = book(study).evaluations()  # session 1's evaluation stands
+    assert done["number"] == 1 and trades(done)["trades"] == 1
+    assert "strategies" not in json.loads(checkpoint_path(study).read_text())  # no counts
+    assert not provisional.default_path().exists()
 
 
 def test_official_counts_are_zero_while_the_first_session_is_unresolved(tmp_path):
     study = Study(tmp_path)
-    study.session(DAYS[0], seal=False)
+    study.session(DAYS[0])
     study.session(DAYS[1])
+    sealing_form(study, DAYS[0])  # after-close sealed day 1 and has not finished
     study.m2()
     _, readiness, _ = run(study, now=after(DAYS[1]))
     assert readiness["official"] and readiness["evaluated_through_session"] == 0
     assert all(s["trades"] == s["sample_days"] == 0 for s in readiness["strategies"])
-    ev = evaluate.simulate(study.permit, SESSIONS, store.to_ns(after(DAYS[1])), FREE, SYMBOLS)
-    assert ev.qualifying(JEV, Z)  # day 2's trade exists, but waits its turn
+    assert DAYS[1] not in book(study).sessions()  # not judged before its turn
+
+
+def sealing_form(study, day):
+    path = afterclose.summary_path(study.paths, day)
+    record = json.loads(path.read_text())
+    keep = ("session", "completion_log_sha256", "retried_after")
+    store.write_json(study.permit, path, {k: record[k] for k in keep})
 
 
 def test_trades_accumulate_session_by_session(tmp_path):
@@ -366,9 +370,9 @@ def test_trades_accumulate_session_by_session(tmp_path):
 def test_official_readiness_is_refused_before_m2(tmp_path):
     study = Study(tmp_path)
     study.session()
-    ev = simulate(study)
-    with pytest.raises(GateError, match="M2"):
-        evaluate.run_evaluations(book(study), ev, SESSIONS, INSTANT)
+    with evaluate.opened(study.permit, book(study), SESSIONS, INSTANT, FREE, SYMBOLS) as opened:
+        with pytest.raises(GateError, match="M2"):
+            evaluate.run_evaluations(opened)
     lines, readiness, _ = run(study)
     assert readiness["label"] == "provisional counts, not readiness"
     assert readiness["official"] is False
@@ -1109,11 +1113,9 @@ def test_lost_coverage_is_never_taken_for_pending(tmp_path, keep):
     if "downloads" not in keep:
         for feed in ("sip", "iex"):
             study.unit(DAYS[0], feed=feed).sidecar(study.paths).unlink()
-    if keep == "nothing":  # genuinely not run yet, but only inside the retry window
-        _, _, _ = run(study, now=after(DAYS[1]))
-        assert DAYS[0] not in book(study).sessions()
+    # even with nothing but its shadow-log rows, and however recent
     with pytest.raises(GateError, match=status.NO_COVERAGE):
-        run(study)
+        run(study, now=after(DAYS[1]))
 
 
 @pytest.mark.parametrize(
@@ -1214,6 +1216,98 @@ def test_init_refuses_while_any_evaluation_output_exists(tmp_path, name):
     (study.paths.shadow / name).write_text("{}")
     with pytest.raises(GateError, match="already exists"):
         evaluate.initialise(study.root)
+
+
+# --- unsealable, the prefix, evidence, catch-up (round 5) --------------------------------
+
+
+def test_an_expected_day_with_no_evidence_waits_five_closes_then_needs_catching_up(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.session(DAYS[2])  # nothing at all of day 2
+    study.m2()
+    _, readiness, _ = run(study, now=after(DAYS[2]))
+    assert readiness["evaluated_through_session"] == 1
+    assert DAYS[1] not in book(study).sessions()
+    with pytest.raises(GateError, match=status.NO_COVERAGE):
+        run(study)  # five and more later closes
+
+
+def test_quote_files_without_their_markers_are_evidence(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.session(DAYS[2])
+    study.quotes(DAYS[1], [])  # day 2: quote files only, no log, no coverage
+    for feed in ("sip", "iex"):
+        study.unit(DAYS[1], feed=feed).sidecar(study.paths).unlink()
+    study.unit(DAYS[1], kind="bars", feed="iex").sidecar(study.paths).unlink()
+    study.m2()
+    with pytest.raises(GateError, match=status.NO_COVERAGE):
+        run(study, now=after(DAYS[2]))  # inside the window: still never pending
+    assert [e["number"] for e in book(study).evaluations()] == [1]
+
+
+@pytest.mark.parametrize("seal_gone", [False, True])
+def test_a_terminal_unsealable_record_wins_over_a_leftover_seal_hash(
+    tmp_path, monkeypatch, seal_gone
+):
+    monkeypatch.setattr(sch, "MIN_TRADES", 1)
+    monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
+    study = Study(tmp_path, init=False)
+    study.session(DAYS[0])
+    old = sha_of(study, DAYS[0])
+    record = unsealable_record(DAYS[0]) | {"completion_log_sha256": old}
+    store.write_json(study.permit, afterclose.summary_path(study.paths, DAYS[0]), record)
+    if seal_gone:
+        afterclose.seal_path(study.paths, DAYS[0]).unlink()
+    evaluate.initialise(study.root)
+    study.session(DAYS[1], models=PINNED_MODELS)
+    study.m2()
+    _, readiness, _ = run(study)
+    assert readiness["trigger_session"] == 2
+    assert [s["status"] for s in readiness["sessions"]] == [sealed.UNSEALABLE, sealed.SAMPLE]
+    assert [e["date"] for e in book(study).trigger["sample"]] == [DAYS[1].isoformat()]
+    run(study)  # and it stays so
+
+
+@pytest.mark.parametrize("damage", ["coverage", "partial", "seal gone", "no coverage"])
+def test_nothing_wrong_with_a_later_session_stops_an_earlier_s_star(tmp_path, monkeypatch, damage):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    path = afterclose.summary_path(study.paths, DAYS[1])
+    if damage == "coverage":
+        path.write_text("not json")
+    elif damage == "partial":
+        path.write_text('{"sample_day": true}')
+    elif damage == "seal gone":
+        afterclose.seal_path(study.paths, DAYS[1]).unlink()
+    else:
+        path.unlink()
+    _, readiness, _ = run(study)
+    assert readiness["trigger_session"] == 1 and DAYS[1] not in book(study).sessions()
+    _, again, _ = run(study)
+    assert unchanged(again) == unchanged(readiness)
+
+
+def test_during_an_after_close_write_the_run_refuses_and_commits_nothing_of_that_day(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.m2()
+    run(study, now=after(DAYS[0]))
+    published = checkpoint_path(study).read_bytes()
+    page = provisional.default_path().read_bytes()
+    study.session(DAYS[1])
+    record = afterclose.summary_path(study.paths, DAYS[1])
+    finished = record.read_bytes()
+    record.unlink()  # the seal is written, the coverage record not yet
+    with pytest.raises(GateError, match=status.NO_COVERAGE):
+        run(study, now=after(DAYS[1]))
+    assert checkpoint_path(study).read_bytes() == published
+    assert provisional.default_path().read_bytes() == page
+    assert [e["number"] for e in book(study).evaluations()] == [1]
+    assert DAYS[1] not in book(study).sessions()
+    record.write_bytes(finished)  # and it goes on by itself
+    _, readiness, _ = run(study, now=after(DAYS[1]))
+    assert readiness["evaluated_through_session"] == 2
 
 
 # --- tied receipts (step 1) --------------------------------------------------------------

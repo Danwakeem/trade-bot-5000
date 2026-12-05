@@ -32,10 +32,13 @@ def every_input():
 def expected(i: Inputs) -> tuple:
     """The same table, written again as plain code."""
     if i.coverage == "absent":
-        evidence = i.recorded != "new" or i.seal != "absent" or i.downloads != "none"
+        evidence = i.recorded != "new" or i.seal != "absent" or i.downloads != "none" or i.traces
         if evidence or i.window_over:
             return REFUSE, status.NO_COVERAGE
         return PENDING, None
+    terminal = i.claims_unsealable and i.retries_used and i.window_over
+    if terminal and i.recorded != SAMPLE_DAY:
+        return (EXCLUDED if i.recorded == EXCLUDED else UNSEALABLE), None
     if i.seal == "gone":
         return REFUSE, status.NO_SEAL
     if i.recorded == EXCLUDED:
@@ -60,9 +63,7 @@ def expected(i: Inputs) -> tuple:
     if i.coverage == "sealing":
         return PENDING, None
     if i.claims_unsealable:
-        if i.seal == "verified" or not i.retries_used:
-            return REFUSE, status.CONTRADICTION
-        return (UNSEALABLE if i.window_over else PENDING), None
+        return (PENDING, None) if i.retries_used else (REFUSE, status.CONTRADICTION)
     if i.seal != "verified":
         return (REFUSE, status.CONTRADICTION) if i.retries_used else (PENDING, None)
     if i.downloads == "complete":
@@ -91,9 +92,16 @@ def test_every_combination_matches_the_table():
             assert inputs.coverage == "finished" and not outcome.distrusted
         if inputs.coverage == "absent" and outcome.kind != REFUSE:
             assert (inputs.seal, inputs.downloads, inputs.window_over) == ("absent", "none", False)
+            assert not inputs.traces
+        # A terminal unsealable record never blocks, whatever seal hash it still names.
+        if (
+            inputs.claims_unsealable and inputs.retries_used and inputs.window_over
+            and inputs.coverage != "absent" and inputs.recorded != SAMPLE_DAY
+        ):  # fmt: skip
+            assert outcome.kind in (UNSEALABLE, EXCLUDED), inputs
         if outcome.distrusted:
             assert outcome.kind != SAMPLE_DAY
-    assert count == 7 * 4 * 5 * 3 * 2**6
+    assert count == 7 * 4 * 5 * 3 * 2**7
     assert reached == {name for name, *_ in status.TABLE}  # no dead row
     assert all("§" in cite or "C8.5" in cite for _, cite, *_ in status.TABLE)
 
