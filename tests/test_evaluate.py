@@ -1,0 +1,617 @@
+"""T-0012: sealed shadow sessions through the simulator. Synthetic data only."""
+
+import json
+import logging
+import math
+import os
+import stat
+import subprocess
+from datetime import timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import numpy as np
+import pytest
+from plan_helpers import World, outcome, price_reply, write_m0
+from sim_helpers import D, case, simulator, tick
+from study_helpers import (
+    CALENDAR,
+    DAYS,
+    JEV,
+    NOW,
+    SYMBOL,
+    SYMBOLS,
+    Study,
+    index,
+    instant,
+    no_b4,
+)
+
+from tradebot import afterclose, b4, evaluate, provisional, sealed, store
+from tradebot.afterclose import after_close
+from tradebot.costs import Costs
+from tradebot.decision import PINNED_MODELS
+from tradebot.features import PLAN_FEATURES
+from tradebot.gate import GateError, authorize
+from tradebot.sessions import SEC, Session, et_ns
+from tradebot.shadowlog import ShadowLog
+from tradebot.simulator import CLOSED
+from tradebot.strategies import Hold, b1_daily, b1_hold
+from tradebot.support import Tick
+
+DAY = DAYS[0]
+FREE = Costs(cat_per_share=Decimal(0))
+SESSIONS = evaluate.calendar_sessions(CALENDAR)
+INSTANT = store.to_ns(NOW)
+Z = f"{JEV}:no_news"
+REPO = Path(__file__).parents[1]
+BAR = 45
+
+
+def simulate(study):
+    return evaluate.simulate(study.permit, SESSIONS, INSTANT, FREE, SYMBOLS)
+
+
+def run(study, tmp_path, replicates=5, now=NOW):
+    """The whole command on synthetic data; returns (output lines, readiness, page file)."""
+    lines, page = [], tmp_path / "home" / "provisional.json"
+    code = evaluate.evaluate(
+        study.root, CALENDAR, now, page, lines.append, SYMBOLS, replicates=replicates
+    )
+    assert code == 0
+    readiness = json.loads((study.paths.shadow / "readiness.json").read_text())
+    return lines, readiness, page
+
+
+def trades(readiness, name=Z):
+    model, variant = name.rsplit(":", 1)
+    (row,) = [s for s in readiness["strategies"] if (s["model"], s["variant"]) == (model, variant)]
+    return row
+
+
+# --- sealed log to trades ----------------------------------------------------------------
+
+
+def test_appendix_a3_and_a4_from_the_sealed_log_to_the_trade(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    ev = simulate(study)
+    assert ev.statuses[DAY].status == sealed.SAMPLE
+    for name in (Z, f"{JEV}:news"):  # not a news bar: the news strategy uses no-news
+        (p,) = ev.result.positions(JEV, name)
+        assert (p.state, p.limit, p.shares) == (CLOSED, D("50.02"), 39)
+        assert (p.f, p.entry) == (et_ns(DAY, "10:15:04"), D("50.02"))
+        assert (p.stop, p.target) == (D("49.94"), D("50.10"))
+        assert (p.reason, p.exit_time, p.exit_price) == (
+            "stop", et_ns(DAY, "10:20:04"), D("49.94")
+        )  # fmt: skip
+        assert ev.result.accounts[JEV, name, DAY].net_pnl() == D("-3.17")
+        assert ev.qualifying(JEV, name) == [p]
+    assert ev.result.positions(JEV, "B3") == []
+    assert ev.result.positions(PINNED_MODELS[1], f"{PINNED_MODELS[1]}:no_news") == []
+
+
+def test_prices_come_back_from_disk_as_the_decimals_they_were(tmp_path):
+    exact = "50.0000000000000000000000001"
+    study = Study(tmp_path)
+    study.session(quote=("49.98", exact), ledger=[("10:15:01.000", "50.00", exact)])
+    ((t, ticks),) = [
+        g for g in sealed.stream_ticks(study.paths, "sip", [DAY], SYMBOLS)
+        if g[0] == et_ns(DAY, "10:15:01")
+    ]  # fmt: skip
+    assert str(ticks[0].ask) == exact and isinstance(ticks[0].bid, Decimal)
+    quotes = sealed.SymbolQuotes(study.paths, "sip", DAY, SYMBOL)
+    assert str(quotes.at(et_ns(DAY, "10:15:02")).ask) == exact
+    (p,) = simulate(study).result.positions(JEV, Z)
+    assert str(p.limit) == exact and p.entry == Decimal(exact)
+
+
+def test_b3_trades_in_each_models_copy(tmp_path):
+    study = Study(tmp_path)
+    study.session(models=(), features={"10:15:00": {"ret_15m_bps": 20.0}})
+    ev = simulate(study)
+    for model in PINNED_MODELS:
+        (p,) = ev.result.positions(model, "B3")
+        assert p.state == CLOSED
+        assert ev.result.positions(model, f"{model}:no_news") == []
+
+
+def test_a_news_bar_is_per_model_and_needs_that_models_news_answer(tmp_path):
+    study = Study(tmp_path)
+    study.session(models=(), news_bar=True)  # a news bar for every model, no answers yet
+    i = index(DAY, "10:15:00")
+    study.add("calls", study.call(DAY, i, JEV, "no_news", 0.9))
+    ev = simulate(study)
+    assert len(ev.result.positions(JEV, Z)) == 1
+    assert ev.result.positions(JEV, f"{JEV}:news") == []  # no-news never replaces it (C7)
+
+
+def test_the_simulator_takes_each_models_own_news_bars():
+    subject = case(news_models=frozenset({"typesafe/jev-1.14"}))
+    assert subject.is_news_bar("typesafe/jev-1.14")
+    assert not subject.is_news_bar("cloudflare/clef-flash")
+    assert case(news_bar=True).is_news_bar("cloudflare/clef-flash")
+
+
+def test_streamed_ticks_give_exactly_what_held_ticks_give():
+    ticks = [
+        tick("10:15:01.000", 50.00, 50.02),
+        tick("10:15:04", 50.09, 50.11),
+        tick("10:15:04", 49.90, 49.99),  # same time, API order: stops here
+        tick("10:25:00", 49.00, 49.02),
+    ]
+    cases = [case(), case("10:30:00")]
+    held = simulator(ticks, cases).run()
+    groups = [(ticks[0].t, ticks[:1]), (ticks[1].t, ticks[1:3]), (ticks[3].t, ticks[3:])]
+    streamed = simulator((), cases, stream=iter(groups)).run()
+    assert streamed.accounts.keys() == held.accounts.keys()
+    for key, account in held.accounts.items():
+        assert streamed.accounts[key].positions == account.positions
+    with pytest.raises(ValueError, match="increasing"):
+        simulator((), cases, stream=iter(groups[::-1])).run()
+
+
+def test_what_the_real_recorder_writes_loads_back(tmp_path):
+    """The shadow runner's own rows, then the real seal, through to a trade."""
+    world = World(tmp_path)
+    day = world.session.day
+    world.connect_news()
+    at = world.session.tau(BAR) - timedelta(minutes=5)
+    world.headline(at)
+    world.judge(at, JEV)  # a news bar for this model only
+    world.market(BAR)
+    jobs = world.snapshot(BAR)
+    for job in jobs:
+        up = 0.9 if job.variant == "news" or job.model != JEV else 0.1
+        world.runner.on_result(job, outcome(job, price_reply(job.model, up=up)))
+    world.runner.finalize(BAR)
+    world.recorder.flush()
+    world.log.close()
+    write_m0(tmp_path, no_b4())
+    study = Study.__new__(Study)
+    study.root, study.permit = tmp_path, authorize(tmp_path, smoke=False)
+    study.paths = study.permit.paths
+    calendar = [world.session]
+    study.quotes(day, [], calendar, background=("100.00", "100.02"))
+    log = ShadowLog(study.permit)
+    after_close(
+        study.permit, world.session, calendar, None, log, NOW + timedelta(days=30),
+        symbols=SYMBOLS, report=lambda line: None,
+    )  # fmt: skip
+    log.close()
+
+    sessions = evaluate.calendar_sessions(calendar)
+    later = store.to_ns(NOW + timedelta(days=30))
+    ev = evaluate.simulate(study.permit, sessions, later, FREE, SYMBOLS)
+    assert ev.statuses[day].status == sealed.NOT_SAMPLE  # one case of 349 in support
+    assert ev.result.positions(JEV, Z) == []  # its no-news score is 0.1
+    for name in (f"{JEV}:news", f"{PINNED_MODELS[1]}:no_news", f"{PINNED_MODELS[1]}:news"):
+        (p,) = ev.result.positions(name.rsplit(":", 1)[0], name)
+        assert (p.state, p.reason, p.limit, p.entry) == (CLOSED, "time", D("100.02"), D("100.02"))
+        assert p.f == store.to_ns(world.session.sigma(BAR))
+        assert ev.qualifying(name.rsplit(":", 1)[0], name) == []  # not a sample day
+    spent = ev.cost[day][JEV]
+    assert spent["headline"] == 0.000012 and set(spent["news"]) == {(BAR, "AAPL")}
+
+
+# --- seals, hashes and outages -----------------------------------------------------------
+
+
+def test_an_entry_written_after_the_seal_does_not_exist(tmp_path):
+    study = Study(tmp_path)
+    study.session(commit_ms=1000)  # a stamp AT sigma: an outage
+    late = {"run_id": "r1", "session": DAY.isoformat(), "i": index(DAY, "10:15:00")}
+    kappa = Session(DAY).kappa(late["i"])
+    study.add("snapshot_commits", late | {"committed_at": instant(kappa)})
+    ev = simulate(study)
+    assert ev.result.positions(JEV, Z) == []
+    assert ev.statuses[DAY].status == sealed.NOT_SAMPLE  # no case in support
+
+
+def tamper(study, day=DAY):
+    path = afterclose.seal_path(study.paths, day)
+    path.write_bytes(path.read_bytes().replace(b'"r1",30,', b'"r1",31,', 1))
+
+
+def test_a_sealed_log_that_does_not_match_its_hash_excludes_the_session(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    tamper(study)
+    ev = simulate(study)
+    assert ev.statuses[DAY].status == sealed.MISMATCHED and ev.statuses[DAY].resolved
+    assert ev.result.positions(JEV, Z) == [] and ev.sample_days() == []
+    _, readiness, _ = run(study, tmp_path)
+    assert trades(readiness)["trades"] == trades(readiness)["sample_days"] == 0
+
+
+def test_a_mismatch_at_the_final_run_is_an_integrity_failure(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    assert sealed.session_status(study.paths, DAY, final=True).status == sealed.SAMPLE
+    tamper(study)
+    with pytest.raises(sealed.IntegrityFailure, match="integrity failure"):
+        sealed.session_status(study.paths, DAY, final=True)
+    afterclose.seal_path(study.paths, DAY).unlink()  # a lost file is a mismatch too
+    with pytest.raises(sealed.IntegrityFailure):
+        sealed.session_status(study.paths, DAY, final=True)
+
+
+def test_an_unsealable_session_is_excluded_even_at_the_final_run(tmp_path):
+    study = Study(tmp_path)
+    study.session(seal=False)
+    record = {"session": DAY.isoformat(), "unsealable": True, "resolved": True}
+    store.write_json(study.permit, afterclose.summary_path(study.paths, DAY), record)
+    for final in (False, True):
+        status = sealed.session_status(study.paths, DAY, final=final)
+        assert (status.status, status.resolved, status.entries) == (sealed.UNSEALABLE, True, None)
+    ev = simulate(study)
+    assert ev.result.positions(JEV, Z) == [] and ev.sample_days() == []
+
+
+def test_readiness_runs_in_session_order_and_waits_on_an_unresolved_session(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.session(DAYS[1], seal=False)
+    study.session(DAYS[2])
+    # Only day 1 and day 3 have records: day 2's job never ran.
+    ev = simulate(study)
+    assert [ev.statuses[d].status for d in DAYS] == [
+        sealed.SAMPLE, sealed.UNRESOLVED, sealed.SAMPLE
+    ]  # fmt: skip
+    ready = evaluate.official_readiness(ev, SESSIONS, INSTANT, True)
+    assert ready.evaluated == (1,) and ready.trigger is None
+    assert ready.counts[1][Z].trades == 1 and ready.counts[1][Z].sample_days == 1
+    # the provisional counts take every sample day
+    assert ev.progress(3)[Z].trades == 2
+
+
+def test_trades_accumulate_session_by_session(tmp_path):
+    study = Study(tmp_path)
+    for day in DAYS:
+        study.session(day)
+    study.m2()
+    _, readiness, _ = run(study, tmp_path)
+    assert readiness["evaluated_through_session"] == 3 and readiness["trigger_session"] is None
+    assert (trades(readiness)["trades"], trades(readiness)["sample_days"]) == (3, 3)
+    ev = simulate(study)
+    assert [ev.progress(n)[Z].trades for n in (1, 2, 3)] == [1, 2, 3]
+
+
+# --- M0, M2 and identity -----------------------------------------------------------------
+
+
+def test_official_readiness_is_refused_before_m2(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    with pytest.raises(GateError, match="M2"):
+        evaluate.official_readiness(simulate(study), SESSIONS, INSTANT, False)
+    lines, readiness, _ = run(study, tmp_path)
+    assert readiness["label"] == "provisional counts, not readiness"
+    assert readiness["official"] is False
+    assert readiness["evaluated_through_session"] is None and readiness["trigger_session"] is None
+    assert lines[0] == "== provisional counts, not readiness =="
+    study.m2()
+    lines, readiness, _ = run(study, tmp_path)
+    assert readiness["official"] is True and lines[0] == "== official readiness counts =="
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"cat_per_share": "-1"}, {"cat_per_share": 0}, {"m0_sha256": "0" * 64}, {"extra": 1}],
+)
+def test_a_wrong_m2_is_an_error_not_an_absent_one(tmp_path, changes):
+    study = Study(tmp_path)
+    study.session()
+    study.m2(**changes)
+    with pytest.raises(GateError, match="M2"):
+        run(study, tmp_path)
+
+
+def test_m2_sets_the_cat_rate(tmp_path):
+    study = Study(tmp_path)
+    assert evaluate.load_m2(study.root, study.permit.m0) is None
+    study.m2("0.000009")
+    assert evaluate.load_m2(study.root, study.permit.m0) == Decimal("0.000009")
+
+
+def test_a_mismatch_before_the_first_snapshot_makes_the_model_not_tested(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    sent = et_ns(DAY, "09:00")
+    study.add(
+        "calls",
+        study.call(DAY, None, JEV, None, None, kind="news", klass="mismatch", sent=sent),
+    )
+    ev = simulate(study)
+    assert ev.not_tested[JEV] == "identity changed before the window"
+    assert ev.result.positions(JEV, Z) == [] and ev.progress(1)[Z].not_tested
+
+
+def test_a_logged_mismatch_freezes_the_model_for_the_rest_of_the_study(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    sent = et_ns(DAYS[0], "12:00")
+    study.add(
+        "calls",
+        study.call(DAYS[0], None, JEV, None, None, kind="news", klass="mismatch", sent=sent),
+    )
+    study.session(DAYS[1])
+    ev = simulate(study)
+    assert ev.frozen_in(JEV) == 1 and ev.progress(2)[Z].trades == 1
+    assert ev.progress(2)[Z].sample_days == 1  # the sample ends with the freeze session
+    assert [p.case[0] for p in ev.result.positions(JEV, Z)] == [DAYS[0]]
+
+
+# --- B4 and B1 ---------------------------------------------------------------------------
+
+
+def synthetic_fit():
+    rng = np.random.default_rng(7)
+    rows = [
+        {name: float(v) for name, v in zip(PLAN_FEATURES, rng.normal(size=8), strict=True)}
+        | {"minutes_since_open": int(rng.integers(31, 390))}
+        for _ in range(600)
+    ]
+    labels = [b4.LABELS[n % 3] for n in range(600)]
+    fitted = b4.fit(
+        b4.design(rows, ["AAPL"] * 600), labels, [n * 12 // 600 for n in range(600)], 12
+    )
+    return fitted, rows
+
+
+def test_the_stored_b4_fit_scores_exactly_as_the_fit_did():
+    fitted, rows = synthetic_fit()
+    document = json.loads(json.dumps(fitted.document()))
+    rebuilt = b4.frozen(document, b4.document_hash(document))
+    symbols = ["AAPL"] * len(rows)
+    assert rebuilt.score(rows, symbols).tolist() == fitted.score(rows, symbols).tolist()
+    with pytest.raises(ValueError, match="hash"):
+        b4.frozen(document | {"C": 10}, b4.document_hash(document))
+
+
+def test_b4_trades_with_the_hash_checked_fit(tmp_path):
+    fitted, _ = synthetic_fit()
+    document = fitted.document()
+    body = no_b4() | {
+        "b4_no_news": {
+            "C": fitted.c,
+            "coefficients_sha256": b4.document_hash(document),
+            "threshold": {"theta": 0.0, "comparator": ">"},
+        }
+    }
+    study = Study(tmp_path, body)
+    study.session(models=())
+    with pytest.raises(GateError, match="B4"):
+        simulate(study)  # no file
+    path = study.root / "manifest" / "b4_no_news.json"
+    path.write_text(json.dumps(document | {"intercept": [0, 0, 0]}))
+    with pytest.raises(GateError, match="B4"):
+        simulate(study)
+    path.write_text(json.dumps(document))
+    assert simulate(study).result.positions(JEV, "B4-no-news")
+
+
+def test_b1_reproduces_the_plans_example():
+    hold = Hold(et_ns(DAY, "10:01:01.500"), D("50.00"), et_ns(DAY, "15:55:00"), D("50.25"))
+    trade = [(SYMBOL, 40, D("50.00"), 300 * SEC)]
+    pnl, flagged = b1_daily(trade, {SYMBOL: hold}, DAY, FREE)
+    assert (pnl, flagged) == (D("0.13"), ())
+    assert b1_daily(trade, {SYMBOL: None}, DAY, FREE) == (D("0.00"), (SYMBOL,))
+
+
+def test_b1_quotes_are_the_ones_in_force_or_the_next():
+    def q(clock, bid="50.00", ask="50.02"):
+        return Tick(et_ns(DAY, clock), SYMBOL, D(bid), D(ask))
+
+    start, flat = et_ns(DAY, "10:01:01.500"), et_ns(DAY, "15:55:00")
+    fresh = [q("10:01:00"), q("10:02:00"), q("15:54:58", "50.25", "50.27")]
+    hold = b1_hold(fresh, start, flat)
+    assert (hold.e0, hold.e1, hold.b1) == (fresh[0].t, fresh[2].t, D("50.25"))
+    stale = [q("10:00:00"), q("10:02:00"), q("15:54:00"), q("15:55:07", "50.30", "50.32")]
+    hold = b1_hold(stale, start, flat)
+    assert (hold.e0, hold.e1, hold.b1) == (stale[1].t, stale[3].t, D("50.30"))
+    assert b1_hold(stale[:3], start, flat) is None  # nothing at or after F
+    assert b1_hold([], start, flat) is None
+
+
+def test_b1_is_matched_to_the_strategys_trades(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    ev = simulate(study)
+    (value,) = evaluate.b1(study.permit, ev, JEV, Z, FREE).values()
+    assert isinstance(value[0], Decimal) and value[1] == ()
+
+
+# --- the founder's page ------------------------------------------------------------------
+
+
+def row(page, strategy, model=JEV, variant="no_news"):
+    (found,) = [
+        r for r in page["rows"]
+        if (r["strategy"], r["model"], r["variant"]) == (strategy, model, variant)
+    ]  # fmt: skip
+    return found
+
+
+def test_the_provisional_values_of_a_hand_checked_trade(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    _, _, path = run(study, tmp_path)
+    page = provisional.read(path)
+    got = row(page, "decision")
+    # Fill 39 @ 50.02 on 50.00/50.02 (mid 50.01); stop at 49.94 on 49.94/49.96 (mid 49.95).
+    notional = 39 * 50.02
+    fees = 39 * 49.94 * 0.0000206 + 39 * 0.000195
+    expected = {
+        "gross_bps": 39 * (49.95 - 50.01) / notional * 1e4,
+        "spread_bps": 39 * 0.02 / notional * 1e4,
+        "fees_bps": fees / notional * 1e4,
+        "model_bps": 0.000025 / notional * 1e4,  # its one no-news call
+    }
+    expected["net_bps"] = expected["gross_bps"] - sum(
+        expected[n] for n in ("spread_bps", "fees_bps", "model_bps")
+    )
+    assert got["trades"] == 1
+    for name, value in expected.items():
+        assert math.isclose(got[name], value, rel_tol=1e-9), name
+    b2 = row(page, "B2")
+    assert b2["trades"] == 1 and b2["model_bps"] == 0.0 and b2["spread_bps"] > 0
+    assert row(page, "B3", variant=None) == {
+        "strategy": "B3", "model": JEV, "variant": None, "trades": 0,
+        **dict.fromkeys(provisional.VALUES),
+    }  # fmt: skip
+    assert len(page["rows"]) == len(provisional.row_keys()) == 24
+
+
+GOOD = {
+    "strategy": "decision", "model": JEV, "variant": "news", "trades": 2,
+    "gross_bps": 1.0, "spread_bps": 0.5, "fees_bps": 0.2, "model_bps": 0.1, "net_bps": 0.2,
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        {"rows": [GOOD], "p_value": 0.01},
+        {"rows": [GOOD], "generated_at": "2026-11-20"},
+        {"rows": [GOOD | {"pnl": 1.0}]},
+        {"rows": [GOOD | {"theta": 0.5}]},
+        {"rows": [GOOD | {"daily": [1.0]}]},
+        {"rows": [{k: v for k, v in GOOD.items() if k != "net_bps"}]},
+        {"rows": [GOOD | {"net_bps": [1.0, 2.0]}]},
+        {"rows": [GOOD | {"net_bps": "passed"}]},
+        {"rows": [GOOD | {"net_bps": float("nan")}]},
+        {"rows": [GOOD | {"net_bps": None}]},
+        {"rows": [GOOD | {"trades": 0}]},
+        {"rows": [GOOD | {"trades": 1.5}]},
+        {"rows": [GOOD | {"strategy": "verdict"}]},
+        {"rows": [GOOD | {"model": "other/model"}]},
+        {"rows": [GOOD | {"variant": "q0.02"}]},
+        {"rows": [GOOD, GOOD]},
+        {"rows": GOOD},
+        [GOOD],
+    ],
+)
+def test_anything_outside_the_d0031_list_is_refused_everywhere(tmp_path, document):
+    with pytest.raises(provisional.Refused):
+        provisional.check(document)
+    path = tmp_path / "provisional.json"
+    with pytest.raises(provisional.Refused):
+        provisional.write(path, document)
+    assert not path.exists()
+    path.write_text(json.dumps(document))
+    path.chmod(0o600)
+    assert provisional.read(path) is None
+
+
+def test_the_file_is_owner_only_and_never_inside_a_checkout(tmp_path):
+    path = tmp_path / "config" / "provisional.json"
+    provisional.write(path, {"rows": [GOOD]})
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert provisional.read(path) == {"rows": [GOOD]}
+    assert os.listdir(path.parent) == ["provisional.json"]
+    path.chmod(0o644)
+    assert provisional.read(path) is None
+    (tmp_path / "repo" / ".git").mkdir(parents=True)
+    for target in (tmp_path / "repo" / "p.json", REPO / "provisional.json"):
+        with pytest.raises(provisional.Refused, match="checkout"):
+            provisional.write(target, {"rows": [GOOD]})
+        assert not target.exists()
+    link = tmp_path / "link.json"
+    provisional.write(tmp_path / "real.json", {"rows": [GOOD]})
+    link.symlink_to(tmp_path / "real.json")
+    assert provisional.read(link) is None
+
+
+def test_the_default_file_is_in_the_config_directory_of_home(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert provisional.default_path() == tmp_path / ".config/trade-bot-5000/provisional.json"
+
+
+def values_of(path):
+    numbers = {r[n] for r in provisional.read(path)["rows"] for n in provisional.VALUES}
+    return [v for v in numbers if v]
+
+
+def test_no_value_reaches_output_logs_the_data_directory_or_the_repository(tmp_path, capfd, caplog):
+    def tree():
+        done = subprocess.run(
+            ["git", "-C", str(REPO), "status", "--porcelain"], capture_output=True, text=True
+        )
+        return done.stdout
+
+    caplog.set_level(logging.DEBUG)
+    study = Study(tmp_path / "data")
+    study.session(features={"10:15:00": {"ret_15m_bps": 20.0}})
+    before = tree()
+    lines, _, path = run(study, tmp_path)
+    assert tree() == before
+    captured = capfd.readouterr()
+    values = values_of(path)
+    assert len(values) >= 5
+    texts = {"stdout": captured.out, "stderr": captured.err, "log": caplog.text}
+    texts["report"] = "\n".join(lines)
+    for file in study.root.rglob("*"):
+        if file.is_file() and file.suffix in (".json", ".jsonl", ".txt", ".log"):
+            texts[str(file)] = file.read_text()
+    for where, text in texts.items():
+        for value in values:
+            assert repr(value)[:8] not in text, where
+        for word in (*provisional.VALUES, "pnl", "-3.17"):
+            assert word not in text, where
+    assert captured.out == "" and path.is_relative_to(tmp_path / "home")
+
+
+def test_the_counts_do_not_depend_on_the_provisional_page(tmp_path, monkeypatch):
+    study = Study(tmp_path)
+    study.session()
+    _, with_page, _ = run(study, tmp_path)
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("no page")
+
+    monkeypatch.setattr(evaluate, "provisional_document", refuse)
+    with pytest.raises(RuntimeError):
+        run(study, tmp_path)
+    assert json.loads((study.paths.shadow / "readiness.json").read_text()) == with_page
+
+
+def test_running_twice_gives_the_same_outputs_and_leaves_the_log_alone(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    before = (study.paths.log.read_bytes(), sorted(os.listdir(study.root / "manifest")))
+    _, first, path = run(study, tmp_path)
+    page = path.read_bytes()
+    _, second, path = run(study, tmp_path)
+    assert (first, page) == (second, path.read_bytes())
+    assert (study.paths.log.read_bytes(), sorted(os.listdir(study.root / "manifest"))) == before
+
+
+@pytest.mark.parametrize("error", [ValueError, ArithmeticError, AssertionError, KeyError])
+def test_a_failure_prints_its_type_and_nothing_of_its_message(monkeypatch, capsys, error):
+    def boom(*args, **kwargs):
+        raise error("bid 50.02 pnl -3.17")
+
+    class Source:
+        def calendar(self, start, end):
+            return CALENDAR
+
+    monkeypatch.setattr(evaluate, "AlpacaData", Source)
+    monkeypatch.setattr(evaluate, "evaluate", boom)
+    monkeypatch.setattr(evaluate.os, "nice", lambda n: None)
+    assert evaluate.main(["--data", "/nonexistent"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == f"failed: {error.__name__}\n"
+
+
+def test_nothing_recorded_means_nothing_is_written(tmp_path):
+    study = Study(tmp_path)
+    lines, page = [], tmp_path / "home" / "provisional.json"
+    assert evaluate.evaluate(study.root, CALENDAR, NOW, page, lines.append, SYMBOLS) == 0
+    assert lines[0].startswith("nothing to evaluate") and not page.exists()
+    assert not (study.paths.shadow / "readiness.json").exists()
+
+
+def test_without_m0_nothing_is_evaluated(tmp_path):
+    with pytest.raises(GateError, match="M0"):
+        evaluate.evaluate(tmp_path, CALENDAR, NOW, tmp_path / "p.json", print, SYMBOLS)

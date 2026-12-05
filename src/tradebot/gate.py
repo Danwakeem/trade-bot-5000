@@ -42,7 +42,7 @@ import os
 import re
 import stat
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -86,6 +86,8 @@ class M0:
     exec_feed: str
     news_entitlement: bool
     models: dict[str, ModelPin]
+    # The validated manifest body (thresholds, B4 entry), for the evaluator.
+    body: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 def manifest_hash(body: dict) -> str:
@@ -221,7 +223,8 @@ def load_m0(data_root: Path) -> M0:
             digest = b4["coefficients_sha256"]
             _need(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "b4 coefficient hash")
             _check_threshold(b4["threshold"], "b4 threshold", True, False)
-        return M0(document["sha256"], feed, body["news_entitlement"] == "yes", models)
+        entitled = body["news_entitlement"] == "yes"
+        return M0(document["sha256"], feed, entitled, models, body)
     except GateError:
         raise
     except Exception:

@@ -110,6 +110,9 @@ class Case:
     decidable: bool = True
     news_covered: bool = True
     news_bar: bool = False
+    # Shadow: news features, and so news bars, come from each model's own judgments
+    # (§2.2). The models for which this case is a news bar; None: `news_bar` for all.
+    news_models: frozenset[str] | None = None
     computed: bool = True  # False: the bot was down at kappa and dispatched nothing
     # The commit-return stamp (monotonic, on the simulator's time scale) from the snapshot
     # record's persisted completion entry; None: absent or unreadable. It alone decides
@@ -119,6 +122,9 @@ class Case:
     @property
     def key(self) -> CaseKey:
         return (self.session, self.i, self.symbol)
+
+    def is_news_bar(self, model: str) -> bool:
+        return self.news_bar if self.news_models is None else model in self.news_models
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,7 +377,7 @@ class Simulator:
         self,
         *,
         sessions: Sequence[Session],
-        ticks: Iterable[Tick],  # execution feed X, in API order within a timestamp
+        ticks: Iterable[Tick] = (),  # execution feed X, in API order within a timestamp
         cases: Iterable[Case],
         answers: Iterable[Answer],
         copies: Sequence[Copy],
@@ -379,7 +385,10 @@ class Simulator:
         models: Mapping[str, str] | Sequence[str] = (),  # in panel order
         replay: bool = False,
         news_entitled: bool = True,
+        stream: Iterable[tuple[int, Sequence[Tick]]] = (),
     ):
+        """`stream` is an alternative to `ticks` for data too large to hold: groups of
+        (time, that time's updates in API order), in strictly increasing time."""
         self.sessions = sorted(sessions, key=lambda s: s.date)
         self._by_date = {s.date: s for s in self.sessions}
         self.copies = tuple(copies)
@@ -411,6 +420,9 @@ class Simulator:
         self._ticks: dict[int, list[Tick]] = {}
         for tick in ticks:
             self._ticks.setdefault(tick.t, []).append(tick)
+        self._stream = iter(stream)
+        self._group: tuple[int, Sequence[Tick]] | None = None  # read, not yet processed
+        self._streamed: float = -math.inf
         self._answers: dict[int, list[Answer]] = {}
         for answer in answers:
             if answer.received < answer.sent:
@@ -490,8 +502,26 @@ class Simulator:
     @exact
     def run(self, until: int | None = None) -> Result:
         """Process every timestamp in increasing order (up to `until`, inclusive)."""
-        while self._queue and (until is None or self._queue[0] <= until):
-            self._process(heapq.heappop(self._queue))
+        while True:
+            if self._group is None:
+                self._group = next(self._stream, None)
+                if self._group is not None:
+                    if self._group[0] <= self._streamed:
+                        raise ValueError("streamed ticks must be in increasing time")
+                    self._streamed = self._group[0]
+            streamed = math.inf if self._group is None else self._group[0]
+            x = min(self._queue[0] if self._queue else math.inf, streamed)
+            if x == math.inf or (until is not None and x > until):
+                break
+            if self._queue and self._queue[0] == x:
+                heapq.heappop(self._queue)
+            if x != streamed:
+                self._process(x)
+                continue
+            group, self._group = self._group[1], None
+            self._ticks[x] = [*self._ticks.get(x, ()), *group]
+            self._process(x)
+            del self._ticks[x]
         return Result(
             self.accounts,
             self.freezes,
@@ -754,16 +784,19 @@ class Simulator:
         if not cases:
             return
         self.active_at[x] = tuple(m for m, s in self.status.items() if s == ACTIVE)
+        news = self.news_entitled and not self.replay
         for case in cases:
-            variants = [NO_NEWS]
-            if case.news_bar and self.news_entitled and not self.replay:
-                variants.append(WITH_NEWS)  # sent only on news bars (§2.2)
-            self._calls.update((case.key, m, v) for m in self.active_at[x] for v in variants)
+            for m in self.active_at[x]:
+                self._calls.add((case.key, m, NO_NEWS))
+                if news and case.is_news_bar(m):  # sent only on news bars (§2.2)
+                    self._calls.add((case.key, m, WITH_NEWS))
 
     def _step7_submissions(self, x: int) -> None:
         cases = [
             c for c in self._submissions.get(x, ()) if self.in_support(c) and not self.outage(c)
         ]
+        if not cases:
+            return
         for case in sorted(cases, key=lambda c: c.symbol):
             self.sigmas.setdefault((case.session, case.symbol), []).append(x)
         for copy in self.copies:

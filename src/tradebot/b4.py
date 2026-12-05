@@ -143,6 +143,33 @@ def document_hash(document: dict) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def frozen(document: dict, expected_hash: str) -> Fit:
+    """The stored fit, rebuilt exactly, or ValueError: the file must hash to what M0
+    records, and be of this code's inputs and scikit-learn version."""
+    if document_hash(document) != expected_hash:
+        raise ValueError("the B4 coefficients do not match the hash in M0")
+    expected = {
+        "sklearn": sklearn.__version__,
+        "half_hour_edges": HALF_HOUR_EDGES,
+        "features": list(PLAN_FEATURES),
+        "symbols": list(SYMBOL_ORDER),
+        "classes": LABELS,
+    }
+    if any(document[name] != value for name, value in expected.items()):
+        raise ValueError("the B4 fit is not of these inputs and this scikit-learn")
+    scaler = Scaler(
+        np.asarray(document["mean"], dtype=float),
+        np.asarray(document["scale"], dtype=float),
+        np.asarray(document["constant"], dtype=bool),
+    )
+    model = _model(document["C"])
+    model.classes_ = np.asarray(document["classes"])
+    model.coef_ = np.asarray(document["coef"], dtype=float)
+    model.intercept_ = np.asarray(document["intercept"], dtype=float)
+    model.n_features_in_ = model.coef_.shape[1]
+    return Fit(document["C"], scaler, model, 0, 0)
+
+
 def fit(
     x: np.ndarray,
     y: Sequence[str],
