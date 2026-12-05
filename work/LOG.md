@@ -6,7 +6,7 @@ Initiatives, proposals awaiting the founder, and lessons. Founder decisions them
 
 | ID | Initiative | Status | Notes |
 | --- | --- | --- | --- |
-| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.3. Shadow mode from 2026-12-04 (day 1 sealed). T-0012 (replay, readiness, provisional page) in progress. Study 2 deferred (D-0029). |
+| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.3. Shadow mode from 2026-12-04 (day 1 sealed). T-0012 merged; nightly evaluation running (provisional counts until M2). Study 2 deferred (D-0029). |
 
 ## Proposals awaiting the founder
 
@@ -23,6 +23,8 @@ None. Open questions are in `docs/decisions/OPEN.md`. Two written questions to A
 - OpenRouter key: limit $20, monthly reset (D-0027).
 
 ## Lessons
+
+- 2026-12-05: T-0012 took 7 review rounds. Each round found a new way for persisted state to fail open (missing files, re-reads, stored flags trusted over recomputation). Persisted-state logic should start from one hash-chained ledger, inputs frozen once per run, and a total decision table with generated tests. Don't converge on that design one round at a time.
 
 - 2026-12-04/05: launchd `Standard` jobs fire timers up to ~150 ms late on macOS. Latency-sensitive agents need `ProcessType` `Interactive` and must not rely on one long sleep. Synthetic latency tests missed it; only the first live session showed it.
 - 2026-12-04/05: "couldn't check" is not "absent". Three scripts (shadow-schedule, dashboard-tunnel and a launchctl path) treated a failed lookup as proof that something was gone. Any delete or cleanup needs positive proof of absence.

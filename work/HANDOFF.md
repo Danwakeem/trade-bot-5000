@@ -1,6 +1,6 @@
 # Executive handoff
 
-Last updated: 2026-12-05.
+Last updated: 2026-12-05 (evaluation running).
 
 ## Current focus
 
@@ -25,18 +25,16 @@ INIT-001: collect the edge test's primary sample. The pre-registered plan (`docs
 
 ## In-flight work
 
-Done: T-0001 to T-0011 and T-0013, plus plan v1.3 (D-0031). Shadow mode has been live since 2026-12-04, which was sample day 1 (sealed, 3,403 of 3,490 cases supported). T-0013 fixed whole-bar send misses (22 of 349 bars on day 1). The session job is now launchd `ProcessType` `Interactive`; reinstall with `scripts/shadow-schedule install` after any change to it.
+Done: T-0001 to T-0013, plus plan v1.3 (D-0031). Shadow mode has been live since 2026-12-04, which was sample day 1 (sealed, 3,403 of 3,490 cases supported). T-0013 fixed whole-bar send misses (22 of 349 bars on day 1). The session job is now launchd `ProcessType` `Interactive`; reinstall with `scripts/shadow-schedule install` after any change to it.
 
 **Dashboard:** launchd job `com.tradebot5000.dashboard` on 127.0.0.1:8787. The OpenTunnel route is managed by `scripts/dashboard-tunnel up|down|status`. The URL is kept only in `~/.config/trade-bot-5000/dashboard-tunnel` and is never recorded anywhere else. Remove the route when the study ends (D-0030).
 
-| Task | Assignee | Worktree / branch | State |
-| --- | --- | --- | --- |
-| T-0012 Session replay, readiness counts, founder provisional page | worker | `.worktrees/T-0012` / `t-0012-session-replay` | in progress |
+No tasks in flight. T-0012 (session replay, readiness counts, provisional page) merged 2026-12-05. The readiness ledger was initialized with `--init` on 2026-12-05. **Never run `--init` again, and never delete or edit `data/shadow/readiness-ledger.jsonl`, `readiness.json` or `readiness-selection.json`.**
 
 ## Next actions
 
 1. **Daily automations.** On Monday 2026-12-07, the first session on T-0013's code, check per model and bar: `unsent_late`, `unsent_no_connection` (watch for all 20 calls of one model failing together) and `client_error:*`; stderr lines like `price … error`; a worst send offset under about 60 ms.
-2. **T-0012:** review and merge it. Then the executive runs `scripts/evaluate-sessions` on real data, writing provisional output only to the dashboard file, and schedules it after each after-close. Agents never read provisional values (D-0031).
+2. `scripts/evaluate-sessions` runs from the 17:00 ET automation, only after after-close succeeds. Report its count lines only. **Never open `~/.config/trade-bot-5000/provisional.json`, the Provisional tab or `/api/provisional` (D-0031).**
 3. **January:**
    - M1 training headlines 2027-01-01 to 2027-01-04; `write_manifest` needs to accept the M1 and M2 file names.
    - M2: CAT $0.000003/share, both sides.
@@ -55,6 +53,6 @@ On a new machine, run `scripts/doctor` first and follow README, "Set up a machin
 ## Running automations
 
 - `aut_23f5c4693001nuFXVk2S6F2HTf` morning session check, weekdays 09:15 ET.
-- `aut_23f5c469500123x40A4lJBaE0W` after-close coverage check (D-0028), weekdays 17:00 ET.
+- `aut_24593c9ef001AgKtFmRtzesIAG` after-close check plus `scripts/evaluate-sessions` (D-0028, D-0031), weekdays 17:00 ET.
 - launchd: `com.tradebot5000.shadow-session` (Interactive, 08:25 ET), `com.tradebot5000.after-close` (16:25 ET), `com.tradebot5000.dashboard`.
 - OpenTunnel: one dashboard route (D-0030).
