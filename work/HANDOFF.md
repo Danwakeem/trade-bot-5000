@@ -1,6 +1,6 @@
 # Executive handoff
 
-Last updated: 2026-12-04 (shadow mode scheduled).
+Last updated: 2026-12-05.
 
 ## Current focus
 
@@ -25,23 +25,28 @@ INIT-001: collect the edge test's primary sample. The pre-registered plan (`docs
 
 ## In-flight work
 
-Done: T-0001 to T-0010 (plan v1.2 pre-registered; simulator; shadow recorder; calibration and M0; scheduler; flaky-test fix; second-study proposal). D-0029 deferred study 2 until study 1 reports, with no overlap.
+Done: T-0001 to T-0011 and T-0013, plus plan v1.3 (D-0031). Shadow mode has been live since 2026-12-04, which was sample day 1 (sealed, 3,403 of 3,490 cases supported). T-0013 fixed whole-bar send misses (22 of 349 bars on day 1). The session job is now launchd `ProcessType` `Interactive`; reinstall with `scripts/shadow-schedule install` after any change to it.
 
-**Shadow mode is live from Friday 2026-12-04.**
-- **M0:** `data/manifest/M0.json`, canonical sha256 `1b465082…`, read-only. Backups are in `~/trade-bot-5000-backups/`.
-- **launchd jobs:** `com.tradebot5000.shadow-session` at 08:25 ET and `com.tradebot5000.after-close` at 16:25 ET, weekdays (`scripts/shadow-schedule status`).
-- **Logs:** `data/shadow/logs/`.
+**Dashboard:** launchd job `com.tradebot5000.dashboard` on 127.0.0.1:8787. The OpenTunnel route is managed by `scripts/dashboard-tunnel up|down|status`. The URL is kept only in `~/.config/trade-bot-5000/dashboard-tunnel` and is never recorded anywhere else. Remove the route when the study ends (D-0030).
 
-No tasks in flight. T-0010 (news cutoff tests) merged 2026-12-04.
+| Task | Assignee | Worktree / branch | State |
+| --- | --- | --- | --- |
+| T-0012 Session replay, readiness counts, founder provisional page | worker | `.worktrees/T-0012` / `t-0012-session-replay` | in progress |
 
 ## Next actions
 
-1. Follow the two automations below each session day. On the first sessions, check closely: `price:used` against `price:timeout` and `price:unsent_late`, `event:news_connected`, and that `internal_error:*` and the stream and frame errors are zero.
-2. Small cleanup when convenient: `tests/test_news_cutoff.py` docstring says "Only the connection is fake"; the harness also fakes classification timing and entry via `_publish`.
-3. **January:** M1 training headlines on 2027-01-01 to 2027-01-04. `write_manifest` must accept the M1 and M2 file names. Then M2 (CAT $0.000003/share, both sides), readiness evaluations in session order, and the final run, which must stop with "integrity failure" on any sealed-log hash mismatch.
-4. Replay sensitivity (no news strategies).
-5. When study 1 reports: bring the founder the result and the study 2 decision (D-0029).
-6. Founder interest (not started): a weekly plain-English journal and a few predictions written before results.
+1. **Daily automations.** On Monday 2026-12-07, the first session on T-0013's code, check per model and bar: `unsent_late`, `unsent_no_connection` (watch for all 20 calls of one model failing together) and `client_error:*`; stderr lines like `price … error`; a worst send offset under about 60 ms.
+2. **T-0012:** review and merge it. Then the executive runs `scripts/evaluate-sessions` on real data, writing provisional output only to the dashboard file, and schedules it after each after-close. Agents never read provisional values (D-0031).
+3. **January:**
+   - M1 training headlines 2027-01-01 to 2027-01-04; `write_manifest` needs to accept the M1 and M2 file names.
+   - M2: CAT $0.000003/share, both sides.
+   - Readiness evaluations, in session order.
+   - The final run. It must stop with "integrity failure" on a sealed-log hash mismatch.
+4. **Small follow-ups:**
+   - `tests/test_news_cutoff.py` docstring wording.
+   - The held-clock helper should count `select` timeouts.
+   - `dashboard status` reports "not loaded" whenever launchctl fails.
+5. **When study 1 reports:** the founder decides on study 2 (D-0029).
 
 ## Working from more than one machine
 
@@ -49,6 +54,7 @@ On a new machine, run `scripts/doctor` first and follow README, "Set up a machin
 
 ## Running automations
 
-- `aut_23f5c4693001nuFXVk2S6F2HTf` trade-bot: morning session check, weekdays 09:15 ET.
-- `aut_23f5c469500123x40A4lJBaE0W` trade-bot: after-close coverage check (D-0028), weekdays 17:00 ET.
-- launchd (not OpenCode): the two `com.tradebot5000.*` jobs above.
+- `aut_23f5c4693001nuFXVk2S6F2HTf` morning session check, weekdays 09:15 ET.
+- `aut_23f5c469500123x40A4lJBaE0W` after-close coverage check (D-0028), weekdays 17:00 ET.
+- launchd: `com.tradebot5000.shadow-session` (Interactive, 08:25 ET), `com.tradebot5000.after-close` (16:25 ET), `com.tradebot5000.dashboard`.
+- OpenTunnel: one dashboard route (D-0030).
