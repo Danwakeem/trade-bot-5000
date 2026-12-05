@@ -326,7 +326,7 @@ class Study:
         self.closed = [s for s in calendar if s.close < now]
         self.known = book.listed() | book.sessions()
         logged = sealed.log_days(db)
-        started = logged | sealed.coverage_days(paths.shadow) | sealed.seal_days(paths.shadow)
+        started = logged | sealed.file_days(paths, live_only=True)
         self.traces = logged | sealed.file_days(paths)
         # Downloaded history alone does not start the study.
         began = [s.date for s in self.closed if s.date in started | set(self.known)]
@@ -421,7 +421,7 @@ def opened(permit, book, calendar, now, costs, symbols):
     permit.require_m0()
     paths = permit.paths
     if not paths.log.is_file():
-        if set(book.sessions()) | set(book.listed()) | sealed.coverage_days(paths.shadow):
+        if set(book.sessions()) | set(book.listed()) | sealed.file_days(paths, live_only=True):
             raise GateError("the shadow log is missing: refusing")
         yield None
         return

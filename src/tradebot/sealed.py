@@ -9,6 +9,7 @@ Nothing here prints or writes.
 """
 
 import hashlib
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -331,18 +332,44 @@ def log_days(db) -> set[date]:
     return {date.fromisoformat(r[0]) for r in db.execute(union).fetchall()}
 
 
-def file_days(paths: Paths) -> set[date]:
-    """The sessions with execution-quote files, finished or not, or recorded stream files.
-    Bars are left out: the next sessions' warm-up downloads them too."""
+# --- what shows that a session happened ---------------------------------------------------
+#
+# THE list of everything the shadow recorder and the after-close job write, relative to the
+# data directory. A new writer must be added here: `tests/test_evidence.py` runs the real
+# writers and fails on any file that is in neither list. Log rows are the other evidence:
+# every table of `shadowlog.TABLES` (`log_days`).
+
+_DAY = r"(\d{4}-\d{2}-\d{2})"
+# (pattern, live): `live` files come only from a session run in shadow, so they alone show
+# that the study had started. Execution quotes can also be downloaded as history.
+SESSION_FILES = (
+    (rf"shadow/recorded/date={_DAY}/.+", True),  # the live streams
+    (rf"shadow/coverage/{_DAY}\.json(\..*)?", True),
+    (rf"shadow/seals/{_DAY}\.completions\.json(\..*)?", True),
+    (rf"market/quotes/feed=[a-z]+/date={_DAY}/.+", False),  # with or without the sidecar
+)
+# Written too, and no evidence of any particular session.
+OTHER_FILES = (
+    r"market/bars/.+",  # the next sessions' warm-up downloads a day's bars too
+    r"shadow/decisions\.duckdb(\.wal)?",  # its ROWS are evidence
+    r"shadow/model_status\.json(\..*)?",  # the models, across sessions
+    r"(shadow|market)/(EVALUATION|SMOKE)",  # directory markers
+)
+
+
+def file_days(paths: Paths, live_only: bool = False) -> set[date]:
+    """The sessions that have a file of `SESSION_FILES`."""
     out = set()
-    folders = [*paths.market.glob("quotes/feed=*/date=*"), *paths.shadow.glob("recorded/date=*")]
-    for folder in folders:
-        try:
-            day = date.fromisoformat(folder.name.removeprefix("date="))
-        except ValueError:
-            continue
-        if any(p.is_file() for p in folder.rglob("*")):
-            out.add(day)
+    for folder in (paths.shadow, paths.market):
+        for path in folder.rglob("*"):
+            relative = path.relative_to(paths.base).as_posix()
+            for pattern, live in SESSION_FILES:
+                match = re.fullmatch(pattern, relative)
+                if match and (live or not live_only) and path.is_file():
+                    try:
+                        out.add(date.fromisoformat(match[1]))
+                    except ValueError:
+                        pass
     return out
 
 

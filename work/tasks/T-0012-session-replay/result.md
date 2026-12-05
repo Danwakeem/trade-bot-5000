@@ -105,6 +105,10 @@ Round 5 rules (replacing the round-4 notes on behaviour):
 - A run that meets an after-close write refuses and commits nothing about that session.
 - Sessions after the last one with any trace are not examined. Quote files alone do not start the study (history downloads create them).
 
+## Review round 6: one list of what the writers write
+
+`sealed.SESSION_FILES` is the single list of per-session files: recorded live stream parts, coverage, seals (all including partial files), and execution quotes with or without sidecars. Log rows of every `shadowlog.TABLES` table are the other evidence. `sealed.OTHER_FILES` lists what is written and proves no session (market bars, the log file itself, model status, markers). Files only a live session produces, and any log row, start the study; quote files alone do not (history downloads create them). `tests/test_evidence.py` runs the real shadow runner and after-close job on a synthetic session and fails on any file in neither list, or any listed pattern no writer exercised. A recorder-only first day now refuses before the first evaluation.
+
 ## Acceptance criteria
 
 1. **Fixtures end to end.** Synthetic shadow-log rows, the real after-close seal and coverage code, then the evaluator reproduce Appendix A3+A4 (39 @ 50.02, stop 49.94, day −$3.17) and A6 / fixture 27 (imputed close, −$1.25, excluded by coverage). A round-trip uses rows written by the real `SessionRunner`. B1 reproduces the §5.2 example ($0.13). The frozen B4 fit scores bit-for-bit like the fit.
