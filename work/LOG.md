@@ -6,7 +6,7 @@ Initiatives, proposals awaiting the founder, and lessons. Founder decisions them
 
 | ID | Initiative | Status | Notes |
 | --- | --- | --- | --- |
-| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.2 pre-registered; M0 frozen 2026-12-04 (calibration $1.16). Shadow sessions from 2026-12-04; earliest qualifying run about 2027-01-05, deadline session 60. T-0010 (news cutoff tests) done. Study 2 deferred (D-0029). |
+| INIT-001 | Find out whether decision models have any edge on recorded data | Collecting | Plan v1.3. Shadow mode from 2026-12-04 (day 1 sealed). T-0012 (replay, readiness, provisional page) in progress. Study 2 deferred (D-0029). |
 
 ## Proposals awaiting the founder
 
@@ -23,6 +23,10 @@ None. Open questions are in `docs/decisions/OPEN.md`. Two written questions to A
 - OpenRouter key: limit $20, monthly reset (D-0027).
 
 ## Lessons
+
+- 2026-12-04/05: launchd `Standard` jobs fire timers up to ~150 ms late on macOS. Latency-sensitive agents need `ProcessType` `Interactive` and must not rely on one long sleep. Synthetic latency tests missed it; only the first live session showed it.
+- 2026-12-04/05: "couldn't check" is not "absent". Three scripts (shadow-schedule, dashboard-tunnel and a launchctl path) treated a failed lookup as proof that something was gone. Any delete or cleanup needs positive proof of absence.
+- 2026-12-05: when the OpenAI reviewer hit its usage limit, review continued on Claude with an explicitly adversarial brief (D-0014 fallback). That worked; it found real issues in rounds 3 and 4.
 
 - 2026-12-04: Review rounds on file-integrity work converged only when protection moved to the OS (atomic link publish, read-only directory). Prefer OS-enforced invariants to Python checks for anything that must never change.
 
