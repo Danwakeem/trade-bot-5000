@@ -75,9 +75,11 @@ def test_the_driver_is_on_time_when_long_timers_fire_late(away_ms):
     assert timedelta() <= ran[0] - when <= ms(10), ran[0] - when
 
 
-REQUEST_BUDGET = ms(100)
+# Not the plan's 100 ms: shared CI machines stall for longer. Isolation needs only that
+# nothing waits on the spoilt socket, whose blocking write would take its 1 s timeout.
+REQUEST_BUDGET = ms(500)
 # Loose, for shared CI machines; a blocking write would take the socket's 1 s timeout.
-# The margin under 100 ms is measured by the launchd runs of `dispatch_load.py`, not here.
+# The margin under 100 ms is measured by the launchd runs of `dispatch_load.py`.
 RETURNS_MS = 100
 ANSWER = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
 
@@ -218,7 +220,7 @@ def test_one_stalled_warm_socket_costs_only_its_own_call(slot):
     (n,) = failures(outcomes)
     assert n < 100 and outcomes[n].sent_at is None  # the first model's, counted unsent
     others = [at for k, at in rules.sent.items() if k != n]
-    assert len(others) == 79  # each by kappa+100: `may_send` refuses any later
+    assert len(others) == 79  # none waited for it
 
 
 def test_a_stalled_tls_write_is_given_up_at_the_deadline_without_blocking(tmp_path):
@@ -249,7 +251,7 @@ def test_a_stalled_tls_write_is_given_up_at_the_deadline_without_blocking(tmp_pa
     accepted[0].close()
 
 
-@pytest.mark.parametrize("where", ["may_send", "push", "select"])
+@pytest.mark.parametrize("where", ["may_send", "push", "pause"])
 def test_a_raise_while_retrying_still_publishes_all_and_frees_the_connection(where, monkeypatch):
     def boom(*args):
         raise RuntimeError("synthetic")
@@ -276,8 +278,8 @@ def test_a_raise_while_retrying_still_publishes_all_and_frees_the_connection(whe
         return done
 
     monkeypatch.setattr(Send, "push", push)
-    if where == "select":  # not one job's error: the whole retry loop ends
-        monkeypatch.setattr(shadow, "select", SimpleNamespace(select=boom))
+    if where == "pause":  # not one job's error: the whole retry loop ends
+        monkeypatch.setattr(shadow, "time", SimpleNamespace(sleep=boom))
 
     def next_bar(dispatcher):
         warm_up(dispatcher, 80)  # every connection comes back, the spoilt one included

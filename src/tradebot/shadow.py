@@ -10,7 +10,6 @@ import logging
 import multiprocessing
 import os
 import queue
-import select
 import signal
 import statistics
 import sys
@@ -66,6 +65,7 @@ FINALIZE_AFTER = timedelta(seconds=4)
 # 150 ms late (T-0013), which loses a whole bar unless a frame happens to wake the driver.
 NEAR_S = 0.4  # from this long before an event, wait in short slices
 SLICE_S = 0.001
+RETRY_S = 0.002  # between attempts on a socket that was full
 COLLECT_PHASE = timedelta(seconds=30)  # after each minute: as far from tau and kappa as can be
 HISTORY_SESSIONS = 25  # at least the 20 earlier full sessions rel_volume_5m needs
 SMOKE_BUDGET_USD = 0.05
@@ -119,9 +119,9 @@ class Dispatcher:
 
     The driver only puts each model's calls on that model's queue. The model's SENDER
     writes them on connections already warm, never blocking: one that cannot take its bytes
-    waits beside the others until kappa+100 ms and is then unsent. Each connection's own
-    thread does everything that can block: connecting, TLS and reading the answer. A call
-    with no warm connection is unsent; nothing is ever connected to send it.
+    is retried, without holding up the others, until kappa+100 ms and is then unsent. Each
+    connection's own thread does everything that can block: connecting, TLS and reading the
+    answer. A call with no warm connection is unsent; nothing is ever connected to send it.
 
     News has one worker per model."""
 
@@ -258,7 +258,9 @@ class Dispatcher:
                 held[k] = (slot, send)
                 self._push(runner, job, k, held, done)
             while held:  # sockets that were full: until kappa+100, beside one another
-                select.select([], [send.sock for _, send in held.values()], [], 0.002)
+                # A pause, not `select`: a socket reported writable that still takes
+                # nothing would make this loop spin and starve the other senders.
+                time.sleep(RETRY_S)
                 for k in list(held):
                     self._push(runner, jobs[k], k, held, done, retry=True, unsent=unsent)
         except Exception as error:
