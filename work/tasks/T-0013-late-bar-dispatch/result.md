@@ -68,7 +68,7 @@ Load just before κ did not differ (median 349 against 324 quotes in the last 50
 
 **Earlier code, for context** (not the candidate): old code at 1× under `Standard` lost 1 of 8 bars (max of those sent 94 ms). The first version of this PR missed one whole bar in 89 at 2× under `Standard` (a 97 ms snapshot, 20 ms of it CPU, no GC; main thread off the processor) and none in 45 under `Interactive`. That stall is **not diagnosed**. The candidate was run for 90 bars under `Interactive` without it, which does not show it cannot happen; it concerns the snapshot, which this revision did not change.
 
-**Fault isolation** (`tests/test_dispatch_latency.py`, 80 calls, real local sockets, send rule on the real clock; each also asserts the dispatch call returns in under 100 ms and only the faulty call is unsent under a 500 ms test deadline. The deadline is deliberately loose: with 60 ms and then 100 ms, one of these tests failed twice on a shared CI runner (85.6 ms; 34 calls past 100 ms). The cause of the second was not established; the retry loop's `select` wait, which could spin if a full socket read as writable, was replaced by a 2 ms pause after the timing gate (it runs only when a socket is full)):
+**Fault isolation** (`tests/test_dispatch_latency.py`, 80 calls, real local sockets, the plan's κ+100 ms send rule on a simulated clock **held at κ**, so runner speed does not matter). A sender's sleep, other than its 2 ms retry pause, spends that clock; the fake server holds its answers until every call is stamped or has an outcome. For a stalled socket the other 79 are sent and answered while the faulty call is still pending and nothing has connected; only then does the clock pass κ+100 ms and that call alone becomes `unsent_late`. The peak-bar test checks that all 80 are stamped within 100 ms on the same clock.
 
 | fault in one connection | result |
 | --- | --- |
@@ -78,6 +78,15 @@ Load just before κ did not differ (median 349 against 324 quotes in the last 50
 | TLS socket full | `push` reports not written, without blocking |
 
 A raise in `may_send`, the write or the pause during a retry, or while building a request, gives that call `client_error`, publishes all 80 and leaves every connection usable on the next bar.
+
+**Mutations** (`Send.push` replaced by a scratch pytest plugin; `shadow.py` untouched), `-k stalled_warm`:
+
+| mutation | result |
+| --- | --- |
+| holds its sender 200 ms when the socket is full | 3 of 3 fail (slot 0, 1: the faulty call is given up at κ; slot 19: calls besides the faulty one are lost) |
+| 1 s blocking write | 3 of 3 fail (slot 0, 1: given up while the clock stood at κ; slot 19: `timeout` instead of `unsent_late`) |
+
+The isolation tests, 200 repetitions each: 2,000 of 2,000 passed. Earlier versions used wall-clock budgets (60 ms, then 100 ms, then a 500 ms rule that let the 200 ms hold pass) and failed or proved nothing on shared CI runners. Wall-clock margin is covered by the in-CI benchmark and the launchd gate.
 
 In the first three the peak bar leaves no spare connection in that model. With fewer calls, a spare warm connection of the model takes the call instead.
 

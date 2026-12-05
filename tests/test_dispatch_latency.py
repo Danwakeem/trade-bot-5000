@@ -19,7 +19,7 @@ import dispatch_load
 import pytest
 from plan_helpers import SESSION, ms, warm_up
 
-from tradebot import shadow, stream
+from tradebot import decision, shadow, stream
 from tradebot.clock import SimulatedClock, SteadyClock
 from tradebot.decision import PINNED_MODELS, PersistentCaller, Send
 
@@ -75,12 +75,7 @@ def test_the_driver_is_on_time_when_long_timers_fire_late(away_ms):
     assert timedelta() <= ran[0] - when <= ms(10), ran[0] - when
 
 
-# Not the plan's 100 ms: shared CI machines stall for longer. Isolation needs only that
-# nothing waits on the spoilt socket, whose blocking write would take its 1 s timeout.
-REQUEST_BUDGET = ms(500)
-# Loose, for shared CI machines; a blocking write would take the socket's 1 s timeout.
-# The margin under 100 ms is measured by the launchd runs of `dispatch_load.py`.
-RETURNS_MS = 100
+REQUEST_BUDGET = ms(100)  # the plan's
 ANSWER = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
 
 
@@ -112,7 +107,8 @@ class Rules:
 class Peer:
     """A real socket pair per connection: our `HTTPConnection` end and a server end."""
 
-    def __init__(self, stalled=False, closed=False):
+    def __init__(self, stalled=False, closed=False, answer=None):
+        self.answer = answer  # an Event the server waits for before each reply
         self.near, self.far = socket.socketpair()
         self.near.settimeout(1.0)  # production's, which a blocking write would wait out
         if stalled:  # the peer reads nothing and our send buffer is already full
@@ -129,7 +125,8 @@ class Peer:
     def _serve(self):
         with contextlib.suppress(OSError):
             while self.far.recv(65536):  # a request is one write
-                time.sleep(0.3)  # a real answer takes hundreds of milliseconds
+                if self.answer:
+                    self.answer.wait(60)
                 self.far.sendall(ANSWER)
 
 
@@ -144,23 +141,37 @@ class PairConnection(http.client.HTTPConnection):
         self.sock = self.peer.near
 
 
-def fan_out(fault=None, slot=0, per_model=20, rules_type=Rules, after=None):
+def until(done, what):
+    """A guard against a hang, not a time budget."""
+    end = time.monotonic() + 30
+    while not done():
+        assert time.monotonic() < end, what
+        threading.Event().wait(0.002)
+
+
+def fan_out(fault=None, slot=0, per_model=20, rules_type=Rules, after=None, pending=()):
     """The peak bar: 80 calls, 20 for each model. `fault` spoils one connection of the
-    first model. Returns the rules, the outcomes, the dispatch time and who connected."""
-    clock = SteadyClock()
+    first model. Returns the rules, the outcomes and who connected.
+
+    The send rule runs on a simulated clock HELD AT KAPPA, so no machine's speed matters.
+    A sender that sleeps, other than its retry pause, spends that clock. Every call but
+    those named in `pending` must get its outcome before the clock moves; they get theirs
+    once it is past kappa+100 ms."""
+    clock = SimulatedClock(SESSION.open)  # kappa
     inbox = stream.Inbox(clock)
     connected: list = []
     made: list = []
+    answer = threading.Event()
 
     def make_caller():
         n = len(made)
         made.append(n)
         faulty = fault if n == slot else None
-        peers = [Peer(stalled=faulty == "stalled")]
+        peers = [Peer(stalled=faulty == "stalled", answer=answer)]
 
         def connect():
             if peers[-1].near.fileno() < 0:  # dropped: the next connection is a good one
-                peers.append(Peer())
+                peers.append(Peer(answer=answer))
             if len(peers) > 1 or faulty != "never connects":
                 return PairConnection(peers[-1], connected)
             return PairConnection(peers[-1], connected, slow_s=3)
@@ -171,34 +182,53 @@ def fan_out(fault=None, slot=0, per_model=20, rules_type=Rules, after=None):
             caller._dead = lambda caller=caller: caller._connection is None
         return caller
 
-    dispatcher = shadow.Dispatcher(make_caller, inbox, clock, workers=4 * per_model)
-    usable = 4 * per_model - (fault == "never connects")
-    dispatcher.warm()
-    end = time.monotonic() + 10
-    while dispatcher.ready_connections() < usable:
-        assert time.monotonic() < end
-        time.sleep(0.005)
-    if fault == "stale":  # hung up after the last readiness check
-        dispatcher._pools[PINNED_MODELS[0]][slot].caller.peers[0].far.shutdown(socket.SHUT_RDWR)
-    before = len(connected)
-    kappa = clock.now()
-    jobs = [Job(m, k * 100 + n, kappa) for k, m in enumerate(PINNED_MODELS) for n in range(20)]
+    jobs = [Job(m, k * 100 + n, SESSION.open) for k, m in enumerate(PINNED_MODELS)
+            for n in range(20)]  # fmt: skip
     rules = rules_type(clock)
-    began = time.perf_counter()
-    dispatcher.dispatch(rules, jobs)
-    took_ms = (time.perf_counter() - began) * 1000
     outcomes: dict = {}
-    end = time.monotonic() + 10
-    while len(outcomes) < len(jobs):
-        assert time.monotonic() < end, f"{len(outcomes)} of {len(jobs)} published"
-        for _, _, _, (job, outcome, _) in inbox.drain(0.01, everything=True):
+
+    def collect():
+        for _, _, _, (job, outcome, _) in inbox.drain(everything=True):
             assert job.n not in outcomes
             outcomes[job.n] = outcome
-    during = connected[before:]
-    if after:
-        after(dispatcher)
-    dispatcher.stop()
-    return rules, outcomes, took_ms, during
+
+    def reached():  # every call has been stamped to be sent, or already has an outcome
+        collect()
+        return len(set(rules.sent) | set(outcomes)) == len(jobs)
+
+    def published(count):
+        collect()
+        return len(outcomes) >= count
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(decision, "TIMEOUT_MS", 60_000)  # no real-time watchdog in the way
+        dispatcher = shadow.Dispatcher(make_caller, inbox, clock, workers=4 * per_model)
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            if threading.current_thread() in dispatcher._senders and seconds != shadow.RETRY_S:
+                clock.advance(seconds * 1000)
+            real_sleep(seconds)
+
+        patch.setattr(time, "sleep", sleep)
+        usable = 4 * per_model - (fault == "never connects")
+        warm_up(dispatcher, usable)
+        if fault == "stale":  # hung up after the last readiness check
+            peer = dispatcher._pools[PINNED_MODELS[0]][slot].caller.peers[0]
+            peer.far.shutdown(socket.SHUT_RDWR)
+        before = len(connected)
+        dispatcher.dispatch(rules, jobs)
+        until(reached, "calls neither stamped nor given an outcome")
+        answer.set()
+        until(lambda: published(len(jobs) - len(pending)), "healthy calls not published")
+        assert set(pending).isdisjoint(outcomes), "given up while the clock stood at kappa"
+        during = connected[before:]
+        clock.advance(101)
+        until(lambda: published(len(jobs)), "calls not published after the deadline")
+        if after:
+            after(dispatcher)
+        dispatcher.stop()
+    return rules, outcomes, during
 
 
 def failures(outcomes):
@@ -206,21 +236,19 @@ def failures(outcomes):
 
 
 def test_every_call_of_the_peak_bar_leaves_on_time():
-    rules, outcomes, took_ms, during = fan_out()
+    rules, outcomes, during = fan_out()
     assert failures(outcomes) == {} and not during
-    assert took_ms < RETURNS_MS
+    assert len(rules.sent) == 80 and max(rules.sent.values()) <= 100
 
 
 @pytest.mark.parametrize("slot", [0, 1, 19])
 def test_one_stalled_warm_socket_costs_only_its_own_call(slot):
-    """The reviewer's case: it held the one writer for a second and 79 calls were lost."""
-    rules, outcomes, took_ms, during = fan_out("stalled", slot)
-    assert took_ms < RETURNS_MS and not during  # the dispatching thread never waits
-    assert list(failures(outcomes).values()) == ["unsent_late"]
-    (n,) = failures(outcomes)
-    assert n < 100 and outcomes[n].sent_at is None  # the first model's, counted unsent
-    others = [at for k, at in rules.sent.items() if k != n]
-    assert len(others) == 79  # none waited for it
+    """The reviewer's case: it held the one writer for a second and 79 calls were lost.
+    The other 79 are sent AND answered while the clock stands at kappa and the stalled
+    call is still waiting; only then does its deadline pass."""
+    rules, outcomes, during = fan_out("stalled", slot, pending=(slot,))
+    assert not during
+    assert failures(outcomes) == {slot: "unsent_late"} and outcomes[slot].sent_at is None
 
 
 def test_a_stalled_tls_write_is_given_up_at_the_deadline_without_blocking(tmp_path):
@@ -284,7 +312,7 @@ def test_a_raise_while_retrying_still_publishes_all_and_frees_the_connection(whe
     def next_bar(dispatcher):
         warm_up(dispatcher, 80)  # every connection comes back, the spoilt one included
 
-    rules, outcomes, _, _ = fan_out("stalled", 0, rules_type=Raising, after=next_bar)
+    rules, outcomes, _ = fan_out("stalled", 0, rules_type=Raising, after=next_bar)
     assert len(outcomes) == 80  # `fan_out` also refuses a second outcome for a call
     assert failures(outcomes) == {0: "client_error:RuntimeError"}
     assert len(rules.sent) == 80
@@ -299,21 +327,21 @@ def test_a_request_that_cannot_be_built_is_a_client_error(monkeypatch):
         return plain(self, body, may_send)
 
     monkeypatch.setattr(PersistentCaller, "start", start)
-    rules, outcomes, _, _ = fan_out(after=lambda d: warm_up(d, 80))
+    rules, outcomes, _ = fan_out(after=lambda d: warm_up(d, 80))
     assert failures(outcomes) == {0: "client_error:RuntimeError"} and outcomes[0].sent_at is None
     assert len(rules.sent) == 79
 
 
 def test_a_stale_connection_costs_only_its_call_and_nothing_connects_to_send():
-    rules, outcomes, took_ms, during = fan_out("stale", slot=3)
-    assert took_ms < RETURNS_MS and during == []  # no TCP or TLS setup anywhere near kappa
+    rules, outcomes, during = fan_out("stale", slot=3)
+    assert during == []  # no TCP or TLS setup anywhere near kappa
     assert list(failures(outcomes).values()) == ["unsent_no_connection"]
     assert len(rules.sent) == 79
 
 
 def test_a_connection_that_never_comes_up_delays_nothing():
-    rules, outcomes, took_ms, during = fan_out("never connects", slot=0)
-    assert took_ms < RETURNS_MS and during == []
+    rules, outcomes, during = fan_out("never connects", slot=0)
+    assert during == []
     assert list(failures(outcomes).values()) == ["unsent_no_connection"]
     assert len(rules.sent) == 79
 
