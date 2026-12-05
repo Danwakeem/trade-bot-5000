@@ -2,6 +2,7 @@ import { Tabs, TabsList, TabsPanel, TabsTab } from '@ui-sdk/react/tabs'
 import { useEffect, useState } from 'react'
 import type { Summary } from './api'
 import { Coverage, History, Models, News, Spend, Today } from './pages'
+import { Provisional } from './provisional'
 
 const PAGES = [
   ['today', 'Today', Today],
@@ -10,6 +11,7 @@ const PAGES = [
   ['coverage', 'Coverage', Coverage],
   ['spend', 'Spend', Spend],
   ['history', 'History', History],
+  ['provisional', 'Provisional', Provisional],
 ] as const
 
 /** The summary, refreshed over server-sent events. */
@@ -62,7 +64,7 @@ export function App() {
       <header className="mb-3 flex items-center justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold">Study dashboard</h1>
-          <p className="text-xs text-neutral-500">Activity only. No results before the run.</p>
+          <p className="text-xs text-neutral-500">Activity and counts. No results before the run, except the provisional page.</p>
         </div>
         <form method="post" action="/logout">
           <button className="cursor-pointer text-sm underline">Sign out</button>

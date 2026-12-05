@@ -54,7 +54,8 @@ def test_the_summary_counts_activity(tmp_path):
     assert model["judgments"] == 1
     assert summary["spend"]["today_usd"] == pytest.approx(0.004)
     assert summary["coverage"] == {
-        "sample_days": 1, "sample_days_target": 20, "trades": None, "trades_target": 300,
+        "sample_days": 1, "sample_days_target": 20, "trades_target": 300,
+        "official": None, "strategies": [],
     }  # fmt: skip
     assert summary["news"][0]["dropped_pairs"] == 1
     assert [d["date"] for d in summary["history"]] == [DAY, "2026-12-01"]
@@ -62,6 +63,23 @@ def test_the_summary_counts_activity(tmp_path):
     assert earlier["status"] == "sample" and earlier["coverage"]["symbols_passing"] == 1
     assert earlier["cases"] == {"records": 3000, "decidable": 2500, "support": 2000, "outage": 3}
     assert {"event": "other", "count": 1} in summary["today"]["events"]
+
+
+def test_only_counts_are_taken_from_the_evaluators_readiness_file(tmp_path):
+    shadow = make_shadow(tmp_path)
+    entry = {"model": MODEL, "variant": "news", "trades": 7, "sample_days": 2}
+    record = {"official": False, "label": POISON_TEXT, "pnl": POISON_NUMBER}
+    record["strategies"] = [entry | {"status": "collecting", "net_bps": POISON_NUMBER}]
+    (shadow / "readiness.json").write_text(json.dumps(record))
+    summaries = Summaries(shadow, now=lambda: NOW)
+    sent = allow.sanitize(summaries.get(), summaries.identities())
+    assert sent["coverage"]["strategies"] == [entry] and sent["coverage"]["official"] is False
+    assert str(POISON_NUMBER) not in json.dumps(sent) and sent["dropped"] == 0
+    record["strategies"] = [entry | {"trades": 1.5}, entry | {"model": POISON_TEXT}]
+    (shadow / "readiness.json").write_text(json.dumps(record))
+    summaries = Summaries(shadow, now=lambda: NOW)
+    sent = allow.sanitize(summaries.get(), summaries.identities())
+    assert sent["coverage"]["strategies"] == [] and sent["dropped"] == 2
 
 
 def test_nothing_from_forbidden_columns_or_fields_reaches_the_summary(tmp_path):
@@ -141,7 +159,7 @@ def values(sent):
         (("models", 0, "price_latency", "max_ms"), 43219.5),
         (("models", 0, "served", 0, "served_model"), "Synthetic return plus twelve"),
         (("models", 0, "served", 0, "provider"), "Other"),
-        (("coverage", "trades"), -1),
+        (("coverage", "trades_target"), -1),
         (("models", 0, "judgments"), 0.5),
         (("history", 0, "cases", "support"), 4321),
         (("generated_at",), "yesterday"),

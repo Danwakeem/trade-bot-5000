@@ -157,15 +157,29 @@ export function Coverage({ data }: { data: Summary }) {
             value={coverage.sample_days}
             target={coverage.sample_days_target}
           />
-          {coverage.trades === null ? (
-            <p className="text-sm text-neutral-500">
-              Qualifying trades (target {coverage.trades_target}): available once replay is wired
-              (T-0012).
-            </p>
-          ) : (
-            <Goal label="Trades" value={coverage.trades} target={coverage.trades_target} />
-          )}
         </div>
+      </Card>
+      <Card title={`Qualifying trades (target ${coverage.trades_target})`}>
+        {coverage.strategies.length === 0 ? (
+          <p className="text-sm text-neutral-500">Not counted yet.</p>
+        ) : (
+          <>
+            {coverage.official !== true && (
+              <p className="mb-2 text-sm text-neutral-500">
+                Provisional counts, not readiness (until M2 exists).
+              </p>
+            )}
+            <Table
+              head={['Model', 'News', 'Trades', 'Sample days']}
+              rows={coverage.strategies.map((s) => [
+                short(s.model),
+                s.variant === 'news' ? 'with' : 'without',
+                `${s.trades} / ${coverage.trades_target}`,
+                s.sample_days,
+              ])}
+            />
+          </>
+        )}
       </Card>
       <Card title="Cases in support, last 20 sessions">
         <BarsByDay rows={support} label="Cases in support by session" />

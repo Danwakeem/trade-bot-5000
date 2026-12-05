@@ -52,9 +52,14 @@ def simulate(study):
     return evaluate.simulate(study.permit, SESSIONS, INSTANT, FREE, SYMBOLS)
 
 
+def page_path(tmp_path):
+    """Beside the data directory, as the real file is outside it."""
+    return tmp_path.parent / f"{tmp_path.name}-config" / "provisional.json"
+
+
 def run(study, tmp_path, replicates=5, now=NOW):
     """The whole command on synthetic data; returns (output lines, readiness, page file)."""
-    lines, page = [], tmp_path / "home" / "provisional.json"
+    lines, page = [], page_path(tmp_path)
     code = evaluate.evaluate(
         study.root, CALENDAR, now, page, lines.append, SYMBOLS, replicates=replicates
     )
@@ -497,28 +502,31 @@ def test_anything_outside_the_d0031_list_is_refused_everywhere(tmp_path, documen
         provisional.check(document)
     path = tmp_path / "provisional.json"
     with pytest.raises(provisional.Refused):
-        provisional.write(path, document)
-    assert not path.exists()
+        provisional.encode(document)
     path.write_text(json.dumps(document))
     path.chmod(0o600)
     assert provisional.read(path) is None
 
 
-def test_the_file_is_owner_only_and_never_inside_a_checkout(tmp_path):
+def test_the_file_is_owner_only_and_never_inside_a_checkout_or_the_data(tmp_path):
+    permit = Study(tmp_path / "data").permit
     path = tmp_path / "config" / "provisional.json"
-    provisional.write(path, {"rows": [GOOD]})
+    content = provisional.encode({"rows": [GOOD]})
+    store.write_private(permit, path, content)
+    store.write_private(permit, path, content)  # replaced
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert provisional.read(path) == {"rows": [GOOD]}
     assert os.listdir(path.parent) == ["provisional.json"]
     path.chmod(0o644)
     assert provisional.read(path) is None
     (tmp_path / "repo" / ".git").mkdir(parents=True)
-    for target in (tmp_path / "repo" / "p.json", REPO / "provisional.json"):
-        with pytest.raises(provisional.Refused, match="checkout"):
-            provisional.write(target, {"rows": [GOOD]})
+    refused = [tmp_path / "repo" / "p.json", REPO / "provisional.json"]
+    for target in (*refused, tmp_path / "data" / "provisional.json"):
+        with pytest.raises(GateError, match="checkout|data directory"):
+            store.write_private(permit, target, content)
         assert not target.exists()
     link = tmp_path / "link.json"
-    provisional.write(tmp_path / "real.json", {"rows": [GOOD]})
+    store.write_private(permit, tmp_path / "real.json", content)
     link.symlink_to(tmp_path / "real.json")
     assert provisional.read(link) is None
 
@@ -559,7 +567,7 @@ def test_no_value_reaches_output_logs_the_data_directory_or_the_repository(tmp_p
             assert repr(value)[:8] not in text, where
         for word in (*provisional.VALUES, "pnl", "-3.17"):
             assert word not in text, where
-    assert captured.out == "" and path.is_relative_to(tmp_path / "home")
+    assert captured.out == "" and path == page_path(tmp_path) and not path.is_relative_to(study.root)
 
 
 def test_the_counts_do_not_depend_on_the_provisional_page(tmp_path, monkeypatch):
@@ -606,7 +614,7 @@ def test_a_failure_prints_its_type_and_nothing_of_its_message(monkeypatch, capsy
 
 def test_nothing_recorded_means_nothing_is_written(tmp_path):
     study = Study(tmp_path)
-    lines, page = [], tmp_path / "home" / "provisional.json"
+    lines, page = [], page_path(tmp_path)
     assert evaluate.evaluate(study.root, CALENDAR, NOW, page, lines.append, SYMBOLS) == 0
     assert lines[0].startswith("nothing to evaluate") and not page.exists()
     assert not (study.paths.shadow / "readiness.json").exists()

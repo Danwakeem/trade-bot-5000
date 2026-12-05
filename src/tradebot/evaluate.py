@@ -534,7 +534,8 @@ def evaluate(
     store.write_json(permit, permit.paths.shadow / "readiness.json", summary)
     for line in count_lines(summary):
         report(line)
-    provisional.write(provisional_path, provisional_document(permit, ev, costs, replicates))
+    document = provisional_document(permit, ev, costs, replicates)
+    store.write_private(permit, provisional_path, provisional.encode(document))
     report("the founder's provisional file was replaced (its content is not shown)")
     return 0
 

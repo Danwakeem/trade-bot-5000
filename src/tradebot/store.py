@@ -19,7 +19,7 @@ import os
 import stat
 import tempfile
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -161,6 +161,40 @@ def read_array(path: Path, column: str, where: str = "TRUE") -> np.ndarray:
     with duckdb.connect(config=DUCKDB_CONFIG) as db:
         query = f'SELECT "{column}" AS v FROM read_parquet(?) WHERE {where} ORDER BY v'
         return np.asarray(db.execute(query, [str(path)]).fetchnumpy()["v"], dtype=np.int64)
+
+
+def stream_columns(
+    files: list[str], sql_columns: str, where: str, order: str, batch: int = 100_000
+) -> Iterator[tuple]:
+    """The rows of several Parquet files, in order, without holding them all."""
+    with duckdb.connect(config=DUCKDB_CONFIG) as db:
+        query = f"SELECT {sql_columns} FROM read_parquet(?) WHERE {where} ORDER BY {order}"
+        cursor = db.execute(query, [files])
+        while rows := cursor.fetchmany(batch):
+            yield from rows
+
+
+def read_arrays(path: Path, sql_columns: str, where: str, order: str) -> dict:
+    """Columns as arrays, in order."""
+    with duckdb.connect(config=DUCKDB_CONFIG) as db:
+        query = f"SELECT {sql_columns} FROM read_parquet(?) WHERE {where} ORDER BY {order}"
+        return db.execute(query, [str(path)]).fetchnumpy()
+
+
+def write_private(permit: Permit, path: Path, content: bytes) -> None:
+    """The founder's provisional file (D-0031): replaced atomically, mode 0600, where
+    `Permit.require_private_file` allows."""
+    path = permit.require_private_file(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, staged = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(content)
+        os.replace(staged, path)
+    finally:
+        if os.path.lexists(staged):
+            os.unlink(staged)
 
 
 def write_once(permit: Permit, path: Path, content: bytes) -> None:

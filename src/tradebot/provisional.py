@@ -13,7 +13,6 @@ import json
 import math
 import os
 import stat
-import tempfile
 from pathlib import Path
 
 from tradebot.decision import PINNED_MODELS
@@ -73,25 +72,10 @@ def check(document) -> dict:
     return document
 
 
-def _inside_checkout(path: Path) -> bool:
-    return any((folder / ".git").exists() for folder in path.resolve().parents)
-
-
-def write(path: Path, document: dict) -> None:
-    """Replace the file atomically, readable by its owner only, never inside a checkout."""
-    path = Path(path)
-    check(document)
-    _need(not _inside_checkout(path), "the file would be inside a git checkout")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor, staged = tempfile.mkstemp(dir=path.parent, prefix=".provisional.")
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w") as handle:
-            json.dump(document, handle, allow_nan=False)
-        os.replace(staged, path)
-    finally:
-        if os.path.lexists(staged):
-            os.unlink(staged)
+def encode(document: dict) -> bytes:
+    """The file's bytes, only of a document that passes `check`. `store.write_private`
+    writes them."""
+    return json.dumps(check(document), allow_nan=False).encode()
 
 
 def read(path: Path) -> dict | None:

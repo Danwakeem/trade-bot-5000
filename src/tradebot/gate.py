@@ -368,6 +368,17 @@ class Permit:
             raise GateError("the manifest is reached through a link")
         return folder / name
 
+    def require_private_file(self, path: Path) -> Path:
+        """For `store.write_private` alone: an evaluation file OUTSIDE the data directory
+        and outside every git checkout."""
+        self.require_m0()
+        real, data = Path(path).resolve(), self.paths.root.resolve()
+        if data == real or data in real.parents:
+            raise GateError("the private file would be inside the data directory")
+        if any((folder / ".git").exists() for folder in real.parents):
+            raise GateError("the private file would be inside a git checkout")
+        return Path(path)
+
     def require_call_log(self, name: str) -> Path:
         """The only place an append-only log may be opened: `<base>/calib/calls/<name>.jsonl`,
         reached through no link. So it is never the manifest or anything dated."""

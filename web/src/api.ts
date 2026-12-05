@@ -1,5 +1,18 @@
 // The shape of /api/summary. The server's allow-list (allow.py) is the authority.
 
+/** /api/provisional (D-0031): exactly these fields, or null. */
+export interface ProvisionalRow {
+  strategy: 'decision' | 'B2' | 'B3' | 'B4'
+  model: string
+  variant: 'no_news' | 'news' | null
+  trades: number
+  gross_bps: number | null
+  spread_bps: number | null
+  fees_bps: number | null
+  model_bps: number | null
+  net_bps: number | null
+}
+
 export type Outcomes = Record<string, number> & { total: number; used: number }
 
 export interface Latency {
@@ -58,8 +71,9 @@ export interface Summary {
   coverage: {
     sample_days: number
     sample_days_target: number
-    trades: number | null
     trades_target: number
+    official: boolean | null
+    strategies: { model: string; variant: string; trades: number; sample_days: number }[]
   }
   spend: { total_usd: number | null; today_usd: number | null }
   history: Day[]

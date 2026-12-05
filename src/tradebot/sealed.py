@@ -16,7 +16,6 @@ from decimal import Decimal
 from itertools import groupby
 from pathlib import Path
 
-import duckdb
 import numpy as np
 
 from tradebot import store
@@ -24,7 +23,6 @@ from tradebot.afterclose import SealError, sealed_completions, summary_path
 from tradebot.decision import PINNED_MODELS
 from tradebot.download import Unit
 from tradebot.gate import Paths
-from tradebot.market import DUCKDB_CONFIG
 from tradebot.news import SYMBOLS
 from tradebot.sessions import Session
 from tradebot.simulator import Answer, Case, commit_outage
@@ -234,7 +232,6 @@ def load_session(db, session: Session, entries: Sequence[list] | None) -> Loaded
 
 
 _VALID = "valid"  # decided exactly, in Decimal, when the quote was written
-BATCH = 100_000
 
 
 def _quote_files(paths: Paths, feed: str, day: date, symbols: Sequence[str]) -> list[str]:
@@ -249,17 +246,9 @@ def stream_ticks(
 
     def rows():
         for day in days:
-            files = _quote_files(paths, feed, day, symbols)
-            if not files:
-                continue
-            with duckdb.connect(config=DUCKDB_CONFIG) as db:
-                cursor = db.execute(
-                    f"SELECT ts_ns, symbol, bid, ask FROM read_parquet(?) WHERE {_VALID} "
-                    "ORDER BY ts_ns, symbol, seq",
-                    [files],
-                )
-                while batch := cursor.fetchmany(BATCH):
-                    yield from batch
+            if files := _quote_files(paths, feed, day, symbols):
+                order = "ts_ns, symbol, seq"
+                yield from store.stream_columns(files, "ts_ns, symbol, bid, ask", _VALID, order)
 
     for t, group in groupby(rows(), key=lambda r: r[0]):
         yield t, [Tick(t, symbol, Decimal(bid), Decimal(ask)) for t, symbol, bid, ask in group]
@@ -274,12 +263,7 @@ class SymbolQuotes:
         empty = np.zeros(0, dtype=np.int64)
         self.t, self._bid, self._ask = empty, empty, empty
         if unit.done(paths):
-            with duckdb.connect(config=DUCKDB_CONFIG) as db:
-                got = db.execute(
-                    f"SELECT ts_ns, bid, ask FROM read_parquet(?) WHERE {_VALID} "
-                    "ORDER BY ts_ns, seq",
-                    [str(unit.path(paths))],
-                ).fetchnumpy()
+            got = store.read_arrays(unit.path(paths), "ts_ns, bid, ask", _VALID, "ts_ns, seq")
             self.t = np.asarray(got["ts_ns"], dtype=np.int64)
             self._bid, self._ask = got["bid"], got["ask"]
 

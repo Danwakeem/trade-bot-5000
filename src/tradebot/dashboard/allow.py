@@ -8,6 +8,9 @@ the one M0 pinned for that model.
 
 A type cannot tell a result from an activity number that lies in the same range; the
 ranges are as tight as the activity allows.
+
+The one exception is the founder's provisional page (D-0031), which is not part of this
+summary: `tradebot.provisional` is its own exact schema, which refuses rather than drops.
 """
 
 import math
@@ -173,9 +176,17 @@ SUMMARY = {
     "coverage": {
         "sample_days": COUNT,
         "sample_days_target": COUNT,
-        # Qualifying trades come from readiness evaluations, which do not exist yet.
-        "trades": Maybe(COUNT),
         "trades_target": COUNT,
+        # From `scripts/evaluate-sessions`. False: provisional counts, not readiness.
+        "official": Maybe(FLAG),
+        "strategies": [
+            {
+                "model": MODEL,
+                "variant": Word("no_news", "news"),
+                "trades": COUNT,
+                "sample_days": COUNT,
+            }
+        ],
     },
     "spend": {"total_usd": SPEND, "today_usd": SPEND},
     "history": [_DAY],  # newest first

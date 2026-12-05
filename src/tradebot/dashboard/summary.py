@@ -280,6 +280,20 @@ def _is_session(day: date) -> bool:
     return day.weekday() < 5 and day not in HOLIDAYS
 
 
+def _qualifying(shadow: Path) -> tuple[bool | None, list[dict]]:
+    """Qualifying-trade COUNTS from the evaluator's `readiness.json`, and whether they are
+    official readiness. Nothing else of the file is taken."""
+    record = _read_json(shadow / "readiness.json") or {}
+    entries = record.get("strategies")
+    names = ("model", "variant", "trades", "sample_days")
+    rows = [
+        {name: entry.get(name) for name in names}
+        for entry in (entries if isinstance(entries, list) else ())
+        if isinstance(entry, dict)
+    ]
+    return record.get("official"), rows
+
+
 def _day_row(day: date, status: str, counts: dict | None, record: dict | None) -> dict:
     counts = counts or {}
     coverage = outage = eligible = None
@@ -375,6 +389,7 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
     rejected = db.execute(_REJECTED).fetchone()[0] if db else 0
     dropped = _dropped(db)
     totals = {m["model"]: m["judgments"] for m in models_all}
+    official, qualifying = _qualifying(shadow)
     out = {
         "generated_at": _zulu(now),
         "data_as_of": data_as_of and _zulu(data_as_of),
@@ -400,8 +415,9 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
         "coverage": {
             "sample_days": sum(r.get("sample_day") is True for r in coverage.values()),
             "sample_days_target": MIN_SAMPLE_DAYS,
-            "trades": None,
             "trades_target": MIN_TRADES,
+            "official": official,
+            "strategies": qualifying,
         },
         "spend": {
             "total_usd": sum(s["spend"] for s in sessions.values()),

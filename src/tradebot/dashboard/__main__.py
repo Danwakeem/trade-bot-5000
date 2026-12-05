@@ -7,7 +7,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from tradebot import redact
+from tradebot import provisional, redact
 from tradebot.dashboard.server import App, Server
 from tradebot.dashboard.summary import Summaries
 
@@ -38,6 +38,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data", type=Path, default=data, help="data directory, read only")
     parser.add_argument("--dist", type=Path, default=REPO / "web" / "dist")
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument(
+        "--provisional",
+        type=Path,
+        default=provisional.default_path(),
+        help="the founder's provisional file (D-0031)",
+    )
     args = parser.parse_args(argv)
     with redact.guard():
         password = take_password(os.environ)
@@ -49,7 +55,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         os.nice(NICE)  # never compete with the recorder
         summaries = Summaries(args.data.expanduser() / "shadow", report=report)
-        app = App(password, summaries, args.dist, report=report)
+        app = App(
+            password,
+            summaries,
+            args.dist,
+            report=report,
+            provisional_file=args.provisional,
+        )
         try:
             server = Server(app, args.port)
         except OSError:

@@ -474,8 +474,16 @@
  "coverage": {
   "sample_days": 1,
   "sample_days_target": 20,
-  "trades": null,
-  "trades_target": 300
+  "trades_target": 300,
+  "official": false,
+  "strategies": [
+   {
+    "model": "typesafe/jev-1.14",
+    "variant": "news",
+    "trades": 4,
+    "sample_days": 1
+   }
+  ]
  },
  "spend": {
   "total_usd": 0.004,
