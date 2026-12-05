@@ -117,6 +117,8 @@ None. After the merge, for the executive: update the main checkout, then run `sc
 
 ## Limitations and follow-ups
 
+- **Follow-up:** the held-clock helper in `tests/test_dispatch_latency.py` counts only a sender's `time.sleep` against the clock. A 200 ms hold made with `select.select(..., 0.2)` still passes. The helper should also count `select` timeouts and check that the sockets a sender writes to are non-blocking.
+- The real-clock 35 ms test now reads κ after building the `Dispatcher` and, when a few sends overrun κ+100 ms, skips with a counted warning; it fails on any reply after σ or when most runs overrun.
 - The unexplained off-processor stall above. After each session check `unsent_late` and `unsent_no_connection`, distinguishing whole from partial bars.
 - The reproduction answers locally; nothing was sent to OpenRouter. One TLS handshake to `openrouter.ai` with no request or key showed TLS 1.2 and an idle connection not readable after 8 s. If OpenRouter's connections did read as closed, those calls would now be `unsent_no_connection`, not slow: **check Monday's first bar**.
 - `sent_at` is stamped at the send-rule check, immediately before the first write, as before. The rule is checked again before every retry, so no byte is offered to a socket after κ+100 ms; the kernel's own transmission time is not observed.
