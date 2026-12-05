@@ -1,7 +1,7 @@
 ---
 id: T-0013
 title: Find and fix the whole-bar dispatch misses from the first live session
-status: in-review
+status: done
 objective: INIT-001
 assignee: worker
 reviewer: reviewer
