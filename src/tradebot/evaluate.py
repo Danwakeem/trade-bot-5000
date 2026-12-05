@@ -28,13 +28,22 @@ from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
-from tradebot import b4, ledger, provisional, sealed, store, strictjson
+from tradebot import (
+    afterclose,
+    alpaca_data,
+    b4,
+    ledger,
+    provisional,
+    sealed,
+    status,
+    store,
+    strictjson,
+)
 from tradebot import schedule as sch
 from tradebot.alpaca_data import AlpacaData
 from tradebot.costs import ZERO, Costs, exact
 from tradebot.dashboard import snapshot
 from tradebot.decision import PINNED_MODELS
-from tradebot.download import units
 from tradebot.gate import (
     M0,
     WINDOW_START,
@@ -134,106 +143,160 @@ def calendar_sessions(calendar) -> list[Session]:
     return out
 
 
-# --- what the ledger decides (§1.7, §7.6) ------------------------------------------------
+# --- what the ledger decides -------------------------------------------------------------
 #
-# Every status comes from the ledger. Each session's files are read once per run
-# (`sealed.evidence`); they only say what to APPEND, and only before S*. An expected file
-# that is gone refuses the run. A resolved session stays resolved: found wrong later, it is
-# excluded from the evaluations not yet run. One found wrong before it resolved is excluded
-# too, and waits out the plan's retries.
+# A session's status is `status.session_status` of its inputs, and nothing else. The files
+# are read once per run; flags stored in them are recomputed, not believed. After S* the
+# ledger's statuses are final and only a missing file stops a run.
 
 
-def require_present(day: date, found: sealed.Evidence, expected: Mapping | None) -> None:
-    """`expected`: what the ledger (genesis included) already holds about the session."""
-    gone = []
-    if expected is not None:
-        if found.missing and (expected.get("coverage_sha256") or "state" in expected):
-            gone.append("coverage record")
-        if expected["seal_sha256"] and found.seal_missing:
-            gone.append("seal")
-    if found.sha256 is not None and not found.unsealable and found.seal_missing:
-        gone.append("seal")  # the record names one
-    if gone:
-        raise GateError(f"the {gone[0]} of {day} is missing: refusing")
+class _Log:
+    """The copy of the shadow log, as `afterclose.case_status` reads it."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def rows(self, sql: str, parameters: list) -> list[dict]:
+        cursor = self._db.execute(sql, parameters)
+        names = [d[0] for d in cursor.description]
+        return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
 
-def next_state(previous: Mapping | None, found: sealed.Evidence, later_closes: int) -> dict | None:
-    """The session's state given its files now. None: nothing to record yet.
-    `previous` is its recorded state, or (without `state`) its genesis listing."""
-    if found.missing:
-        return None
-    recorded = previous is not None and "state" in previous
-    relied = previous["seal_sha256"] if previous else None
-    distrusted = recorded and previous["distrusted"]
-    wrong = (
-        not found.readable
-        or (found.sha256 is not None and not found.unsealable and found.entries is None)
-        or (relied is not None and found.seal_file_sha256 != relied)
-        or (relied is not None and found.sha256 != relied)
+def seal_state(found: sealed.Evidence, relied: str | None) -> str:
+    actual, named = found.seal_file_sha256, found.sha256
+    if actual is None:
+        return "gone" if named or relied else "absent"
+    if relied and (named or not found.record.get("unsealable")):
+        if actual != relied or named != relied:
+            return "mismatch"
+    if named is None:
+        return "unnamed"
+    return "verified" if found.entries is not None else "mismatch"
+
+
+def inputs_of(
+    permit: Permit,
+    db,
+    session: Session,
+    found: sealed.Evidence,
+    previous: Mapping | None,
+    later_closes: int,
+    symbols: Sequence[str],
+) -> status.Inputs:
+    """Everything the table asks, recomputed from the files (§1.7)."""
+    paths, feed = permit.paths, permit.require_m0().exec_feed
+    day = alpaca_data.Session(
+        session.date,
+        datetime.fromtimestamp(session.open // 1_000_000_000, ET),
+        datetime.fromtimestamp(session.close // 1_000_000_000, ET),
     )
-    if recorded and previous["state"] == ledger.RESOLVED:
-        old = {k: previous[k] for k in ("state", "outcome", "distrusted", "seal_sha256")}
-        if wrong and old["outcome"] == sealed.SAMPLE:  # excluded; completion stands
-            return old | {"outcome": sealed.MISMATCHED, "distrusted": True}
-        return old
-    distrusted = distrusted or wrong
-    new = {"distrusted": distrusted, "seal_sha256": relied or found.sha256}
-    # The plan's retries, after each of the next 5 closes, are over. No file can say so early.
-    retried_out = later_closes >= sch.RETRIES
-    unsealable = found.readable and found.unsealable
-    if unsealable or distrusted:
-        outcome = sealed.UNSEALABLE if unsealable else sealed.MISMATCHED
-        done = retried_out and (
-            unsealable
-            or not found.readable  # nothing can be read from it: the calendar alone
-            # the after-close job is done with it: retries used up, or one succeeded
-            or (found.resolved and (found.retries >= sch.RETRIES or found.entries is not None))
-        )
-        return new | {"state": ledger.RESOLVED if done else ledger.RETRYING, "outcome": outcome}
-    if found.resolved:
-        outcome = sealed.SAMPLE if found.sample_day else sealed.NOT_SAMPLE
-        return new | {"state": ledger.RESOLVED, "outcome": outcome}
-    return new | {"state": ledger.RETRYING, "outcome": None}
+    if previous is None:
+        recorded, relied = status.NEW, None
+    elif "status" not in previous:
+        recorded, relied = status.LISTED, previous["seal_sha256"]
+    else:
+        relied = previous["seal_sha256"]
+        recorded = previous["status"]
+        if recorded == status.PENDING:
+            recorded = status.DISTRUSTED if previous["distrusted"] else status.WAITING
+    seal = seal_state(found, relied)
+    wanted = afterclose.session_units(day, symbols)
+    quotes = [u for u in wanted if u.kind == "quotes"]  # warm-up also fetches bars
+    if all(u.done(paths) for u in wanted):
+        downloads = "complete"
+    else:
+        downloads = "partial" if any(u.done(paths) for u in quotes) else "none"
+    execution = afterclose.execution_coverage(paths, day, feed, symbols)
+    execution_ok = all(c["passes"] for c in execution.values())
+    entries = found.entries if seal == "verified" else None
+    cases = afterclose.case_status(_Log(db), session.date, entries or [])
+    support = sum(c["support"] for c in cases)
+    support_ok = support * 2 >= len(symbols) * len(day.eligible_bars())
+    record = found.record
+    return status.Inputs(
+        recorded=recorded,
+        coverage=found.coverage,
+        seal=seal,
+        downloads=downloads,
+        execution_ok=execution_ok,
+        support_ok=support_ok,
+        contradiction=found.coverage == "finished"
+        and status.contradicts(
+            record, seal == "verified", downloads == "complete", execution_ok, support_ok
+        ),
+        claims_unsealable=record.get("unsealable") is True,
+        retries_used=len(record.get("retried_after", [])) >= sch.RETRIES,
+        window_over=later_closes >= sch.RETRIES,
+    )
 
 
 def hashes_of(found: sealed.Evidence) -> dict:
     return {"coverage_sha256": found.coverage_sha256, "seal_sha256": found.seal_file_sha256}
 
 
+def _view(entry: Mapping | None, found: sealed.Evidence) -> sealed.SessionStatus:
+    """How a recorded status is reported and simulated."""
+    if entry is None:
+        return sealed.SessionStatus(sealed.UNRESOLVED, False, read=hashes_of(found))
+    label = {
+        status.SAMPLE_DAY: sealed.SAMPLE,
+        status.UNSEALABLE: sealed.UNSEALABLE,
+        status.PENDING: sealed.MISMATCHED if entry["distrusted"] else sealed.UNRESOLVED,
+    }.get(entry["status"])
+    if label is None:
+        label = sealed.MISMATCHED if entry["reason"] == status.MISMATCH else sealed.NOT_SAMPLE
+    trusted = not entry["distrusted"] and found.sha256 == entry["seal_sha256"]
+    return sealed.SessionStatus(
+        label,
+        entry["status"] != status.PENDING,
+        found.entries if trusted else None,
+        entry["seal_sha256"],
+        hashes_of(found),
+    )
+
+
 def decide(
     permit: Permit,
     book: ledger.Ledger,
-    days: Sequence[date],
+    db,
+    sessions: Sequence[Session],
     closed: Sequence[date],
+    symbols: Sequence[str],
 ) -> dict[date, sealed.SessionStatus]:
     """Bring the ledger up to date (never after S*) and read each session's status from it."""
     known = book.listed() | book.sessions()
     statuses = {}
-    for day in days:
+    for session in sessions:
+        day = session.date
         previous = known.get(day)
         found = sealed.evidence(permit.paths, day)
-        require_present(day, found, previous)  # also after S*
-        state = next_state(previous, found, sum(d > day for d in closed))
-        if book.trigger is None and state is not None:
-            if previous is None or any(previous.get(k, ...) != v for k, v in state.items()):
-                book.append("session", date=day.isoformat(), read=hashes_of(found), **state)
-                previous = book.entries[-1]
-        if previous is None or "state" not in previous:
-            statuses[day] = sealed.SessionStatus(sealed.UNRESOLVED, False, read=hashes_of(found))
-            continue
-        trusted = not previous["distrusted"] and found.sha256 == previous["seal_sha256"]
-        statuses[day] = sealed.SessionStatus(
-            previous["outcome"] or sealed.UNRESOLVED,
-            previous["state"] == ledger.RESOLVED,
-            found.entries if trusted else None,
-            previous["seal_sha256"],
-            hashes_of(found),
-        )
+        later = sum(d > day for d in closed)
+        inputs = inputs_of(permit, db, session, found, previous, later, symbols)
+        outcome = status.session_status(inputs)
+        entry = previous if previous is not None and "status" in previous else None
+        if book.trigger is None:
+            if outcome.kind == status.REFUSE:
+                raise GateError(f"session {day}: refusing: {outcome.reason}")
+            new = {
+                "status": outcome.kind,
+                # a final status keeps the reason it was given
+                "reason": outcome.reason or (entry["reason"] if entry else None),
+                "distrusted": outcome.distrusted,
+                "seal_sha256": (previous or {}).get("seal_sha256") or found.sha256,
+            }
+            if outcome.kind == status.PENDING and inputs.coverage == "absent":
+                new = None  # nothing exists to record yet
+            if new and (entry is None or any(entry[k] != v for k, v in new.items())):
+                book.append("session", date=day.isoformat(), read=hashes_of(found), **new)
+                entry = book.entries[-1]
+        elif previous is not None and outcome.reason in (
+            status.NO_COVERAGE,
+            status.NO_SEAL,
+            status.LOST_DATA,
+        ):
+            raise GateError(f"session {day}: refusing: {outcome.reason}")
+        statuses[day] = _view(entry, found)
     return statuses
-
-
-def session_units_of(permit: Permit, day: date, symbols: Sequence[str]) -> list:
-    return units(["quotes"], [permit.require_m0().exec_feed], symbols, [day])
 
 
 # --- the simulation ----------------------------------------------------------------------
@@ -313,20 +376,13 @@ def simulate(
         return None
     fitted, b4_threshold = load_b4(paths.root, m0)  # read once
     with snapshot.opened(paths.log) as db:  # a private copy: the original is never locked
-        recorded = sealed.log_days(db) | coverage | known
-        covered = coverage | known
+        recorded = sealed.log_days(db) | coverage | sealed.seal_days(paths.shadow) | known
         closed = [s for s in calendar if s.close < now]
         shadow = [s.date for s in closed if s.date in recorded]
-        last = max((s.date for s in closed if s.date in covered), default=None)
-        if not shadow or last is None or last < shadow[0]:
+        if not shadow:
             return None
-        sessions = [s for s in calendar if shadow[0] <= s.date <= last]
-        statuses = decide(permit, book, [s.date for s in sessions], [s.date for s in closed])
-        for day, status in statuses.items():
-            if status.status == sealed.SAMPLE:
-                wanted = session_units_of(permit, day, symbols)
-                if not all(u.done(paths) for u in wanted):
-                    raise GateError(f"execution quotes of sample day {day} are missing")
+        sessions = [s for s in calendar if shadow[0] <= s.date <= shadow[-1]]
+        statuses = decide(permit, book, db, sessions, [s.date for s in closed], symbols)
         loaded = {}
         for session in sessions:
             loaded[session.date] = sealed.load_session(db, session, statuses[session.date].entries)
@@ -385,12 +441,12 @@ def strategy_rows(progress: Mapping[str, sch.Progress], settled: Mapping) -> lis
     rows = []
     for name, p in progress.items():
         model, variant = name.rsplit(":", 1)
-        status = settled.get(name)
-        if status is None and p.not_tested:
-            status = f"not tested ({p.not_tested})"
+        state = settled.get(name)
+        if state is None and p.not_tested:
+            state = f"not tested ({p.not_tested})"
         rows.append(
             {"model": model, "variant": variant, "trades": p.trades,
-             "sample_days": p.sample_days, "status": status or "collecting"}
+             "sample_days": p.sample_days, "status": state or "collecting"}
         )  # fmt: skip
     return rows
 
@@ -421,8 +477,8 @@ def run_evaluations(
             return
         if number <= len(book.evaluations()):
             continue
-        status = ev.statuses.get(session.date)
-        if session.date >= first and (status is None or not status.resolved):
+        recorded = ev.statuses.get(session.date)
+        if session.date >= first and (recorded is None or not recorded.resolved):
             return
         progress = ev.progress(number)
         settled = {name: sch.settle(p, number) for name, p in progress.items()}
@@ -430,15 +486,6 @@ def run_evaluations(
             settled = {n: s or sch.DEADLINE_SHORT for n, s in settled.items()}
         covered = [s.date for s in ev.sessions if ev.numbers[s.date] <= number]
         triggers = all(settled.values())
-        if triggers:  # S* needs complete inputs; an unsealable session has no seal to name
-            incomplete = [
-                d
-                for d in covered
-                if not ev.statuses[d].resolved
-                or (ev.statuses[d].sha256 is None and ev.statuses[d].status != sealed.UNSEALABLE)
-            ]
-            if incomplete:
-                raise GateError(f"S* cannot be selected: incomplete inputs for {incomplete[0]}")
         book.append(
             "evaluation",
             number=number,
@@ -733,7 +780,8 @@ def initialise(data: Path) -> None:
     listed = []
     for day in sorted(sealed.coverage_days(shadow) | sealed.seal_days(shadow)):
         found = sealed.evidence(permit.paths, day)
-        require_present(day, found, None)
+        if found.sha256 is not None and found.seal_file_sha256 is None:
+            raise GateError(f"session {day}: refusing: {status.NO_SEAL}")
         listed.append({"date": day.isoformat()} | hashes_of(found))
     ledger.initialise(permit, listed)
 

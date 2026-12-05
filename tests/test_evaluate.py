@@ -32,7 +32,7 @@ from study_helpers import (
     no_b4,
 )
 
-from tradebot import afterclose, b4, evaluate, ledger, provisional, sealed, store
+from tradebot import afterclose, b4, evaluate, ledger, provisional, sealed, status, store
 from tradebot import schedule as sch
 from tradebot.afterclose import after_close
 from tradebot.costs import Costs
@@ -297,11 +297,21 @@ def test_a_hash_consistent_seal_with_a_duplicate_key_is_not_read(tmp_path):
     assert simulate(study).statuses[DAY].status == sealed.MISMATCHED
 
 
+def unsealable_record(day=DAY):
+    return {
+        "session": day.isoformat(), "completion_log_sha256": None,
+        "retried_after": [d.isoformat() for d in (DAYS + LATER)[1:6]],
+        "download_complete": False, "seal_ok": False, "execution_ok": False,
+        "support_ok": False, "sample_day": False, "resolved": True, "completed": False,
+        "unsealable": True,
+    }  # fmt: skip
+
+
 def test_an_unsealable_session_is_excluded(tmp_path):
     study = Study(tmp_path)
     study.session(seal=False)
-    record = {"session": DAY.isoformat(), "unsealable": True, "resolved": True}
-    store.write_json(study.permit, afterclose.summary_path(study.paths, DAY), record)
+    record = afterclose.summary_path(study.paths, DAY)
+    store.write_json(study.permit, record, unsealable_record())
     ev = simulate(study)
     status = ev.statuses[DAY]
     assert (status.status, status.resolved, status.entries) == (sealed.UNSEALABLE, True, None)
@@ -314,12 +324,12 @@ def test_readiness_runs_in_session_order_and_waits_on_an_unresolved_session(tmp_
     study.session(DAYS[1], seal=False)
     study.session(DAYS[2])
     # Only day 1 and day 3 have records: day 2's job never ran.
-    ev = simulate(study)
+    ev = evaluate.simulate(study.permit, SESSIONS, store.to_ns(after(DAYS[2])), FREE, SYMBOLS)
     assert [ev.statuses[d].status for d in DAYS] == [
         sealed.SAMPLE, sealed.UNRESOLVED, sealed.SAMPLE
     ]  # fmt: skip
     study.m2()
-    _, readiness, _ = run(study)
+    _, readiness, _ = run(study, now=after(DAYS[2]))
     assert readiness["evaluated_through_session"] == 1 and readiness["trigger_session"] is None
     assert (trades(readiness)["trades"], trades(readiness)["sample_days"]) == (1, 1)
     # the provisional counts take every sample day
@@ -331,10 +341,11 @@ def test_official_counts_are_zero_while_the_first_session_is_unresolved(tmp_path
     study.session(DAYS[0], seal=False)
     study.session(DAYS[1])
     study.m2()
-    _, readiness, _ = run(study)
+    _, readiness, _ = run(study, now=after(DAYS[1]))
     assert readiness["official"] and readiness["evaluated_through_session"] == 0
     assert all(s["trades"] == s["sample_days"] == 0 for s in readiness["strategies"])
-    assert simulate(study).qualifying(JEV, Z)  # day 2's trade exists, but waits its turn
+    ev = evaluate.simulate(study.permit, SESSIONS, store.to_ns(after(DAYS[1])), FREE, SYMBOLS)
+    assert ev.qualifying(JEV, Z)  # day 2's trade exists, but waits its turn
 
 
 def test_trades_accumulate_session_by_session(tmp_path):
@@ -781,43 +792,17 @@ def test_a_mismatch_before_s_star_goes_down_the_retry_path_and_stays_excluded(tm
         _, readiness, _ = run(study, now=after(previous))
         previous = day
         assert readiness["evaluated_through_session"] == 0, n  # still waited on
-        assert book(study).sessions()[DAYS[0]]["state"] == ledger.RETRYING
+        assert book(study).sessions()[DAYS[0]]["status"] == status.PENDING
         study.session(day)  # the real after-close retries the earlier session
         if n == 2:
             seal.write_bytes(good)  # restored byte for byte: still distrusted
     _, readiness, _ = run(study, now=after(previous))
     record = json.loads(afterclose.summary_path(study.paths, DAYS[0]).read_text())
     state = book(study).sessions()[DAYS[0]]
-    assert (state["state"], state["outcome"]) == (ledger.RESOLVED, sealed.MISMATCHED), record
+    assert (state["status"], state["reason"]) == (status.EXCLUDED, status.MISMATCH), record
     assert readiness["sessions"][0]["status"] == sealed.MISMATCHED
     assert readiness["evaluated_through_session"] == 6
     assert trades(readiness)["sample_days"] == 5  # the other days, never day 1
-
-
-@pytest.mark.parametrize(
-    "found",
-    [
-        sealed.Evidence(readable=False),
-        sealed.Evidence(unsealable=True, resolved=True),
-        sealed.Evidence(resolved=True, retries=5, sha256="a" * 64),  # mismatch, retries used up
-        sealed.Evidence(resolved=True, sha256="a" * 64, entries=[]),  # reads again
-    ],
-)
-def test_no_file_can_resolve_a_distrusted_session_before_the_fifth_close(found):
-    before = {
-        "date": DAY.isoformat(), "state": ledger.RETRYING, "outcome": sealed.MISMATCHED,
-        "distrusted": True, "seal_sha256": "a" * 64,
-    }  # fmt: skip
-    for later in range(5):
-        assert evaluate.next_state(before, found, later)["state"] == ledger.RETRYING
-    done = evaluate.next_state(before, found, 5)
-    assert done["state"] == ledger.RESOLVED and done["outcome"] != sealed.SAMPLE
-
-
-def test_a_mismatch_with_retries_still_due_waits_however_late_it_is():
-    found = sealed.Evidence(resolved=True, retries=2, sha256="a" * 64)
-    state = evaluate.next_state(None, found, 40)
-    assert (state["state"], state["outcome"]) == (ledger.RETRYING, sealed.MISMATCHED)
 
 
 def test_a_mismatch_before_s_star_cannot_let_a_later_session_trigger(tmp_path, monkeypatch):
@@ -906,7 +891,7 @@ def duplicate_key(raw: bytes) -> bytes:
 
 
 TAMPER = {
-    "ledger": lambda raw: raw.replace(b'"resolved"', b'"retrying"', 1),
+    "ledger": lambda raw: raw.replace(b'"sample_day"', b'"excluded"', 1),
     "checkpoint": lambda raw: raw.replace(b'"official": true', b'"official": false'),
     "m2": lambda raw: raw.replace(b'"cat_per_share": "0"', b'"cat_per_share": "1"'),
     "m0": lambda raw: raw.replace(b'"sip"', b'"iex"', 1),
@@ -951,6 +936,10 @@ def test_a_damaged_session_file_is_handled_as_the_plan_says(
         }[damage](raw)
     assert changed != raw
     path.write_bytes(changed)
+    if not triggered and name == "coverage" and damage != "tamper":
+        with pytest.raises(GateError, match=status.UNREADABLE):
+            run(study, now=after(DAYS[1]))
+        return
     _, second, _ = run(study, now=after(DAYS[1]))
     assert unchanged(second) == unchanged(first)  # completed evaluations stand
     state = book(study).sessions()[DAYS[0]]
@@ -959,8 +948,8 @@ def test_a_damaged_session_file_is_handled_as_the_plan_says(
         with pytest.raises(sealed.IntegrityFailure):
             evaluate.check_selected_seals(study.paths, book(study).trigger)
     else:
-        assert (state["state"], state["outcome"], state["distrusted"]) == (
-            ledger.RESOLVED, sealed.MISMATCHED, True
+        assert (state["status"], state["reason"], state["distrusted"]) == (
+            status.EXCLUDED, status.MISMATCH, True
         )  # fmt: skip
 
 
@@ -1050,25 +1039,114 @@ def test_a_later_mismatch_never_reopens_an_evaluation_already_run(tmp_path):
     assert book(study).evaluations()[0] == done
 
 
-def test_an_incomplete_coverage_record_is_never_a_sample_day_and_blocks_s_star(
-    tmp_path, monkeypatch
-):
+def rewrite(study, day, **changes):
+    path = afterclose.summary_path(study.paths, day)
+    store.write_json(study.permit, path, json.loads(path.read_text()) | changes)
+
+
+def test_a_stored_sample_flag_the_files_contradict_refuses(tmp_path, monkeypatch):
+    """The reviewer's case: execution coverage failed, then only `sample_day` flipped."""
     monkeypatch.setattr(sch, "MIN_TRADES", 1)
     monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
     study = Study(tmp_path)
-    for day in DAYS[:2]:
-        study.session(day, models=PINNED_MODELS)
+    study.session(
+        signals=("15:47:00",), quote=("49.95", "50.00"), quotes_until="15:47:00",
+        ledger=[("15:47:10.000", "49.98", "50.00")], models=PINNED_MODELS,
+    )  # fmt: skip
     study.m2()
-    record = afterclose.summary_path(study.paths, DAYS[0])
-    record.write_text('{"resolved": true, "sample_day": true}')  # names no seal
-    with pytest.raises(GateError, match="incomplete inputs"):
+    record = json.loads(afterclose.summary_path(study.paths, DAY).read_text())
+    assert not record["execution_ok"] and not record["sample_day"]
+    for changes in ({"sample_day": True}, {"sample_day": True, "execution_ok": True}):
+        rewrite(study, DAY, **changes)
+        with pytest.raises(GateError, match="contradict"):
+            run(study)
+        assert book(study).trigger is None and not book(study).evaluations()
+
+
+@pytest.mark.parametrize(
+    "changes", [{"support_ok": False}, {"download_complete": False}, {"seal_ok": False}]
+)
+def test_every_stored_flag_is_checked_against_the_recomputation(tmp_path, changes):
+    study = Study(tmp_path)
+    study.session()
+    rewrite(study, DAY, **changes)
+    with pytest.raises(GateError, match="contradict"):
         run(study)
-    assert book(study).trigger is None
-    assert [e["number"] for e in book(study).evaluations()] == [1]  # day 1 counted as nothing
-    assert book(study).evaluations()[0]["sample"] == []
+
+
+def test_a_partial_record_is_not_a_written_form(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    record = afterclose.summary_path(study.paths, DAY)
+    record.write_text('{"resolved": true, "sample_day": true}')
+    with pytest.raises(GateError, match=status.UNREADABLE):
+        run(study)
+
+
+def test_an_excluded_day_with_no_seal_hash_never_blocks_s_star(tmp_path, monkeypatch):
+    monkeypatch.setattr(sch, "MIN_TRADES", 1)
+    monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
+    study = Study(tmp_path)
+    study.session(DAYS[0], seal=False)
+    path = afterclose.summary_path(study.paths, DAYS[0])
+    store.write_json(study.permit, path, unsealable_record())
+    study.session(DAYS[1], models=PINNED_MODELS)
+    study.m2()
+    _, readiness, _ = run(study)
+    assert readiness["trigger_session"] == 2
     assert book(study).sessions()[DAYS[0]]["seal_sha256"] is None
-    with pytest.raises(GateError, match="incomplete inputs"):
-        run(study)  # and it stays refused
+
+
+@pytest.mark.parametrize("keep", ["seal and downloads", "seal", "downloads", "nothing"])
+def test_lost_coverage_is_never_taken_for_pending(tmp_path, keep):
+    """Never seen by an evaluation before: the files alone say after-close got that far."""
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.session(DAYS[1])
+    afterclose.summary_path(study.paths, DAYS[0]).unlink()
+    if "seal" not in keep:
+        afterclose.seal_path(study.paths, DAYS[0]).unlink()
+    if "downloads" not in keep:
+        for feed in ("sip", "iex"):
+            study.unit(DAYS[0], feed=feed).sidecar(study.paths).unlink()
+    if keep == "nothing":  # genuinely not run yet, but only inside the retry window
+        _, _, _ = run(study, now=after(DAYS[1]))
+        assert DAYS[0] not in book(study).sessions()
+    with pytest.raises(GateError, match=status.NO_COVERAGE):
+        run(study)
+
+
+@pytest.mark.parametrize(
+    "kind,evaluations,sample,trigger",
+    [
+        (status.SAMPLE_DAY, 1, 1, 1),
+        (status.EXCLUDED, 2, 1, 2),
+        (status.UNSEALABLE, 2, 1, 2),
+        (status.PENDING, 0, 0, None),
+        (status.REFUSE, 0, 0, None),
+    ],
+)
+def test_s_star_selection_follows_session_status_alone(
+    tmp_path, monkeypatch, kind, evaluations, sample, trigger
+):
+    """Two perfect sessions; only what `session_status` says of day 1 changes."""
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    real, calls = status.session_status, []
+
+    def stub(inputs):
+        calls.append(inputs)
+        return status.Outcome(kind, "stub") if len(calls) == 1 else real(inputs)
+
+    monkeypatch.setattr(status, "session_status", stub)
+    if kind == status.REFUSE:
+        with pytest.raises(GateError, match="stub"):
+            run(study)
+    else:
+        _, readiness, _ = run(study)
+        assert readiness["trigger_session"] == trigger
+    assert len(book(study).evaluations()) == evaluations
+    if trigger:
+        assert len(book(study).trigger["sample"]) == sample
 
 
 @pytest.mark.parametrize("name", ["seal", "log", "quotes"])
@@ -1076,9 +1154,8 @@ def test_an_expected_file_missing_on_the_first_run_refuses(tmp_path, name):
     study = Study(tmp_path)
     study.session()
     files_of(study)[name].unlink()
-    with pytest.raises(GateError, match="missing"):
+    with pytest.raises(GateError, match="refusing|missing"):
         run(study)
-    assert not book(study).sessions() or name == "quotes"
     assert not provisional.default_path().exists()
 
 

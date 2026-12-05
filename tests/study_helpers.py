@@ -112,8 +112,8 @@ class Study:
         log.add("calls", *calls)
         log.add("decisions", *decisions)
         log.close()
-        self.quotes(day, ledger, until=quotes_until)
-        if seal:
+        if seal:  # without after-close there is no execution data either
+            self.quotes(day, ledger, until=quotes_until)
             self.after_close(day)
 
     def call(self, day, i, model, variant, score, seq=0, run_id="r1", kind="price",

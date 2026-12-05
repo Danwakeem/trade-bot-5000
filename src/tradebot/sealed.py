@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tradebot import store, strictjson
+from tradebot import status, store, strictjson
 from tradebot.afterclose import SealError, seal_path, summary_path, verify_seal
 from tradebot.decision import PINNED_MODELS
 from tradebot.download import Unit
@@ -55,17 +55,12 @@ class SessionStatus:
 class Evidence:
     """What a session's files say now. Deciding what it means is the ledger's business."""
 
-    missing: bool = False  # no coverage record
-    readable: bool = True  # the record passes the strict reader and is of a written form
-    seal_missing: bool = False
-    unsealable: bool = False
-    resolved: bool = False
-    retries: int = 0
-    sample_day: bool = False
+    coverage: str = "finished"  # status.COVERAGE
+    record: dict = field(default_factory=dict, repr=False)  # as stored; its flags unbelieved
     sha256: str | None = None  # the seal hash the record names
     entries: list | None = field(default=None, repr=False)  # only if they match `sha256`
     coverage_sha256: str | None = None  # of the bytes read
-    seal_file_sha256: str | None = None  # of the bytes read
+    seal_file_sha256: str | None = None  # of the bytes read; None: no seal file
 
 
 def _read(path: Path) -> bytes | None:
@@ -83,36 +78,29 @@ def evidence(paths: Paths, day: date) -> Evidence:
     read = {
         "coverage_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
         "seal_file_sha256": None if seal is None else hashlib.sha256(seal).hexdigest(),
-        "seal_missing": seal is None,
     }
     if raw is None:
-        return Evidence(missing=True, **read)
+        return Evidence("absent", **read)
     try:
         record = strictjson.loads(raw, strictjson.COVERAGE)
     except strictjson.IntegrityError:
-        return Evidence(readable=False, **read)
+        return Evidence("unreadable", **read)
+    # The two forms after-close writes: at sealing time, and finished.
+    flags = sum(name in record for name in status.FINISHED_FLAGS)
+    if flags == 0 and record.get("completion_log_sha256") is not None:
+        form = "sealing"
+    elif flags == len(status.FINISHED_FLAGS) and "completion_log_sha256" in record:
+        form = "finished"
+    else:
+        return Evidence("unreadable", **read)
     sha = record.get("completion_log_sha256")
-    unsealable = record.get("unsealable", False)
-    resolved = record.get("resolved", False)
-    sample = record.get("sample_day", False)
-    # after-close never calls a session resolved or a sample day without a sealed hash.
-    if sha is None and (sample or (resolved and not unsealable)):
-        return Evidence(readable=False, **read)
     entries = None
-    if sha is not None and seal is not None and not unsealable:
+    if sha is not None and seal is not None:
         try:
             entries = verify_seal(seal, sha, day)
         except SealError:
             pass
-    return Evidence(
-        unsealable=unsealable,
-        resolved=resolved,
-        retries=len(record.get("retried_after", [])),
-        sample_day=sample,
-        sha256=sha,
-        entries=entries,
-        **read,
-    )
+    return Evidence(form, record, sha, entries, **read)
 
 
 def check_final(paths: Paths, day: date, sha256: str) -> None:
@@ -121,7 +109,7 @@ def check_final(paths: Paths, day: date, sha256: str) -> None:
     try:
         found = evidence(paths, day)
     except OSError:
-        found = Evidence(missing=True)
+        found = Evidence("absent")
     if found.entries is None or found.sha256 != sha256 or found.seal_file_sha256 != sha256:
         raise IntegrityFailure(f"integrity failure: sealed log of {day}")
 

@@ -8,7 +8,7 @@ missing is never read as "nothing decided". Entry kinds:
   with the hashes of its coverage record and seal;
 - `m2`: the CAT rate, the first time M2 is seen;
 - `session`: a session's state whenever it changes: retrying or resolved, its outcome,
-  whether its sealed log was ever distrusted, the seal hash relied on and the hashes read;
+  whether its sealed log is distrusted, the seal hash relied on and the hashes read;
 - `evaluation`: one readiness evaluation (§7.6), in session order: its counts, sample and
   input hashes. It is never run again. One that finds S* has `triggers`, and nothing may
   follow it.
@@ -21,13 +21,13 @@ so either file missing or altered refuses the run.
 import json
 from datetime import date
 
-from tradebot import store, strictjson
+from tradebot import status, store, strictjson
 from tradebot.gate import GateError, Permit, manifest_hash
 from tradebot.strictjson import NONE, ListOf, Open
 
 LEDGER = "readiness-ledger.jsonl"
 CHECKPOINT = "readiness.json"
-RETRYING, RESOLVED = "retrying", "resolved"
+SESSION_STATUSES = (status.PENDING, status.SAMPLE_DAY, status.EXCLUDED, status.UNSEALABLE)
 
 _COMMON = {"n": int, "previous": (str, NONE), "kind": str}
 _HASHES = {"coverage_sha256": (str, NONE), "seal_sha256": (str, NONE)}
@@ -36,8 +36,8 @@ _BODIES = {
     "m2": {"cat_per_share": str},
     "session": {
         "date": str,
-        "state": str,
-        "outcome": (str, NONE),
+        "status": str,
+        "reason": (str, NONE),
         "distrusted": bool,
         "seal_sha256": (str, NONE),
         "read": _HASHES,
@@ -174,8 +174,8 @@ def load(permit: Permit) -> Ledger:
                 raise _refused("an entry is out of place")
             if kind == "session":
                 date.fromisoformat(body["date"])
-                if body["state"] not in (RETRYING, RESOLVED):
-                    raise _refused("an unknown state")
+                if body["status"] not in SESSION_STATUSES:
+                    raise _refused("an unknown status")
             if kind == "evaluation":
                 done = sum(e["kind"] == "evaluation" for e in entries)
                 if body["number"] != done + 1:
