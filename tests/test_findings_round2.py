@@ -149,7 +149,7 @@ def test_store_writers_take_a_permit_first():
     writing = {n for n, f in functions.items() if set(writes(ast.unparse(f))) - {"duckdb.connect"}}
     assert writing == {
         "write_table", "_create", "write_json", "append_line", "read_lines", "discard",
-        "write_manifest"
+        "write_manifest", "write_private", "extend_file"
     }  # fmt: skip
     writing |= {"write_once"}  # writes through `_create`
     for name in writing:
@@ -177,7 +177,7 @@ def test_nothing_but_the_manifest_writer_can_reach_the_manifest():
     tree = ast.parse((SRC / "store.py").read_text())
     functions = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
     # Every writer asks the gate; `require_path` and `require_call_log` refuse the manifest.
-    checks = {"require_path", "require_call_log", "require_manifest_file"}
+    checks = {"require_path", "require_call_log", "require_manifest_file", "require_private_file"}
     for name, node in functions.items():
         if set(writes(ast.unparse(node))) - {"duckdb.connect"} and name != "_create":
             assert _calls(node) & checks, name
@@ -186,6 +186,11 @@ def test_nothing_but_the_manifest_writer_can_reach_the_manifest():
     assert _callers("_create") == {("store.py", "write_once"), ("store.py", "write_manifest")}
     assert _callers("require_manifest_file") == {("store.py", "write_manifest")}
     assert _callers("write_manifest") == {("calibrate.py", "_write_manifest")}
+    # The one writer outside the data directory is the founder's file (D-0031, T-0012).
+    assert _callers("require_private_file") == {("store.py", "write_private")}
+    # ...and it takes no path: the one fixed file is the gate's to name.
+    assert [a.arg for a in functions["write_private"].args.args] == ["permit", "content"]
+    assert _callers("write_private") == {("evaluate.py", "evaluate")}
 
 
 STATEMENTS = [

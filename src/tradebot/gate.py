@@ -42,11 +42,12 @@ import os
 import re
 import stat
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from tradebot import provisional, strictjson
 from tradebot.decision import PINNED_MODELS, choose_pin
 
 WINDOW_START = date(2026, 11, 17)  # plan §1.3
@@ -86,6 +87,8 @@ class M0:
     exec_feed: str
     news_entitlement: bool
     models: dict[str, ModelPin]
+    # The validated manifest body (thresholds, B4 entry), for the evaluator.
+    body: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 def manifest_hash(body: dict) -> str:
@@ -100,12 +103,6 @@ def _need(condition: bool, what: str) -> None:
 
 def _text(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
-
-
-def _no_duplicates(pairs: list) -> dict:
-    out = dict(pairs)
-    _need(len(out) == len(pairs), "duplicate keys")
-    return out
 
 
 def _read_manifest(data_root: Path) -> bytes:
@@ -181,7 +178,7 @@ def _model_pin(model: str, entry: dict) -> ModelPin:
 def load_m0(data_root: Path) -> M0:
     raw = _read_manifest(data_root)
     try:
-        document = json.loads(raw, object_pairs_hook=_no_duplicates)
+        document = strictjson.loads(raw)
         _need(set(document) == {"manifest", "sha256", "body"}, "unknown or missing fields")
         body = document["body"]
         keys = {"plan_commit", "exec_feed", "probe_lines", "panel", "models",
@@ -221,9 +218,12 @@ def load_m0(data_root: Path) -> M0:
             digest = b4["coefficients_sha256"]
             _need(re.fullmatch(r"[0-9a-f]{64}", digest) is not None, "b4 coefficient hash")
             _check_threshold(b4["threshold"], "b4 threshold", True, False)
-        return M0(document["sha256"], feed, body["news_entitlement"] == "yes", models)
+        entitled = body["news_entitlement"] == "yes"
+        return M0(document["sha256"], feed, entitled, models, body)
     except GateError:
         raise
+    except strictjson.IntegrityError as error:
+        raise GateError(f"M0 is not valid: {error}") from None
     except Exception:
         raise GateError("M0 is not valid: unreadable or missing fields") from None
 
@@ -364,6 +364,26 @@ class Permit:
         if base.is_symlink() or folder.is_symlink() or (folder / name).is_symlink():
             raise GateError("the manifest is reached through a link")
         return folder / name
+
+    def require_private_file(self) -> Path:
+        """For `store.write_private` alone: the ONE fixed file of D-0031, under the real
+        home directory. Nothing below home may be a link, and it may not lie in a git work
+        tree or in the data directory. No caller can choose another path."""
+        self.require_m0()
+        relative = provisional.default_path().relative_to(Path.home())
+        home = Path.home().resolve()
+        path = home / relative
+        current = home
+        for part in relative.parts:
+            current = current / part
+            if os.path.islink(current):
+                raise GateError("the private file is reached through a symbolic link")
+        data = self.paths.root.resolve()
+        if data in path.parents:
+            raise GateError("the private file would be inside the data directory")
+        if any(os.path.lexists(folder / ".git") for folder in path.parents):
+            raise GateError("the private file would be inside a git work tree")
+        return path
 
     def require_call_log(self, name: str) -> Path:
         """The only place an append-only log may be opened: `<base>/calib/calls/<name>.jsonl`,

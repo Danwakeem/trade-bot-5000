@@ -4,7 +4,6 @@ probabilities and judgment content are never selected. From M0 only the pinned i
 are kept, so that a served name is shown only if it is exactly the pinned one.
 """
 
-import json
 import threading
 import time
 from collections.abc import Callable
@@ -12,6 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from datetime import time as clock_time
 from pathlib import Path
 
+from tradebot import strictjson
 from tradebot.dashboard import allow, snapshot
 from tradebot.decision import PINNED_MODELS
 from tradebot.gate import load_m0
@@ -74,12 +74,12 @@ def pinned_identities(data_root: Path) -> dict[str, tuple[str, str]]:
     return {m: pin.identity for m, pin in models.items() if pin.identity}
 
 
-def _read_json(path: Path) -> dict | None:
+def _read_json(path: Path, shape=dict) -> dict | None:
+    """None, shown as unavailable, for a file that is missing or fails the strict reader."""
     try:
-        value = json.loads(path.read_text())
-    except (OSError, ValueError):
+        return strictjson.loads(path.read_bytes(), shape)
+    except (OSError, strictjson.IntegrityError):
         return None
-    return value if isinstance(value, dict) else None
 
 
 def read_coverage(shadow: Path) -> dict[date, dict]:
@@ -89,7 +89,7 @@ def read_coverage(shadow: Path) -> dict[date, dict]:
             day = date.fromisoformat(path.stem)
         except ValueError:
             continue
-        if (record := _read_json(path)) is not None:
+        if (record := _read_json(path, strictjson.COVERAGE)) is not None:
             out[day] = record
     return out
 
@@ -280,6 +280,21 @@ def _is_session(day: date) -> bool:
     return day.weekday() < 5 and day not in HOLIDAYS
 
 
+def _qualifying(shadow: Path) -> tuple[bool | None, list[dict]]:
+    """Qualifying-trade COUNTS from the evaluator's `readiness.json`, and whether they are
+    official readiness. Nothing else of the file is taken."""
+    shape = strictjson.Open(official=bool, strategies=strictjson.ListOf(dict))
+    record = _read_json(shadow / "readiness.json", shape) or {}
+    entries = record.get("strategies")
+    names = ("model", "variant", "trades", "sample_days")
+    rows = [
+        {name: entry.get(name) for name in names}
+        for entry in (entries if isinstance(entries, list) else ())
+        if isinstance(entry, dict)
+    ]
+    return record.get("official"), rows
+
+
 def _day_row(day: date, status: str, counts: dict | None, record: dict | None) -> dict:
     counts = counts or {}
     coverage = outage = eligible = None
@@ -375,6 +390,7 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
     rejected = db.execute(_REJECTED).fetchone()[0] if db else 0
     dropped = _dropped(db)
     totals = {m["model"]: m["judgments"] for m in models_all}
+    official, qualifying = _qualifying(shadow)
     out = {
         "generated_at": _zulu(now),
         "data_as_of": data_as_of and _zulu(data_as_of),
@@ -400,8 +416,9 @@ def build(shadow: Path, db, now: datetime, data_as_of: datetime | None, data_ok:
         "coverage": {
             "sample_days": sum(r.get("sample_day") is True for r in coverage.values()),
             "sample_days_target": MIN_SAMPLE_DAYS,
-            "trades": None,
             "trades_target": MIN_TRADES,
+            "official": official,
+            "strategies": qualifying,
         },
         "spend": {
             "total_usd": sum(s["spend"] for s in sessions.values()),

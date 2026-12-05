@@ -129,9 +129,26 @@ Data lands under `data/` (gitignored, never commit it; `--data DIR` before the c
 | `stream.py`, `alpaca_data.py`, `download.py`, `store.py` | Alpaca streams and REST, Parquet files |
 | `afterclose.py`, `shadowlog.py` | execution coverage and the decision log |
 
-## Study dashboard (activity only)
+## Evaluating the sealed sessions (no orders)
 
-A password-protected page for following the shadow sessions ([D-0030](docs/decisions/D-0030-study-dashboard.md)). Before the final run it shows **activity only**: session status and recorded or missed days, per-model call and decision counts, latency, timeouts, refusals, served identity, headline judgment counts, sample days toward 20, and OpenRouter spend. It never shows P&L, returns, statistics, thresholds, scores or prices; Every JSON and SSE payload passes the typed allow-list in `src/tradebot/dashboard/allow.py`; whatever fails is dropped and counted on the page. A served identity is shown only if it is exactly the one M0 pinned (otherwise `mismatch` or `unknown`).
+```bash
+scripts/evaluate-sessions          # after after-close; recomputes everything, safe to repeat
+```
+
+It replays every shadow session that after-close has recorded through the plan's simulator, reading outage status only from each session's sealed completion log (checked by hash). It needs M0 and uses the paper key for Alpaca's calendar. Run it outside session hours.
+
+- **Counts** are printed and written to `data/shadow/readiness.json`: qualifying trades per decision strategy and sample-day status, toward 300 and 20. Until `data/manifest/M2.json` records the CAT fee they are labelled **provisional counts, not readiness**; official readiness evaluations (plan §7.6) are refused before then. B4-news is pending M1.
+- **The founder's provisional page** ([D-0031](docs/decisions/D-0031-founder-provisional-view.md)) goes to `~/.config/trade-bot-5000/provisional.json` (owner-only). **Agents must never read, print or copy that file**, nor compute its values from real data in any other way. It holds only the D-0031 fields (`src/tradebot/provisional.py`), and only the dashboard reads it. Its values feed no rule, count or decision. The path is fixed: it is refused if anything below your home directory is a symbolic link or if it would lie in a git work tree. `--data` does not move it, so set `HOME` too for any run on synthetic data.
+- **Start once.** `scripts/evaluate-sessions --init` creates `data/shadow/readiness-ledger.jsonl` before the first evaluation. Its first entry lists every session already recorded, with the hashes of its coverage record and seal. It refuses if any evaluation output already exists.
+- **One ledger.** The ledger is a hash chain that is only ever extended: M0, M2, each session's retry or resolved state, and every readiness evaluation with its counts, sample and input hashes. An evaluation is never run again; S\* is the one that triggers, and nothing follows it. `data/shadow/readiness.json` (the counts) also records how long the ledger was. If either, or an expected input, is missing or altered, the command refuses. Never delete or edit them. **Recovering from having deliberately deleted all of them is a founder decision**, not something to run `--init` for.
+- **Statuses.** Each session is pending, a sample day, excluded, unsealable or a refusal, by one table (`src/tradebot/status.py`) over recomputed coverage and support. A refusal means the files disagree or are missing. A day on which after-close never ran needs `scripts/shadow-session after-close --date D`.
+- **A seal that stops matching** excludes its session from the evaluations not yet run; completed ones stand. A session not yet resolved also waits out the plan's retries. After S\* nothing changes; the final run's check fails instead.
+
+The statistics and the final run (plan §7) are not built yet.
+
+## Study dashboard
+
+A password-protected page for following the shadow sessions ([D-0030](docs/decisions/D-0030-study-dashboard.md)). Before the final run it shows **activity only**: session status and recorded or missed days, per-model call and decision counts, latency, timeouts, refusals, served identity, headline judgment counts, sample days toward 20, qualifying trades toward 300 (counts only), and OpenRouter spend. Apart from the founder's page below, it never shows P&L, returns, statistics, thresholds, scores or prices. Every JSON and SSE summary payload passes the typed allow-list in `src/tradebot/dashboard/allow.py`; whatever fails is dropped and counted on the page. A served identity is shown only if it is exactly the one M0 pinned (otherwise `mismatch` or `unknown`).
 
 ```bash
 scripts/dashboard build            # frontend into web/dist (pnpm); rebuild after changing web/
@@ -144,7 +161,7 @@ scripts/dashboard-tunnel up        # one OpenTunnel route (also: status, down)
 - The tunnel URL is a secret. It is stored only in `~/.config/trade-bot-5000/dashboard-tunnel`, never printed. `up` records the route's profile, tunnel ID, name and hostname; `status` and `down` use that profile, not the active one, and act only on an exact match, otherwise they report "not found, state kept" and fail. If opentunnel fails, times out or prints something unexpected, the answer is "unknown": nothing is added or removed and the state is kept. `up` refuses if another route already points at the port.
 - Sessions are held in memory (a restart signs you out) and last 7 days. After a wrong password the next attempt is refused for 1 s, doubling to at most 60 s; through the tunnel this is shared by all visitors.
 - If the server fails five times in a row the job gives up instead of looping; see `~/.config/trade-bot-5000/dashboard.log`.
-- Qualifying trades toward 300 are available once replay is wired (T-0012).
+- The **Provisional** tab is the founder's D-0031 view, behind the same password: per strategy and baseline, trade count and mean gross, spread, fee, model-cost and net bps per trade, labelled "not the test". It is served by its own route from the file `scripts/evaluate-sessions` writes; a file with any other field is refused whole. Agents never open this tab or call that route on the real dashboard.
 - The Mac must be awake. The shadow job keeps it awake only during sessions.
 
 ## Calibration and the freeze manifest (no orders)

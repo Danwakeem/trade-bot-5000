@@ -17,7 +17,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 
-from tradebot import store
+from tradebot import store, strictjson
 from tradebot.alpaca_data import Session
 from tradebot.download import Unit, download, units
 from tradebot.features import FRESH_NS
@@ -98,7 +98,7 @@ def completion_entries(log: ShadowLog, day: date) -> list[list]:
 def _parse_seal(raw: bytes, day: date) -> list[list]:
     """The entries of a seal file, or SealError if it is not completely readable."""
     try:
-        content = json.loads(raw)
+        content = strictjson.loads(raw)
         entries = content["entries"]
         shaped = isinstance(entries, list) and all(
             isinstance(e, list)
@@ -138,7 +138,7 @@ def seal_completions(permit: Permit, log: ShadowLog, day: date) -> str:
 def sealed_completions(paths: Paths, day: date) -> list[list]:
     """The entries of the sealed log named by the coverage record, or SealError."""
     try:
-        record = json.loads(summary_path(paths, day).read_text())
+        record = strictjson.loads(summary_path(paths, day).read_bytes(), strictjson.COVERAGE)
         if record.get("unsealable"):
             raise SealError(f"{day} is unsealable (terminal)")
         wanted = record["completion_log_sha256"]
@@ -147,6 +147,12 @@ def sealed_completions(paths: Paths, day: date) -> list[list]:
         raise
     except Exception as error:
         raise SealError(f"no readable sealed log for {day}: {type(error).__name__}") from None
+    return verify_seal(raw, wanted, day)
+
+
+def verify_seal(raw: bytes, wanted: str, day: date) -> list[list]:
+    """The entries of these seal bytes, or SealError unless they hash to `wanted` and are
+    completely readable."""
     if hashlib.sha256(raw).hexdigest() != wanted:
         raise SealError(f"the sealed log of {day} does not match its hash")
     return _parse_seal(raw, day)
@@ -297,7 +303,7 @@ def after_close(
         path = summary_path(paths, earlier.day)
         if earlier.day >= session.day or not path.is_file():
             continue
-        old = json.loads(path.read_text())
+        old = strictjson.loads(path.read_bytes(), strictjson.COVERAGE)
         retried = old.get("retried_after", [])
         if old.get("unsealable"):
             continue  # terminal
@@ -309,7 +315,9 @@ def after_close(
     results = []
     for target, is_retry in todo:
         path = summary_path(paths, target.day)
-        record = json.loads(path.read_text()) if path.is_file() else {}
+        record = {}
+        if path.is_file():
+            record = strictjson.loads(path.read_bytes(), strictjson.COVERAGE)
         if record.get("unsealable"):  # run again for that day: nothing is retried
             results.append(record)
             continue

@@ -56,11 +56,48 @@ test('every page renders from the summary, with its charts', async () => {
   expect(errors).not.toHaveBeenCalled()
 })
 
-test('coverage says trades are not counted rather than showing a number', async () => {
+test('coverage shows trades toward 300, labelled provisional before M2', async () => {
   render(<App />)
   fireEvent.click(await screen.findByRole('tab', { name: 'Coverage' }))
-  expect(await screen.findByText(/available once replay is wired \(T-0012\)/)).toBeTruthy()
+  expect(await screen.findByText('4 / 300')).toBeTruthy()
+  expect(screen.getByText(/Provisional counts, not readiness/)).toBeTruthy()
   expect(screen.getByRole('progressbar', { name: 'Sample days' })).toBeTruthy()
+})
+
+const row = {
+  strategy: 'decision', model: 'typesafe/jev-1.14', variant: 'news', trades: 25,
+  gross_bps: 1.25, spread_bps: 0.5, fees_bps: 0.25, model_bps: 0.125, net_bps: 0.375,
+}
+
+const provisionalReply = (body: unknown) =>
+  vi.fn(async (url: string) =>
+    new Response(JSON.stringify(url === '/api/provisional' ? body : fixture), { status: 200 }),
+  )
+
+test('the provisional page is labelled and shows only the served fields', async () => {
+  const fetcher = provisionalReply({ rows: [row] })
+  vi.stubGlobal('fetch', fetcher)
+  const view = render(<App />)
+  await screen.findByText(`Session ${fixture.today.date}`)
+  expect(fetcher.mock.calls.map((c) => c[0])).not.toContain('/api/provisional') // only on opening
+  fireEvent.click(screen.getByRole('tab', { name: 'Provisional' }))
+  expect(await screen.findByText('Decision model')).toBeTruthy()
+  expect(screen.getByText('Provisional — not the test')).toBeTruthy()
+  const cells = [...view.container.querySelectorAll('tbody td')].map((c) => c.textContent)
+  const heads = [...view.container.querySelectorAll('thead th')].map((c) => c.textContent)
+  expect(heads).toEqual(
+    ['Strategy', 'Model', 'News', 'Trades', 'Gross', 'Spread', 'Fees', 'Model cost', 'Net'],
+  )
+  expect(cells).toEqual(
+    ['Decision model', 'jev-1.14', 'with', '25', '1.3', '0.5', '0.3', '0.1', '0.4'],
+  )
+})
+
+test('without a provisional file the page says so', async () => {
+  vi.stubGlobal('fetch', provisionalReply(null))
+  render(<App />)
+  fireEvent.click(await screen.findByRole('tab', { name: 'Provisional' }))
+  expect(await screen.findByText('Not available yet.')).toBeTruthy()
 })
 
 test('no page names a result', async () => {

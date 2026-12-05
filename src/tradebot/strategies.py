@@ -1,19 +1,32 @@
 """The strategies that run inside the §4.1 procedure (§5.1, §5.4), the threshold rule
-(§6.1) and the B2 random-entry baseline (§5.3). B1 and B4 are not implemented here.
+(§6.1), the B1 buy-and-hold benchmark (§5.2), the B2 random-entry baseline (§5.3) and
+B4's frozen scores (§5.5).
 """
 
 import math
-from bisect import bisect_left
-from collections.abc import Mapping, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
-from decimal import Decimal, localcontext
+from decimal import ROUND_CEILING, ROUND_HALF_EVEN, Decimal, localcontext
 from fractions import Fraction
 from typing import Protocol
 
 import numpy as np
 
-from tradebot.costs import ROUNDING, ZERO, Costs, ceil_cent, exact, money, size
+from tradebot.costs import (
+    CENT,
+    ROUNDING,
+    TAF_MAX,
+    TAF_PER_SHARE,
+    ZERO,
+    Costs,
+    ceil_cent,
+    exact,
+    money,
+    size,
+)
+from tradebot.sessions import is_fresh
 from tradebot.support import QuoteBook
 
 NO_NEWS, WITH_NEWS = "no_news", "news"  # price-call variants
@@ -89,7 +102,11 @@ class ModelStrategy:
         return f"{self.model}:{WITH_NEWS if self.news else NO_NEWS}"
 
     def score(self, case, decisions):
-        variant = WITH_NEWS if self.news and case.news_bar else NO_NEWS
+        news_bar = self.news and (
+            case.news_bar if getattr(case, "news_models", None) is None
+            else case.is_news_bar(self.model)
+        )  # fmt: skip
+        variant = WITH_NEWS if news_bar else NO_NEWS
         return decisions.get((self.model, variant))
 
 
@@ -104,6 +121,82 @@ class Momentum:
         if case.ret_15m_bps is None or not case.vol_1m_bps:
             return None
         return case.ret_15m_bps / (case.vol_1m_bps * math.sqrt(15))
+
+
+@dataclass(frozen=True)
+class Scored:
+    """A strategy whose scores are computed before the simulation (B4, §5.5)."""
+
+    name: str
+    threshold: Threshold | None
+    scores: Mapping = field(repr=False)  # case key -> score
+
+    def score(self, case, decisions):
+        return self.scores.get(case.key)
+
+
+# --- B1 -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Hold:
+    """B1's quotes for one (session, symbol): `e_0`, `a_0`, `e_1`, `b_1` of §5.2."""
+
+    e0: int
+    a0: Decimal
+    e1: int
+    b1: Decimal
+
+
+def b1_hold(ticks: Sequence, start: int, flat: int) -> Hold | None:
+    """From one symbol's valid execution quotes of the session, in time then API order.
+    `start` is sigma_30. e_0 and e_1 are the QUOTES' times, as §5.2 words them: the quote
+    in force at the instant if it is fresh there, else the first update after it. None if a
+    quote is missing or H_d <= 0.
+    """
+    times = [q.t for q in ticks]
+
+    def first(instant: int):
+        n = bisect_right(times, instant)
+        if n and is_fresh(instant, times[n - 1]):
+            return ticks[n - 1]
+        return ticks[n] if n < len(ticks) else None
+
+    buy, sell = first(start), first(flat)
+    if buy is None or sell is None or sell.t <= buy.t:
+        return None
+    return Hold(buy.t, buy.ask, sell.t, sell.bid)
+
+
+def b1_daily(
+    trades: Sequence[tuple[str, int, Decimal, int]],  # Z's day: (symbol, N, P_e, h in ns)
+    holds: Mapping[str, Hold | None],
+    day: date,
+    costs: Costs,
+) -> tuple[Decimal, tuple[str, ...]]:
+    """B1's P&L for one session and the symbols flagged as contributing 0 (§5.2). The whole
+    computation is a listed rounding region of rule C5. P&L: never printed or logged."""
+    flagged = tuple(sorted({s for s, *_ in trades if holds.get(s) is None}))
+    with localcontext(ROUNDING):
+        gross = fees = ZERO
+        seconds = Decimal(1_000_000_000)
+        for symbol in sorted({s for s, *_ in trades}):
+            hold = holds.get(symbol)
+            if hold is None:
+                continue
+            held = Decimal(hold.e1 - hold.e0) / seconds
+            amount = sum(
+                (n * price * (Decimal(h) / seconds) for s, n, price, h in trades if s == symbol),
+                ZERO,
+            ) / held  # fmt: skip
+            ratio = hold.b1 / hold.a0
+            shares = amount / hold.a0
+            sec = max(r for r in costs.sec_rates if r[0] <= day)[1]
+            gross += amount * (ratio - 1)
+            fees += amount * ratio * sec + min(shares * TAF_PER_SHARE, TAF_MAX)
+            fees += 2 * shares * costs.cat_per_share
+        total = gross - fees.quantize(CENT, rounding=ROUND_CEILING)
+        return total.quantize(CENT, rounding=ROUND_HALF_EVEN), flagged
 
 
 # --- B2 -----------------------------------------------------------------------------
@@ -227,6 +320,7 @@ def run_b2(
     *,
     wanted: int = B2_ACCEPTED,
     max_tries: int = B2_TRIES,
+    accept: Callable[[Sequence[RandomTrade]], None] | None = None,
 ) -> B2Result:
     """Replicates are r = 1, 2, ... with default_rng(20261202 + r) (rule C1). A discarded
     replicate still uses up its r. `wanted` and `max_tries` may only be lowered (for
@@ -245,6 +339,8 @@ def run_b2(
         if replicate is None:
             continue
         accepted += 1
+        if accept is not None:
+            accept(replicate)
         for day, pnl in daily_pnl(replicate, costs).items():
             totals[day] += pnl
     with localcontext(ROUNDING):  # the B2 mean is a listed rounding point (rule C5)

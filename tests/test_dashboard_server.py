@@ -10,6 +10,7 @@ import duckdb
 import pytest
 from dashboard_helpers import MODEL, NOW, call, make_shadow
 
+from tradebot import provisional
 from tradebot.dashboard import server as web
 from tradebot.dashboard.__main__ import take_password
 from tradebot.dashboard.summary import Summaries
@@ -59,6 +60,7 @@ def served(tmp_path):
         stream_every_s=0.05,
         stream_life_s=0.2,
         report=said.append,
+        provisional_file=tmp_path / "config" / "provisional.json",
     )
     server = web.Server(app, 0)
     thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
@@ -93,6 +95,7 @@ def cookie_of(response) -> str:
 
 PROTECTED = [
     "/", "/index.html", "/assets/app.js", "/api/summary", "/api/events", "/api/anything",
+    "/api/provisional",
     "/favicon.ico", "/login/", "/Login", "/api/summary?x=1", "/../secret.js",
 ]  # fmt: skip
 
@@ -166,6 +169,47 @@ def test_wrong_passwords_back_off_exponentially_and_never_for_long(served):
     assert served.login("wrong-password")[0] == 401
     assert served.login()[1].headers["Retry-After"] == "1"  # success reset it
     assert "wrong-password" not in " ".join(served.said)
+
+
+FOUNDER_ROW = {
+    "strategy": "decision", "model": MODEL, "variant": "news", "trades": 1,
+    "gross_bps": 4321.5, "spread_bps": 0.5, "fees_bps": 0.25, "model_bps": 0.125,
+    "net_bps": 4320.625,
+}  # fmt: skip
+
+
+def test_the_provisional_page_is_behind_the_login_and_its_own_route(served, capfd):
+    file = served.app.provisional_file
+    status, _, data = served("GET", "/api/provisional")
+    assert status == 401 and b"rows" not in data
+    cookie = cookie_of(served.login()[1])
+    assert served("GET", "/api/provisional", cookie=cookie)[2] == b"null"  # no file yet
+    file.parent.mkdir(parents=True)
+    file.write_bytes(provisional.encode({"rows": [FOUNDER_ROW]}))
+    file.chmod(0o600)
+    status, response, data = served("GET", "/api/provisional", cookie=cookie)
+    assert status == 200 and json.loads(data) == {"rows": [FOUNDER_ROW]}
+    assert response.headers["Cache-Control"] == "no-store"
+    # Signed out, nothing; and no value in any other payload or anything said.
+    assert b"4321" not in served("GET", "/api/provisional")[2]
+    for path in ("/api/summary", "/api/events"):
+        assert b"4321" not in served("GET", path, cookie=cookie)[2]
+    captured = capfd.readouterr()
+    assert "4321" not in " ".join(served.said) + captured.out + captured.err
+    assert served("POST", "/api/provisional", cookie=cookie)[0] == 405
+
+
+@pytest.mark.parametrize(
+    "document",
+    [{"rows": [FOUNDER_ROW], "p_value": 0.04}, {"rows": [FOUNDER_ROW | {"pnl": 4321.0}]}],
+)
+def test_a_provisional_file_with_any_extra_field_serves_nothing(served, document):
+    served.app.provisional_file.parent.mkdir(parents=True)
+    served.app.provisional_file.write_text(json.dumps(document))
+    served.app.provisional_file.chmod(0o600)
+    cookie = cookie_of(served.login()[1])
+    assert served("GET", "/api/provisional", cookie=cookie)[2] == b"null"
+    assert "4321" not in " ".join(served.said)
 
 
 def test_refused_attempts_do_not_extend_the_wait():

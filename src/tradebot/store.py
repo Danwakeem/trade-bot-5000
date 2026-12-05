@@ -13,13 +13,14 @@ nanoseconds; `ts_ns` keeps the exact value. Column names of bars, quotes and new
 `tradebot.market` where it has them.
 """
 
+import contextlib
 import fcntl
 import json
 import os
 import stat
 import tempfile
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -161,6 +162,76 @@ def read_array(path: Path, column: str, where: str = "TRUE") -> np.ndarray:
     with duckdb.connect(config=DUCKDB_CONFIG) as db:
         query = f'SELECT "{column}" AS v FROM read_parquet(?) WHERE {where} ORDER BY v'
         return np.asarray(db.execute(query, [str(path)]).fetchnumpy()["v"], dtype=np.int64)
+
+
+def stream_columns(
+    files: list[str], sql_columns: str, where: str, order: str, batch: int = 100_000
+) -> Iterator[tuple]:
+    """The rows of several Parquet files, in order, without holding them all."""
+    with duckdb.connect(config=DUCKDB_CONFIG) as db:
+        query = f"SELECT {sql_columns} FROM read_parquet(?) WHERE {where} ORDER BY {order}"
+        cursor = db.execute(query, [files])
+        while rows := cursor.fetchmany(batch):
+            yield from rows
+
+
+def read_arrays(path: Path, sql_columns: str, where: str, order: str) -> dict:
+    """Columns as arrays, in order."""
+    with duckdb.connect(config=DUCKDB_CONFIG) as db:
+        query = f"SELECT {sql_columns} FROM read_parquet(?) WHERE {where} ORDER BY {order}"
+        return db.execute(query, [str(path)]).fetchnumpy()
+
+
+def write_private(permit: Permit, content: bytes) -> None:
+    """The founder's provisional file (D-0031), at the one path
+    `Permit.require_private_file` gives: published atomically, mode 0600. The directory is
+    opened once, never through a link, and both names are relative to it."""
+    path = permit.require_private_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    staged = f".{path.name}.{os.getpid()}.{threading.get_ident()}.partial"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(staged, flags, 0o600, dir_fd=folder)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(staged, path.name, src_dir_fd=folder, dst_dir_fd=folder)
+            os.fsync(folder)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(staged, dir_fd=folder)
+    finally:
+        os.close(folder)
+
+
+def extend_file(permit: Permit, path: Path, current: bytes, more: bytes) -> None:
+    """Atomically replace `path`, which must hold exactly `current`, by `current + more`:
+    never shorter, never different before the end."""
+    permit.require_path(path)
+    if path.read_bytes() != current:
+        raise GateError(f"{path.name} changed while it was being used")
+    descriptor, staged = tempfile.mkstemp(
+        dir=path.parent, prefix=f"{path.name}.", suffix=".partial"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(current + more)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        os.replace(staged, path)
+    finally:
+        if os.path.lexists(staged):
+            os.unlink(staged)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 def write_once(permit: Permit, path: Path, content: bytes) -> None:

@@ -1,8 +1,11 @@
-"""The HTTP server: login, one JSON summary, its SSE stream and the built frontend.
+"""The HTTP server: login, one JSON summary, its SSE stream, the founder's provisional
+page (D-0031) and the built frontend.
 
 Every request needs a session except `GET /login` and `POST /login`. It listens on
 127.0.0.1 only; TLS ends in the OpenTunnel service on this machine (D-0012). All visitors
-therefore arrive from the same address. Every payload passes `allow.sanitize` on the way out.
+therefore arrive from the same address. Every summary passes `allow.sanitize` on the way
+out. The provisional document is served only by its own route, only if it passes
+`provisional.check`, and is never logged.
 """
 
 import hashlib
@@ -18,6 +21,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from tradebot import provisional
 from tradebot.dashboard import allow
 from tradebot.dashboard.summary import Summaries
 
@@ -153,6 +157,7 @@ class App:
         stream_every_s: float = STREAM_EVERY_S,
         stream_life_s: float = STREAM_LIFE_S,
         report: Callable[[str], None] = lambda line: None,
+        provisional_file: Path | None = None,
     ):
         if not password:
             raise ValueError("no password")
@@ -164,6 +169,7 @@ class App:
         self.streams = threading.BoundedSemaphore(MAX_STREAMS)
         self.stopping = threading.Event()
         self.report = report
+        self.provisional_file = provisional_file
 
     def password_matches(self, given: str) -> bool:
         digest = hashlib.sha256(given.encode("utf-8", "replace")).digest()
@@ -237,6 +243,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(405, b"read only\n")
         if path == "/api/summary":
             return self._summary()
+        if path == "/api/provisional":
+            return self._provisional()
         if path == "/api/events":
             return self._events()
         return self._static(path)
@@ -295,6 +303,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def _summary(self) -> None:
         self._send(200, self._json(), "application/json")
+
+    def _provisional(self) -> None:
+        """Behind the same login. `null`: no file, or one that is not exactly D-0031's."""
+        file = self.app.provisional_file
+        document = None if file is None else provisional.read(file)
+        self._send(200, json.dumps(document, allow_nan=False).encode(), "application/json")
 
     def _events(self) -> None:
         """Server-sent events: the summary whenever it changes, a comment otherwise."""

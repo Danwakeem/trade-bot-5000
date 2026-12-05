@@ -7,7 +7,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-from tradebot import redact
+from tradebot import provisional, redact
 from tradebot.dashboard.server import App, Server
 from tradebot.dashboard.summary import Summaries
 
@@ -49,7 +49,13 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         os.nice(NICE)  # never compete with the recorder
         summaries = Summaries(args.data.expanduser() / "shadow", report=report)
-        app = App(password, summaries, args.dist, report=report)
+        app = App(
+            password,
+            summaries,
+            args.dist,
+            report=report,
+            provisional_file=provisional.default_path(),
+        )
         try:
             server = Server(app, args.port)
         except OSError:
