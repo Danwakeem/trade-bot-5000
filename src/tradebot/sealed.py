@@ -8,7 +8,7 @@ Prices are parsed from their stored decimal text into `Decimal`; sizes are not n
 Nothing here prints or writes.
 """
 
-import os
+import hashlib
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from tradebot import store, strictjson
-from tradebot.afterclose import SealError, seal_path, sealed_completions, summary_path
+from tradebot.afterclose import SealError, seal_path, summary_path, verify_seal
 from tradebot.decision import PINNED_MODELS
 from tradebot.download import Unit
 from tradebot.gate import Paths
@@ -48,6 +48,7 @@ class SessionStatus:
     resolved: bool  # §7.6 rule 3: evaluations may pass this session
     entries: list | None = field(default=None, repr=False)  # the SEALED completion entries
     sha256: str | None = None  # the hash the coverage record names for them
+    read: dict | None = None  # the hashes of the bytes this run read
 
 
 @dataclass(frozen=True)
@@ -55,53 +56,73 @@ class Evidence:
     """What a session's files say now. Deciding what it means is the ledger's business."""
 
     missing: bool = False  # no coverage record
-    readable: bool = True  # the record passes the strict reader
+    readable: bool = True  # the record passes the strict reader and is of a written form
     seal_missing: bool = False
     unsealable: bool = False
     resolved: bool = False
     retries: int = 0
     sample_day: bool = False
-    sha256: str | None = None
+    sha256: str | None = None  # the seal hash the record names
     entries: list | None = field(default=None, repr=False)  # only if they match `sha256`
+    coverage_sha256: str | None = None  # of the bytes read
+    seal_file_sha256: str | None = None  # of the bytes read
+
+
+def _read(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
 
 
 def evidence(paths: Paths, day: date) -> Evidence:
-    """A file that exists but cannot be read at all raises OSError: the run stops."""
-    try:
-        raw = summary_path(paths, day).read_bytes()
-    except FileNotFoundError:
-        return Evidence(missing=True)
-    gone = not os.path.lexists(seal_path(paths, day))
+    """The ONE read of a session's coverage record and seal: everything said about them,
+    hashes included, comes from these bytes. A file that exists but cannot be read raises
+    OSError: the run stops."""
+    raw, seal = _read(summary_path(paths, day)), _read(seal_path(paths, day))
+    read = {
+        "coverage_sha256": None if raw is None else hashlib.sha256(raw).hexdigest(),
+        "seal_file_sha256": None if seal is None else hashlib.sha256(seal).hexdigest(),
+        "seal_missing": seal is None,
+    }
+    if raw is None:
+        return Evidence(missing=True, **read)
     try:
         record = strictjson.loads(raw, strictjson.COVERAGE)
     except strictjson.IntegrityError:
-        return Evidence(readable=False, seal_missing=gone)
-    entries = None
+        return Evidence(readable=False, **read)
     sha = record.get("completion_log_sha256")
-    if sha is not None and not record.get("unsealable"):
+    unsealable = record.get("unsealable", False)
+    resolved = record.get("resolved", False)
+    sample = record.get("sample_day", False)
+    # after-close never calls a session resolved or a sample day without a sealed hash.
+    if sha is None and (sample or (resolved and not unsealable)):
+        return Evidence(readable=False, **read)
+    entries = None
+    if sha is not None and seal is not None and not unsealable:
         try:
-            entries = sealed_completions(paths, day)
+            entries = verify_seal(seal, sha, day)
         except SealError:
             pass
     return Evidence(
-        seal_missing=gone,
-        unsealable=record.get("unsealable", False),
-        resolved=record.get("resolved", False),
+        unsealable=unsealable,
+        resolved=resolved,
         retries=len(record.get("retried_after", [])),
-        sample_day=record.get("sample_day", False),
+        sample_day=sample,
         sha256=sha,
         entries=entries,
+        **read,
     )
 
 
 def check_final(paths: Paths, day: date, sha256: str) -> None:
-    """The final run's check (§7.6): the sealed log still matches its coverage record, and
-    both still match the hash fixed with S*."""
+    """The final run's check (§7.6): the seal's bytes still hash to the value stored when
+    S* was fixed, and the coverage record still names it."""
     try:
         found = evidence(paths, day)
     except OSError:
         found = Evidence(missing=True)
-    if found.entries is None or found.sha256 != sha256:
+    if found.entries is None or found.sha256 != sha256 or found.seal_file_sha256 != sha256:
         raise IntegrityFailure(f"integrity failure: sealed log of {day}")
 
 
@@ -326,6 +347,16 @@ def coverage_days(shadow: Path) -> set[date]:
     for path in (shadow / "coverage").glob("*.json"):
         try:
             out.add(date.fromisoformat(path.stem))
+        except ValueError:
+            continue
+    return out
+
+
+def seal_days(shadow: Path) -> set[date]:
+    out = set()
+    for path in (shadow / "seals").glob("*.completions.json"):
+        try:
+            out.add(date.fromisoformat(path.name.split(".")[0]))
         except ValueError:
             continue
     return out

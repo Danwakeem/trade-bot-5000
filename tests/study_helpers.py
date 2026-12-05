@@ -52,12 +52,13 @@ def index(day: date, tau: str) -> int:
 
 
 class Study:
-    def __init__(self, root, body=None):
+    def __init__(self, root, body=None, init=True):
         self.root = root
         write_m0(root, body or no_b4())
         self.permit = authorize(root, smoke=False)
         self.paths = self.permit.paths
-        evaluate.initialise(root)
+        if init:
+            evaluate.initialise(root)
 
     def session(
         self,

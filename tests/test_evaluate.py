@@ -254,7 +254,7 @@ def sha_of(study, day=DAY):
 def test_a_sealed_log_that_does_not_match_its_hash_excludes_but_does_not_resolve(tmp_path):
     study = Study(tmp_path)
     study.session()
-    tamper(study)  # after-close said resolved, and has made no retry yet
+    tamper(study)  # before it is first seen; after-close has made no retry
     ev = simulate(study)
     assert (ev.statuses[DAY].status, ev.statuses[DAY].resolved) == (sealed.MISMATCHED, False)
     assert ev.result.positions(JEV, Z) == [] and ev.sample_days() == []
@@ -318,9 +318,10 @@ def test_readiness_runs_in_session_order_and_waits_on_an_unresolved_session(tmp_
     assert [ev.statuses[d].status for d in DAYS] == [
         sealed.SAMPLE, sealed.UNRESOLVED, sealed.SAMPLE
     ]  # fmt: skip
-    ready = evaluate.official_readiness(ev, SESSIONS, INSTANT, True)
-    assert ready.evaluated == (1,) and ready.trigger is None
-    assert ready.counts[1][Z].trades == 1 and ready.counts[1][Z].sample_days == 1
+    study.m2()
+    _, readiness, _ = run(study)
+    assert readiness["evaluated_through_session"] == 1 and readiness["trigger_session"] is None
+    assert (trades(readiness)["trades"], trades(readiness)["sample_days"]) == (1, 1)
     # the provisional counts take every sample day
     assert ev.progress(3)[Z].trades == 2
 
@@ -354,8 +355,9 @@ def test_trades_accumulate_session_by_session(tmp_path):
 def test_official_readiness_is_refused_before_m2(tmp_path):
     study = Study(tmp_path)
     study.session()
+    ev = simulate(study)
     with pytest.raises(GateError, match="M2"):
-        evaluate.official_readiness(simulate(study), SESSIONS, INSTANT, False)
+        evaluate.run_evaluations(book(study), ev, SESSIONS, INSTANT)
     lines, readiness, _ = run(study)
     assert readiness["label"] == "provisional counts, not readiness"
     assert readiness["official"] is False
@@ -840,6 +842,7 @@ def test_a_mismatch_after_s_star_moves_nothing_and_fails_the_final_check(tmp_pat
     assert ledger_path(study).read_bytes() == fixed
     with pytest.raises(sealed.IntegrityFailure):
         evaluate.check_selected_seals(study.paths, selection)
+    assert selection["inputs"][0]["seal_sha256"] == selection["sample"][0]["completion_log_sha256"]
     with pytest.raises(GateError, match="after S"):
         book(study).append("m2", cat_per_share="0")
 
@@ -949,15 +952,16 @@ def test_a_damaged_session_file_is_handled_as_the_plan_says(
     assert changed != raw
     path.write_bytes(changed)
     _, second, _ = run(study, now=after(DAYS[1]))
+    assert unchanged(second) == unchanged(first)  # completed evaluations stand
+    state = book(study).sessions()[DAYS[0]]
     if triggered:
-        assert unchanged(second) == unchanged(first)
+        assert not state["distrusted"]  # nothing is decided after S*
         with pytest.raises(sealed.IntegrityFailure):
             evaluate.check_selected_seals(study.paths, book(study).trigger)
     else:
-        state = book(study).sessions()[DAYS[0]]
-        assert state["distrusted"] and state["state"] == ledger.RETRYING
-        assert second["sessions"][0]["status"] == sealed.MISMATCHED
-        assert second["evaluated_through_session"] == 0
+        assert (state["state"], state["outcome"], state["distrusted"]) == (
+            ledger.RESOLVED, sealed.MISMATCHED, True
+        )  # fmt: skip
 
 
 @pytest.mark.parametrize(
@@ -993,6 +997,146 @@ def test_nothing_is_evaluated_without_an_explicit_ledger(tmp_path):
     with pytest.raises(GateError, match="already exists"):
         evaluate.initialise(study.root)
     run(study)
+
+
+# --- frozen inputs, final evaluations, complete inputs, --init ---------------------------
+
+
+def test_each_input_is_read_once_and_a_change_between_reads_cannot_matter(tmp_path, monkeypatch):
+    """The reviewer's interleaving: a second read of coverage would name the new seal."""
+    study = Study(tmp_path)
+    study.session()
+    record = afterclose.summary_path(study.paths, DAY)
+    seal = afterclose.seal_path(study.paths, DAY)
+    original, fixed = record.read_bytes(), sha_of(study)
+    seal.write_bytes(seal.read_bytes().replace(b'"r1",30,', b'"r1",31,', 1))
+    other = original.replace(fixed.encode(), hashlib.sha256(seal.read_bytes()).hexdigest().encode())
+    reads = {record: 0, seal: 0}
+    real = Path.read_bytes
+
+    def swapping(path):
+        if path in reads:
+            reads[path] += 1
+            if path == record:
+                return original if reads[path] == 1 else other
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", swapping)
+    with pytest.raises(sealed.IntegrityFailure):
+        sealed.check_final(study.paths, DAY, fixed)
+    assert reads == {record: 1, seal: 1}
+    reads.update({record: 0, seal: 0})
+    found = sealed.evidence(study.paths, DAY)
+    assert reads == {record: 1, seal: 1} and found.entries is None
+    assert found.coverage_sha256 == hashlib.sha256(original).hexdigest()
+    assert found.seal_file_sha256 == hashlib.sha256(real(seal)).hexdigest()
+
+
+def test_a_later_mismatch_never_reopens_an_evaluation_already_run(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.m2()
+    _, first, _ = run(study, now=after(DAYS[0]))
+    assert first["evaluated_through_session"] == 1 and trades(first)["sample_days"] == 1
+    (done,) = book(study).evaluations()
+    tamper(study, DAYS[0])  # before S*, before any further close
+    _, again, _ = run(study, now=after(DAYS[0]))
+    assert unchanged(again) == unchanged(first) and book(study).evaluations() == [done]
+    study.session(DAYS[1])
+    _, second, _ = run(study, now=after(DAYS[1]))
+    assert second["evaluated_through_session"] == 2  # the completed day is not waited on
+    assert (trades(second)["trades"], trades(second)["sample_days"]) == (1, 1)  # day 2 only
+    assert second["sessions"][0]["status"] == sealed.MISMATCHED
+    assert book(study).evaluations()[0] == done
+
+
+def test_an_incomplete_coverage_record_is_never_a_sample_day_and_blocks_s_star(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(sch, "MIN_TRADES", 1)
+    monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
+    study = Study(tmp_path)
+    for day in DAYS[:2]:
+        study.session(day, models=PINNED_MODELS)
+    study.m2()
+    record = afterclose.summary_path(study.paths, DAYS[0])
+    record.write_text('{"resolved": true, "sample_day": true}')  # names no seal
+    with pytest.raises(GateError, match="incomplete inputs"):
+        run(study)
+    assert book(study).trigger is None
+    assert [e["number"] for e in book(study).evaluations()] == [1]  # day 1 counted as nothing
+    assert book(study).evaluations()[0]["sample"] == []
+    assert book(study).sessions()[DAYS[0]]["seal_sha256"] is None
+    with pytest.raises(GateError, match="incomplete inputs"):
+        run(study)  # and it stays refused
+
+
+@pytest.mark.parametrize("name", ["seal", "log", "quotes"])
+def test_an_expected_file_missing_on_the_first_run_refuses(tmp_path, name):
+    study = Study(tmp_path)
+    study.session()
+    files_of(study)[name].unlink()
+    with pytest.raises(GateError, match="missing"):
+        run(study)
+    assert not book(study).sessions() or name == "quotes"
+    assert not provisional.default_path().exists()
+
+
+def friday(root):
+    """The real study's shape at deployment: one session already sealed, no ledger."""
+    study = Study(root, init=False)
+    study.session(DAYS[0])
+    return study
+
+
+def test_init_lists_the_sessions_already_recorded_and_runs_only_once(tmp_path):
+    study = friday(tmp_path)
+    with pytest.raises(GateError, match="missing"):
+        run(study)
+    evaluate.initialise(study.root)
+    (listed,) = book(study).entries[0]["sessions"]
+    seal = afterclose.seal_path(study.paths, DAYS[0]).read_bytes()
+    assert listed["date"] == DAYS[0].isoformat()
+    assert listed["seal_sha256"] == hashlib.sha256(seal).hexdigest()
+    made = ledger_path(study).read_bytes()
+    for _ in range(2):
+        with pytest.raises(GateError, match="already exists"):
+            evaluate.initialise(study.root)
+    assert ledger_path(study).read_bytes() == made
+    _, readiness, _ = run(study)
+    assert trades(readiness)["trades"] == 1
+
+
+@pytest.mark.parametrize("name", ["seal", "coverage"])
+def test_a_session_listed_at_init_is_expected_ever_after(tmp_path, name):
+    study = friday(tmp_path)
+    evaluate.initialise(study.root)
+    files_of(study)[name].unlink()
+    with pytest.raises(GateError, match="missing"):
+        run(study)
+
+
+def test_a_seal_changed_between_init_and_the_first_run_is_distrusted(tmp_path):
+    study = friday(tmp_path)
+    evaluate.initialise(study.root)
+    tamper(study, DAYS[0])
+    assert simulate(study).statuses[DAYS[0]].status == sealed.MISMATCHED
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        ledger.LEDGER,
+        ledger.CHECKPOINT,
+        "readiness-selection.json",
+        "readiness-exclusion-0001.json",
+    ],
+)
+def test_init_refuses_while_any_evaluation_output_exists(tmp_path, name):
+    study = friday(tmp_path)
+    (study.paths.shadow / name).write_text("{}")
+    with pytest.raises(GateError, match="already exists"):
+        evaluate.initialise(study.root)
 
 
 # --- tied receipts (step 1) --------------------------------------------------------------

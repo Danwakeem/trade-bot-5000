@@ -4,11 +4,14 @@
 extended. It is created once, explicitly (`evaluate-sessions --init`): a ledger that is
 missing is never read as "nothing decided". Entry kinds:
 
-- `genesis`: the M0 it belongs to;
+- `genesis`: the M0 it belongs to, and every session already recorded when it was made,
+  with the hashes of its coverage record and seal;
 - `m2`: the CAT rate, the first time M2 is seen;
 - `session`: a session's state whenever it changes: retrying or resolved, its outcome,
-  whether its sealed log was ever distrusted, and the seal hash relied on;
-- `trigger`: S*, its sample and its counts. Nothing may follow it.
+  whether its sealed log was ever distrusted, the seal hash relied on and the hashes read;
+- `evaluation`: one readiness evaluation (§7.6), in session order: its counts, sample and
+  input hashes. It is never run again. One that finds S* has `triggers`, and nothing may
+  follow it.
 
 `<data>/shadow/readiness.json`, the counts the dashboard shows, carries the ledger's
 length and head and its own hash. It decides nothing; it only shows a ledger cut short,
@@ -16,7 +19,6 @@ so either file missing or altered refuses the run.
 """
 
 import json
-import os
 from datetime import date
 
 from tradebot import store, strictjson
@@ -28,8 +30,9 @@ CHECKPOINT = "readiness.json"
 RETRYING, RESOLVED = "retrying", "resolved"
 
 _COMMON = {"n": int, "previous": (str, NONE), "kind": str}
+_HASHES = {"coverage_sha256": (str, NONE), "seal_sha256": (str, NONE)}
 _BODIES = {
-    "genesis": {"m0_sha256": str},
+    "genesis": {"m0_sha256": str, "sessions": ListOf({"date": str} | _HASHES)},
     "m2": {"cat_per_share": str},
     "session": {
         "date": str,
@@ -37,11 +40,17 @@ _BODIES = {
         "outcome": (str, NONE),
         "distrusted": bool,
         "seal_sha256": (str, NONE),
+        "read": _HASHES,
     },
-    "trigger": {
-        "trigger_session": int,
+    "evaluation": {
+        "number": int,
+        "triggers": bool,
+        "strategies": ListOf(
+            {"model": str, "variant": str, "trades": int, "sample_days": int, "status": str}
+        ),
+        "sessions": ListOf({"date": str, "number": int, "status": str}),
         "sample": ListOf({"date": str, "completion_log_sha256": str}),
-        "counts": Open(trigger_session=int, strategies=list, sessions=list),
+        "inputs": ListOf({"date": str} | _HASHES),
     },
 }
 
@@ -54,10 +63,18 @@ class Ledger:
     def __init__(self, permit: Permit, raw: bytes, entries: list[dict], head: str):
         self._permit, self._raw, self.entries, self.head = permit, raw, entries, head
 
+    def evaluations(self) -> list[dict]:
+        return [e for e in self.entries if e["kind"] == "evaluation"]
+
     @property
     def trigger(self) -> dict | None:
+        """The evaluation that found S*."""
         last = self.entries[-1]
-        return last if last["kind"] == "trigger" else None
+        return last if last["kind"] == "evaluation" and last["triggers"] else None
+
+    def listed(self) -> dict[date, dict]:
+        """The sessions the genesis entry found."""
+        return {date.fromisoformat(e["date"]): e for e in self.entries[0]["sessions"]}
 
     @property
     def cat_per_share(self) -> str | None:
@@ -112,13 +129,20 @@ def _read(permit: Permit, name: str) -> bytes:
         raise _refused(f"{name} is missing or unreadable") from None
 
 
-def initialise(permit: Permit) -> None:
-    """Once, before the first evaluation. Refused if either file exists."""
+# Any of these means readiness has run before.
+_OUTPUTS = (LEDGER, CHECKPOINT, "readiness-selection*", "readiness-exclusion*")
+
+
+def initialise(permit: Permit, sessions: list[dict]) -> None:
+    """Once. `sessions` are those already recorded. Refused if any evaluation output
+    exists. After every output has been deleted on purpose, whether to start again is a
+    founder decision, not something to run this for."""
     m0 = permit.require_m0()
-    for name in (LEDGER, CHECKPOINT):
-        if os.path.lexists(_path(permit, name)):
+    for name in _OUTPUTS:
+        if any(permit.paths.shadow.glob(name)):
             raise _refused(f"{name} already exists; it is never started again")
     body = {"n": 0, "previous": None, "kind": "genesis", "m0_sha256": m0.sha256}
+    body["sessions"] = sessions
     line, head = _line(body)
     store.write_once(permit, _path(permit, LEDGER), line)
     Ledger(permit, line, [body], head).checkpoint({})
@@ -146,12 +170,19 @@ def load(permit: Permit) -> Ledger:
                 or document["sha256"] != manifest_hash(body)
             ):
                 raise _refused("the chain is broken")
-            if (kind == "genesis") != (n == 0) or (entries and entries[-1]["kind"] == "trigger"):
+            if (kind == "genesis") != (n == 0) or (entries and entries[-1].get("triggers")):
                 raise _refused("an entry is out of place")
             if kind == "session":
                 date.fromisoformat(body["date"])
                 if body["state"] not in (RETRYING, RESOLVED):
                     raise _refused("an unknown state")
+            if kind == "evaluation":
+                done = sum(e["kind"] == "evaluation" for e in entries)
+                if body["number"] != done + 1:
+                    raise _refused("an evaluation is out of order")
+            if kind == "genesis":
+                for listed in body["sessions"]:
+                    date.fromisoformat(listed["date"])
             head = document["sha256"]
             entries.append(body)
             heads.append(head)

@@ -42,6 +42,22 @@ This replaces round 1's selection file and the exclusion files described above (
 - **One reader** (`strictjson.loads`): duplicate keys, malformed text and wrong shape raise `IntegrityError` only. Used for M0, M2, the B4 fit, coverage records, seals, the ledger, the checkpoint, the provisional file, the dashboard's files, and the JSON columns of the shadow log. Not routed: API response bodies, calibration, and the recorder's own `model_status.json` read, which neither the evaluator nor the dashboard performs.
 - Tests delete, alter, duplicate-key and garble each persisted file before and after a trigger, and run the real after-close retries.
 
+## Review round 3: frozen inputs and final evaluations
+
+This supersedes round 2's description where they differ.
+
+- **Frozen inputs.** `sealed.evidence` reads a session's coverage record and seal once each; the entries, the named hash and the hashes of the bytes all come from those reads. The ledger, B4 fit and coverage listing are read once per run. Each evaluation entry stores every covered session's input hashes; `check_selected_seals` compares the seal bytes with the hash stored there.
+- **Final evaluations.** Each §7.6 evaluation is one ledger entry, appended in session order and never recomputed. S\* is the entry marked `triggers`. A resolved session found wrong later stays resolved and is excluded from later evaluations only. An unresolved one keeps the five-close wait.
+- **Complete inputs.** A record that is resolved or a sample day without naming a seal is rejected. A named seal, a genesis-listed file, a file the ledger holds, the shadow log or a sample day's quotes missing refuses the run, the first run included. S\* is refused unless every session it covers is resolved with a seal hash.
+- **`--init`** refuses if any ledger, checkpoint, selection or exclusion file exists, and lists the sessions already recorded in the genesis entry.
+
+Judgement calls for review:
+
+- A terminally **unsealable** session has no seal hash by definition and does not block S\* (§1.7: no later evaluation waits on it). Every other covered session needs one.
+- A session whose record never named a readable seal hash blocks S\* for good: the run refuses and needs a person to look.
+- The shadow log and quote files are checked for presence and read from one copy, but their hashes are not stored: after-close seals only the completion log.
+- The after-close job still stops on a damaged older coverage record (review suggestion, not changed).
+
 ## Acceptance criteria
 
 1. **Fixtures end to end.** Synthetic shadow-log rows, the real after-close seal and coverage code, then the evaluator reproduce Appendix A3+A4 (39 @ 50.02, stop 49.94, day −$3.17) and A6 / fixture 27 (imputed close, −$1.25, excluded by coverage). A round-trip uses rows written by the real `SessionRunner`. B1 reproduces the §5.2 example ($0.13). The frozen B4 fit scores bit-for-bit like the fit.
@@ -74,14 +90,14 @@ none
 Executive actions after merge, outside session hours:
 
 1. Update the main checkout, run `scripts/dashboard build`, restart the dashboard (`scripts/dashboard install`).
-2. Run `scripts/evaluate-sessions --init` **once**.
+2. Run `scripts/evaluate-sessions --init` **once** (it lists the sessions already recorded, such as 2026-12-04).
 3. Run `scripts/evaluate-sessions` after each after-close. It prints counts only. **Do not open, print or copy `~/.config/trade-bot-5000/provisional.json`**, and do not load the Provisional tab or `/api/provisional`.
 
 ## Limitations and follow-ups
 
 - Unverified on the real log, M0 and B4 files. If the first real run fails it prints only the exception type, on purpose. Debug it without printing values (a traceback or a `repr` of a case, position or tick would contaminate the test).
 - The §7 statistics and the final run are not built. B1 is implemented and wired (`evaluate.b1`) but nothing outputs it.
-- The ledger and its checkpoint are local files. Someone who rewrites both consistently, or deletes both and runs `--init`, could restart readiness. Execution quote files are checked for presence, not hashed.
+- The ledger and its checkpoint are local files. Someone who rewrites both consistently, or deletes both and runs `--init`, could restart readiness; recovering from a deliberate deletion is a founder decision.
 - The §6.2 page's fees are not rounded up by day (the page says so).
 - Every run recomputes from scratch. Run time grows with sessions; on guessed real quote volumes, 20 sessions could take tens of minutes. It runs niced and should not overlap a session. B2 grows faster than linearly with trades.
 - Execution quotes are the feed M0 records (SIP). IEX execution quotes are used only if M0 says `iex`.

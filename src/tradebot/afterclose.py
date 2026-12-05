@@ -147,6 +147,12 @@ def sealed_completions(paths: Paths, day: date) -> list[list]:
         raise
     except Exception as error:
         raise SealError(f"no readable sealed log for {day}: {type(error).__name__}") from None
+    return verify_seal(raw, wanted, day)
+
+
+def verify_seal(raw: bytes, wanted: str, day: date) -> list[list]:
+    """The entries of these seal bytes, or SealError unless they hash to `wanted` and are
+    completely readable."""
     if hashlib.sha256(raw).hexdigest() != wanted:
         raise SealError(f"the sealed log of {day} does not match its hash")
     return _parse_seal(raw, day)
