@@ -61,4 +61,4 @@ About 80 tool calls.
 
 ## Changes
 
-none
+- 2026-12-04 (executive): the session LaunchAgent template in `scripts/shadow-schedule` may change to `ProcessType` = `Interactive` (the after-close job stays `Standard`). This is a scheduling setting, not a rule change. The live job is reinstalled by the executive after merge.
