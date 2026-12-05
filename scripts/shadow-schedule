@@ -47,9 +47,11 @@ xml() {
   printf '%s' "$t"
 }
 
-# plist LABEL HOUR MINUTE SUBCOMMAND LOGSUFFIX
+# plist LABEL HOUR MINUTE SUBCOMMAND LOGSUFFIX PROCESSTYPE
+# The session job is Interactive: under Standard macOS fires its timers up to 150 ms late,
+# and price calls have 100 ms (T-0013).
 plist() {
-  local label=$1 hour=$2 minute=$3 sub=$4 suffix=$5 days='' d
+  local label=$1 hour=$2 minute=$3 sub=$4 suffix=$5 type=$6 days='' d
   for d in 1 2 3 4 5; do
     days="$days    <dict><key>Weekday</key><integer>$d</integer><key>Hour</key><integer>$hour</integer><key>Minute</key><integer>$minute</integer></dict>
 "
@@ -75,7 +77,7 @@ plist() {
   <key>StartCalendarInterval</key>
   <array>
 $days  </array>
-  <key>ProcessType</key><string>Standard</string>
+  <key>ProcessType</key><string>$type</string>
 </dict>
 </plist>
 EOF
@@ -85,8 +87,8 @@ install() {
   local off
   off=$(offset)
   mkdir -p "$agents"
-  plist "${labels[0]}" $((8 - off)) 25 run '' >"$agents/${labels[0]}.plist"
-  plist "${labels[1]}" $((16 - off)) 25 after-close -after >"$agents/${labels[1]}.plist"
+  plist "${labels[0]}" $((8 - off)) 25 run '' Interactive >"$agents/${labels[0]}.plist"
+  plist "${labels[1]}" $((16 - off)) 25 after-close -after Standard >"$agents/${labels[1]}.plist"
   local l
   for l in "${labels[@]}"; do
     "$launchctl" bootout "$domain/$l" >/dev/null 2>&1 || true

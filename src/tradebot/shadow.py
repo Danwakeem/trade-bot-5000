@@ -4,6 +4,8 @@ Shadow mode places NO ORDERS: there is no broker, order type or trading request 
 """
 
 import argparse
+import contextlib
+import gc
 import logging
 import multiprocessing
 import os
@@ -55,6 +57,11 @@ from tradebot.shadowlog import ShadowLog
 PRICE_WORKERS = 4 * len(SYMBOLS) * 2  # peak: 80 price calls at one bar close (plan §8.4)
 WARM_BEFORE = timedelta(seconds=8)
 FINALIZE_AFTER = timedelta(seconds=4)
+# Never sleep up to an event on one long timer: macOS under launchd fires those up to
+# 150 ms late (T-0013), which loses a whole bar unless a frame happens to wake the driver.
+NEAR_S = 0.4  # from this long before an event, wait in short slices
+SLICE_S = 0.001
+COLLECT_PHASE = timedelta(seconds=30)  # after each minute: as far from tau and kappa as can be
 HISTORY_SESSIONS = 25  # at least the 20 earlier full sessions rel_volume_5m needs
 SMOKE_BUDGET_USD = 0.05
 
@@ -92,7 +99,11 @@ class Classifier:
 
 
 class Dispatcher:
-    """One thread and connection per concurrent price call, and one news worker per model."""
+    """One thread and connection per concurrent price call, and one news worker per model.
+
+    Price requests are WRITTEN by the dispatching thread, one after another, on the
+    connections `warm` opened; the threads only wait for the answers. Waking 80 threads
+    to send at once made them queue for the interpreter lock (T-0013)."""
 
     def __init__(
         self,
@@ -105,50 +116,77 @@ class Dispatcher:
         self._make_caller, self._inbox, self._clock = make_caller, inbox, clock
         self._classifier = classifier
         self._queues = [queue.SimpleQueue() for _ in range(workers)]
+        self._callers = [make_caller() for _ in range(workers)]
+        # Items handed to each worker and not finished. Only the dispatching thread adds,
+        # so at zero its caller is not in use.
+        self._busy = [0] * workers
+        self._busy_lock = threading.Lock()
         self._threads = [
-            threading.Thread(target=self._price_worker, args=(q,), daemon=True)
-            for q in self._queues
+            threading.Thread(target=self._price_worker, args=(n,), daemon=True)
+            for n in range(workers)
         ]
         self._news_threads: list[threading.Thread] = []
         self._stop_news = threading.Event()
         for thread in self._threads:
             thread.start()
 
-    def _price_worker(self, jobs: queue.SimpleQueue) -> None:
-        caller = self._make_caller()
+    def _price_worker(self, n: int) -> None:
+        caller, items = self._callers[n], self._queues[n]
         while True:
-            item = jobs.get()
+            item = items.get()
             if item is None:
                 caller.close()
                 return
-            job, runner = item if item != "warm" else ("warm", None)
-            if job == "warm":
-                caller.warm()
-                continue
-            self._call(caller, runner, job)
+            try:
+                item()
+            except Exception as error:  # a thread that dies would lose every later call
+                print(f"price worker error: {error_class(error)}", file=sys.stderr)
+            finally:
+                with self._busy_lock:
+                    self._busy[n] -= 1
+
+    def _hand(self, n: int, work: Callable[[], object]) -> None:
+        with self._busy_lock:
+            self._busy[n] += 1
+        self._queues[n].put(work)
+
+    def _arguments(self, runner, job) -> dict:
+        """The receipt time and the publication share the inbox lock: receipt order."""
+        return {
+            "may_send": lambda at: runner.may_send(job, at),
+            "publish": lambda outcome: self._publish(runner, job, outcome),
+            "lock": self._inbox.lock,
+            "sending": runner.send_lock(job),
+        }
 
     def _call(self, caller, runner, job) -> None:
-        """The receipt time and the publication share the inbox lock: receipt order."""
-        caller.call(
-            job.body,
-            may_send=lambda at: runner.may_send(job, at),
-            publish=lambda outcome: self._publish(runner, job, outcome),
-            lock=self._inbox.lock,
-            sending=runner.send_lock(job),
-        )
+        caller.call(job.body, **self._arguments(runner, job))
 
     def _publish(self, runner, job, outcome) -> None:
         pending = self._classifier.submit(runner, job, outcome) if self._classifier else None
         self._inbox.put("result", job.kind, (job, outcome, pending), at=outcome.received_at)
 
     def warm(self) -> None:
-        for jobs in self._queues:
-            jobs.put("warm")
+        for n, caller in enumerate(self._callers):
+            self._hand(n, caller.warm)
 
     def dispatch(self, runner: SessionRunner, jobs: Sequence) -> None:
-        """In the given order, one per worker."""
-        for n, job in enumerate(jobs):
-            self._queues[n % len(self._queues)].put((job, runner))
+        """In the given order, one per worker. A caller that is idle and connected is
+        written to here; any other job is left whole to its worker, so that a handshake
+        never holds up the sends behind it."""
+        work, taken = [], set()
+        try:
+            for k, job in enumerate(jobs):
+                n = k % len(self._queues)
+                caller = self._callers[n]
+                if n not in taken and self._busy[n] == 0 and caller.ready():
+                    work.append((n, caller.begin(job.body, **self._arguments(runner, job))))
+                else:
+                    work.append((n, lambda c=caller, j=job: self._call(c, runner, j)))
+                taken.add(n)
+        finally:  # woken only when the writing is over; what was written is always read
+            for n, item in work:
+                self._hand(n, item)
 
     def start_news(self, runner: SessionRunner) -> None:
         for model in PINNED_MODELS:
@@ -172,8 +210,8 @@ class Dispatcher:
     def stop(self) -> None:
         """Wait for calls in flight; nothing new is started."""
         self._stop_news.set()
-        for jobs in self._queues:
-            jobs.put(None)
+        for items in self._queues:
+            items.put(None)
         for thread in self._threads + self._news_threads:
             thread.join(5)
 
@@ -249,7 +287,7 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
         when, action = pending[0]
         now = clock.now()  # read before draining: if over, the drain has all of `when`
         wait = (when - now).total_seconds()
-        timeout = 0 if wait < 0 else min(max(wait, 0.001), 0.2)
+        timeout = wait_slice(wait)
         if held:  # something may be waiting only for its classification
             timeout = min(timeout, 0.005)
         held += inbox.drain(timeout)
@@ -262,6 +300,42 @@ def drive(events: list[tuple], runner: SessionRunner, inbox: stream.Inbox, clock
             guarded(runner, action)
             pending.popleft()
     process(runner, held)
+
+
+def wait_slice(wait_s: float) -> float:
+    """How long the driver may block when its next event is `wait_s` away."""
+    if wait_s < 0:
+        return 0
+    return min(wait_s - NEAR_S, 0.2) if wait_s > NEAR_S + SLICE_S else SLICE_S
+
+
+@contextlib.contextmanager
+def collector_paused():
+    """No automatic garbage collection: a full one stops every thread for tens of
+    milliseconds, at any moment. `collect_events` collects between snapshots instead.
+    What exists now is set aside, so that those collections stay short."""
+    was_enabled = gc.isenabled()
+    gc.collect()
+    gc.freeze()
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+        if was_enabled:
+            gc.enable()
+
+
+def collect_events(session: Session, start: datetime, end: datetime) -> list[tuple]:
+    """A collection in the middle of every minute from `start` to `end`."""
+    minute = timedelta(minutes=1)
+    at = session.open + COLLECT_PHASE
+    at += -((at - start) // minute) * minute  # the first such instant not before `start`
+    events = []
+    while at < end:
+        events.append((at, gc.collect))
+        at += minute
+    return events
 
 
 def bar_events(
@@ -471,9 +545,11 @@ def run_session(
             while at < end:
                 events.append((at, check_clock))
                 at += timedelta(minutes=30)
+        events += collect_events(session, now, end)
         events.append((session.close, runner.close))
         events.append((end, lambda: None))
-        drive([e for e in events if e[0] <= end], runner, inbox, clock)
+        with collector_paused():
+            drive([e for e in events if e[0] <= end], runner, inbox, clock)
     finally:
         if stop_streams:
             stop_streams()

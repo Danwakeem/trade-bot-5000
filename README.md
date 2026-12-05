@@ -100,6 +100,14 @@ scripts/shadow-session smoke --smoke          # tiny live check on pre-window da
 - `run` also refuses a day that is not a regular session, a session that has closed, and an OpenRouter key without enough of its limit left for the session.
 - `smoke` replays a pre-window day (default 2026-10-15) with assumed receipt times, calls the real models and checks the stream code against Alpaca's test stream. `--smoke` never unlocks window dates.
 
+**Send timing** (plan §4.1 step 1.1: price calls leave within 100 ms of κ). The recorder is built so that nothing waits in that window: the driver sleeps up to an event in 1 ms slices (macOS under launchd fires long timers up to 150 ms late), writes every price request itself on connections opened 8 s earlier, and garbage collection runs only at :30 of each minute. `tests/dispatch_load.py` measures the real path under load, with no network or key, from synthetic quotes or a **copy** of a recorded day; it exits 1 if a send misses its budget:
+
+```bash
+uv run --locked python tests/dispatch_load.py --bars 10 --recorded COPY/recorded/date=D --scale 2
+```
+
+The session job is also installed with `ProcessType` `Interactive`, which fires timers about 8 ms late instead of 140 ms; after a change to `scripts/shadow-schedule`, reinstall with `scripts/shadow-schedule install`. A run from a terminal does not show launchd's timer or CPU behaviour; judge timing changes by running it as a temporary launchd job with `ProcessType` `Standard` (the worse case) and `Interactive`.
+
 Data lands under `data/` (gitignored, never commit it; `--data DIR` before the command, or `TRADEBOT_DATA`, moves it). Run it from the checkout whose `data/` you want to keep.
 
 | Path under `data/` | What it holds |

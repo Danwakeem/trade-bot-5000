@@ -157,6 +157,9 @@ class FakeCaller:
     def warm(self):
         pass
 
+    def ready(self):
+        return False
+
     def close(self):
         pass
 

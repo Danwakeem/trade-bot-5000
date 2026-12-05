@@ -739,24 +739,18 @@ class Connection:
 
 @pytest.mark.parametrize("offset", [-2, -1, 0, 1])
 def test_nothing_happens_between_the_send_check_and_the_write(monkeypatch, offset):
-    """The reviewer's gap: time passing while the watchdog starts."""
+    """The reviewer's gap: time passing before the write (here, while connecting)."""
     clock = SimulatedClock(SESSION.open)
     expiry = SESSION.open + timedelta(seconds=1)
     clock.set(expiry + offset * US)
 
-    class Timer:
-        def __init__(self, *args):
-            self.daemon = True
-
-        def start(self):
-            clock.advance(0.001)  # 1 microsecond
-
-        def cancel(self):
-            pass
-
-    monkeypatch.setattr(decision.threading, "Timer", Timer)
     connection = Connection(clock)
-    caller = PersistentCaller("k" * 20, clock, connect=lambda: connection)
+
+    def connect():
+        clock.advance(0.001)  # 1 microsecond
+        return connection
+
+    caller = PersistentCaller("k" * 20, clock, connect=connect)
     monkeypatch.setattr(caller, "_dead", lambda: connection.sock is None)
     result = caller.call(b"{}", may_send=lambda at: "unsent_expired" if at >= expiry else None)
     if offset + 1 >= 0:
@@ -1178,6 +1172,9 @@ def test_the_expensive_headline_case_on_the_real_clock(tmp_path, classifier):
     class Caller:
         def warm(self):
             pass
+
+        def ready(self):
+            return False
 
         def close(self):
             pass

@@ -709,6 +709,13 @@ class PersistentCaller:
         except Exception:
             self.close()
 
+    def ready(self) -> bool:
+        """True if a request can be written now, without a handshake."""
+        try:
+            return self._connection is not None and not self._dead()
+        except (OSError, ValueError):  # `select` on a broken socket
+            return False
+
     def call(
         self,
         body: bytes,
@@ -717,7 +724,19 @@ class PersistentCaller:
         lock: AbstractContextManager | None = None,
         sending: AbstractContextManager | None = None,
     ) -> CallOutcome:
-        """POST once.
+        """POST once: `begin`, then wait for the answer."""
+        return self.begin(body, may_send, publish, lock, sending)()
+
+    def begin(
+        self,
+        body: bytes,
+        may_send: Callable[[datetime], str | None] | None = None,
+        publish: Callable[["CallOutcome"], None] | None = None,
+        lock: AbstractContextManager | None = None,
+        sending: AbstractContextManager | None = None,
+    ) -> Callable[[], "CallOutcome"]:
+        """Write the request and return what waits for its answer, which may be called
+        from another thread. Nothing else may use this caller until that has returned.
 
         `may_send(e)` is asked at the send instant and returns why not to send, if not.
         The receipt time is read and the outcome published while holding `lock`, so that
@@ -732,48 +751,13 @@ class PersistentCaller:
                 publish(outcome)
             return outcome
 
-        def unsent(reason: str) -> CallOutcome:
+        def unsent(reason: str) -> Callable[[], CallOutcome]:
             with lock:
-                return finish(CallOutcome(None, None, None, None, None, reason))
+                outcome = finish(CallOutcome(None, None, None, None, None, reason))
+            return lambda: outcome
 
-        sent_at = None
-        watchdog = None
-        try:
-            self.warm()
-            if self._connection is None:
-                return unsent("unsent_no_connection")
-            sock = self._connection.sock
-            headers = {
-                "Authorization": f"Bearer {self._key}",
-                "Content-Type": "application/json",
-            }
-            watchdog = threading.Timer((TIMEOUT_MS + 1) / 1000, _shutdown, [sock])
-            watchdog.daemon = True
-            watchdog.start()
-            with sending or nullcontext():
-                now = self._clock.now()
-                refusal = may_send(now) if may_send else None
-                if not refusal:
-                    sent_at = now
-                    self._connection.request("POST", PATH, body=body, headers=headers)
-            if refusal:
-                return unsent(refusal)
-            response = self._connection.getresponse()
-            data = response.read(MAX_BODY + 1)
-            with lock:
-                # THE receipt stamp: taken once the body is read, before anything looks at
-                # it. Eligibility uses only this and `sent_at`.
-                received_at = self._clock.now()
-                if len(data) > MAX_BODY or not response.isclosed():
-                    self.close()
-                if received_at - sent_at > timedelta(milliseconds=TIMEOUT_MS):
-                    self.close()
-                    return finish(CallOutcome(sent_at, None, None, None, None, "timeout"))
-                latency = (received_at - sent_at) / timedelta(milliseconds=1)
-                return finish(
-                    CallOutcome(sent_at, received_at, latency, response.status, data, None)
-                )
-        except Exception as error:  # fail closed; messages are dropped
+        def failed(error: Exception, sent_at: datetime | None) -> CallOutcome:
+            """Fail closed; messages are dropped."""
             timed_out = isinstance(error, TimeoutError) or (
                 sent_at is not None
                 and self._clock.now() - sent_at >= timedelta(milliseconds=TIMEOUT_MS)
@@ -787,9 +771,58 @@ class PersistentCaller:
                 reason = f"client_error:{error_class(error)}"
             with lock:
                 return finish(CallOutcome(sent_at, None, None, None, None, reason))
-        finally:
-            if watchdog is not None:
+
+        sent_at = None
+        try:
+            self.warm()
+            if self._connection is None:
+                return unsent("unsent_no_connection")
+            sock = self._connection.sock
+            headers = {
+                "Authorization": f"Bearer {self._key}",
+                "Content-Type": "application/json",
+            }
+            with sending or nullcontext():
+                now = self._clock.now()
+                refusal = may_send(now) if may_send else None
+                if not refusal:
+                    sent_at = now
+                    self._connection.request("POST", PATH, body=body, headers=headers)
+            if refusal:
+                return unsent(refusal)
+        except Exception as error:
+            outcome = failed(error, sent_at)
+            return lambda: outcome
+
+        def receive() -> CallOutcome:
+            # Started here, not before the write: starting a thread is too slow for the
+            # send path. The write itself is bounded by the socket timeout.
+            left = timedelta(milliseconds=TIMEOUT_MS + 1) - (self._clock.now() - sent_at)
+            watchdog = threading.Timer(max(left.total_seconds(), 0), _shutdown, [sock])
+            watchdog.daemon = True
+            try:
+                watchdog.start()
+                response = self._connection.getresponse()
+                data = response.read(MAX_BODY + 1)
+                with lock:
+                    # THE receipt stamp: taken once the body is read, before anything looks at
+                    # it. Eligibility uses only this and `sent_at`.
+                    received_at = self._clock.now()
+                    if len(data) > MAX_BODY or not response.isclosed():
+                        self.close()
+                    if received_at - sent_at > timedelta(milliseconds=TIMEOUT_MS):
+                        self.close()
+                        return finish(CallOutcome(sent_at, None, None, None, None, "timeout"))
+                    latency = (received_at - sent_at) / timedelta(milliseconds=1)
+                    return finish(
+                        CallOutcome(sent_at, received_at, latency, response.status, data, None)
+                    )
+            except Exception as error:
+                return failed(error, sent_at)
+            finally:
                 watchdog.cancel()
+
+        return receive
 
 
 def _shutdown(sock) -> None:
