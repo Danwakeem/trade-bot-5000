@@ -1255,6 +1255,7 @@ def test_an_ordinary_reply_ready_35ms_before_sigma_is_always_eligible(tmp_path, 
             seen += before - len(held)
         for thread in threads:
             thread.join()
+        dispatcher.stop()  # its senders, or 25 runs leave 100 threads behind
         ordinary = outcomes[second.seq]
         verdict = eligible(kappa, sigma, ordinary.sent_at, ordinary.received_at)
         if verdict != (True, None):
