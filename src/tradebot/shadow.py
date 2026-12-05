@@ -202,10 +202,7 @@ class Dispatcher:
 
     def _sender(self, model: str) -> None:
         while (item := self._outboxes[model].get()) is not None:
-            try:
-                self._write(self._pools[model], *item)
-            except Exception as error:
-                print(f"price sender error: {error_class(error)}", file=sys.stderr)
+            self._write(self._pools[model], *item)
 
     def _take(self, pool: list[_Slot]) -> _Slot | None:
         """A warm connection. One found closed is dropped, to be rebuilt by `warm`."""
@@ -214,64 +211,96 @@ class Dispatcher:
                 if slot.state != "ready":
                     continue
                 slot.state = "taken"
-            if slot.caller.ready():
+            try:
+                usable = slot.caller.ready()
+            except Exception:
+                usable = False
+            if usable:
                 return slot
             self._drop(slot)
         return None
 
     def _drop(self, slot: _Slot) -> None:
-        slot.caller.close()
-        with self._lock:
-            slot.state = "cold"
-
-    def _write(self, pool: list[_Slot], runner, jobs: Sequence) -> None:
-        unsent, pending = [], []
-        for job in jobs:
-            slot = self._take(pool)
-            if slot is None:
-                unsent.append((job, "unsent_late"))
-                continue
-            try:
-                send = slot.caller.start(job.body, lambda at, j=job: runner.may_send(j, at))
-            except Exception as error:
-                print(f"price request error: {error_class(error)}", file=sys.stderr)
-                self._drop(slot)
-                unsent.append((job, "unsent_late"))
-                continue
-            if isinstance(send, str):
-                with self._lock:
-                    slot.state = "ready"
-                unsent.append((job, send))
-            elif not self._push(runner, job, slot, send):
-                pending.append((job, slot, send))
-        while pending:  # sockets that were full: until kappa+100, beside one another
-            select.select([], [send.sock for _, _, send in pending], [], 0.002)
-            waiting = []
-            for job, slot, send in pending:
-                why = runner.may_send(job, self._clock.now())
-                if why:
-                    self._drop(slot)  # part of a request may be in it
-                    unsent.append((job, why))
-                elif not self._push(runner, job, slot, send):
-                    waiting.append((job, slot, send))
-            pending = waiting
-        for job, why in unsent:
-            with self._inbox.lock:
-                self._publisher(runner, job)(CallOutcome(None, None, None, None, None, why))
-
-    def _push(self, runner, job, slot: _Slot, send) -> bool:
-        """True when there is nothing more to write: written, or broken."""
         try:
-            if not send.push():
-                return False
+            slot.caller.close()
         except Exception as error:
-            publish = self._publisher(runner, job)
-            slot.caller.failed(error, send.sent_at, publish, self._inbox.lock)
+            print(f"price close error: {error_class(error)}", file=sys.stderr)
+        finally:
             with self._lock:
                 slot.state = "cold"
-            return True
+
+    def _write(self, pool: list[_Slot], runner, jobs: Sequence) -> None:
+        """Whatever raises, every job gets one outcome and no connection stays taken."""
+        unsent: dict[int, str] = {}  # published once nothing more is to be written
+        held: dict[int, tuple] = {}  # (slot, send): taken here and not yet handed on
+        done: set[int] = set()  # the connection's side publishes, or has
+        broke = "client_error:unknown"
+        try:
+            for k, job in enumerate(jobs):
+                slot = self._take(pool)
+                if slot is None:
+                    unsent[k] = "unsent_no_connection"
+                    continue
+                held[k] = (slot, None)
+                try:
+                    send = slot.caller.start(job.body, lambda at, j=job: runner.may_send(j, at))
+                except Exception as error:
+                    print(f"price request error: {error_class(error)}", file=sys.stderr)
+                    self._drop(held.pop(k)[0])
+                    unsent[k] = f"client_error:{error_class(error)}"
+                    continue
+                if isinstance(send, str):  # refused: nothing written, the connection is good
+                    del held[k]
+                    with self._lock:
+                        slot.state = "ready"
+                    unsent[k] = send
+                    continue
+                held[k] = (slot, send)
+                self._push(runner, job, k, held, done)
+            while held:  # sockets that were full: until kappa+100, beside one another
+                select.select([], [send.sock for _, send in held.values()], [], 0.002)
+                for k in list(held):
+                    self._push(runner, jobs[k], k, held, done, retry=True, unsent=unsent)
+        except Exception as error:
+            broke = f"client_error:{error_class(error)}"
+            print(f"price sender error: {error_class(error)}", file=sys.stderr)
+        finally:
+            for k, job in enumerate(jobs):
+                if k in done:
+                    continue
+                sent_at = None
+                if k in held:
+                    slot, send = held.pop(k)
+                    sent_at = getattr(send, "sent_at", None)
+                    self._drop(slot)
+                outcome = CallOutcome(sent_at, None, None, None, None, unsent.get(k, broke))
+                try:
+                    with self._inbox.lock:
+                        self._publisher(runner, job)(outcome)
+                except Exception as error:  # the rest are still published
+                    print(f"price publish error: {error_class(error)}", file=sys.stderr)
+
+    def _push(self, runner, job, k, held, done, retry=False, unsent=None) -> None:
+        """One attempt at what is held for job `k`; it stays held if the socket is full."""
+        slot, send = held[k]
+        try:
+            if retry and (why := runner.may_send(job, self._clock.now())):
+                del held[k]
+                unsent[k] = why
+                self._drop(slot)  # part of a request may be in it
+                return
+            if not send.push():
+                return
+        except Exception as error:  # as `call` records it: connection_error, client_error
+            slot.caller.failed(error, send.sent_at, self._publisher(runner, job), self._inbox.lock)
+            del held[k]
+            done.add(k)
+            with self._lock:
+                slot.state = "cold"
+            return
         slot.work.put(partial(self._receive, runner, job, send.sent_at))
-        return True
+        del held[k]
+        done.add(k)
 
     # --- results and news ------------------------------------------------------------
 

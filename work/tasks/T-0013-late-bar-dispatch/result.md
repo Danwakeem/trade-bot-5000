@@ -10,7 +10,7 @@ author: worker
 Three changes, none to a plan rule:
 
 1. **Timers:** the driver sleeps only until 400 ms before an event, then waits in 1 ms slices.
-2. **Send path (revised after the failed review):** the driver only puts each model's calls on that model's queue and touches no socket. One sender thread per model writes them, non-blocking, on connections already warm. A socket that cannot take its bytes waits in `select` beside the others until κ+100 ms, then is dropped and the call is `unsent_late`. Each connection's own thread does everything that can block (TCP, TLS, reading the reply). A call with no warm connection of its model is `unsent_late`; nothing connects in order to send. Readiness is checked at κ−8 s and again at κ−2 s, which also rebuilds dropped connections. News and calibration use `PersistentCaller.call`, whose behaviour is unchanged.
+2. **Send path (revised after the failed review):** the driver only puts each model's calls on that model's queue and touches no socket. One sender thread per model writes them, non-blocking, on connections already warm. A socket that cannot take its bytes waits in `select` beside the others until κ+100 ms, then is dropped and the call is `unsent_late` (a missed deadline only). Each connection's own thread does everything that can block (TCP, TLS, reading the reply). A call with no warm connection of its model is `unsent_no_connection`; nothing connects in order to send. A request that cannot be built, or anything that raises, is `client_error:<type>` (a broken write stays `connection_error`); every call of a batch publishes one outcome and no connection stays marked in use. Eligibility is unaffected by these labels. Readiness is checked at κ−8 s and again at κ−2 s, which also rebuilds dropped connections. News and calibration use `PersistentCaller.call`, whose behaviour is unchanged.
 3. **GC:** automatic collection is off during the session; a full collection runs at :30 of each minute.
 
 The first version of change 2 had the driver write every request itself. The reviewer showed that one stalled socket then cost 79 other calls (and a reconnect race put setup on the driver). It is gone.
@@ -73,9 +73,11 @@ Load just before κ did not differ (median 349 against 324 quotes in the last 50
 | fault in one connection | result |
 | --- | --- |
 | prewarmed socket full, never drains (the reviewer's case; connection 0, 1 and 19) | that call `unsent_late`, 79 sent |
-| closed by the server after the last check | that call `unsent_late`, 79 sent, no connect |
-| setup that does not finish | that call `unsent_late`, 79 sent, no connect |
+| closed by the server after the last check | that call `unsent_no_connection`, 79 sent, no connect |
+| setup that does not finish | that call `unsent_no_connection`, 79 sent, no connect |
 | TLS socket full | `push` reports not written, without blocking |
+
+A raise in `may_send`, the write or `select` during a retry, or while building a request, gives that call `client_error`, publishes all 80 and leaves every connection usable on the next bar.
 
 In the first three the peak bar leaves no spare connection in that model. With fewer calls, a spare warm connection of the model takes the call instead.
 
@@ -106,8 +108,8 @@ None. After the merge, for the executive: update the main checkout, then run `sc
 
 ## Limitations and follow-ups
 
-- The unexplained off-processor stall above. After each session check `unsent_late`, distinguishing whole from partial bars.
-- The reproduction answers locally; nothing was sent to OpenRouter. One TLS handshake to `openrouter.ai` with no request or key showed TLS 1.2 and an idle connection not readable after 8 s. If OpenRouter's connections did read as closed, those calls would now be `unsent_late`, not slow: **check Monday's first bar**.
+- The unexplained off-processor stall above. After each session check `unsent_late` and `unsent_no_connection`, distinguishing whole from partial bars.
+- The reproduction answers locally; nothing was sent to OpenRouter. One TLS handshake to `openrouter.ai` with no request or key showed TLS 1.2 and an idle connection not readable after 8 s. If OpenRouter's connections did read as closed, those calls would now be `unsent_no_connection`, not slow: **check Monday's first bar**.
 - `sent_at` is stamped at the send-rule check, immediately before the first write, as before. The rule is checked again before every retry, so no byte is offered to a socket after κ+100 ms; the kernel's own transmission time is not observed.
 - "Written" means accepted by the socket. A connection whose peer vanished silently accepts the write and that one call times out.
 - A deadline expiry may be recorded up to a timer's lateness after κ+100 ms; nothing is written then.

@@ -13,6 +13,7 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import dispatch_load
 import pytest
@@ -138,7 +139,7 @@ class PairConnection(http.client.HTTPConnection):
         self.sock = self.peer.near
 
 
-def fan_out(fault=None, slot=0, per_model=20):
+def fan_out(fault=None, slot=0, per_model=20, rules_type=Rules, after=None):
     """The peak bar: 80 calls, 20 for each model. `fault` spoils one connection of the
     first model. Returns the rules, the outcomes, the dispatch time and who connected."""
     clock = SteadyClock()
@@ -153,6 +154,8 @@ def fan_out(fault=None, slot=0, per_model=20):
         peers = [Peer(stalled=faulty == "stalled")]
 
         def connect():
+            if peers[-1].near.fileno() < 0:  # dropped: the next connection is a good one
+                peers.append(Peer())
             if len(peers) > 1 or faulty != "never connects":
                 return PairConnection(peers[-1], connected)
             return PairConnection(peers[-1], connected, slow_s=3)
@@ -175,7 +178,7 @@ def fan_out(fault=None, slot=0, per_model=20):
     before = len(connected)
     kappa = clock.now()
     jobs = [Job(m, k * 100 + n, kappa) for k, m in enumerate(PINNED_MODELS) for n in range(20)]
-    rules = Rules(clock)
+    rules = rules_type(clock)
     began = time.perf_counter()
     dispatcher.dispatch(rules, jobs)
     took_ms = (time.perf_counter() - began) * 1000
@@ -187,6 +190,8 @@ def fan_out(fault=None, slot=0, per_model=20):
             assert job.n not in outcomes
             outcomes[job.n] = outcome
     during = connected[before:]
+    if after:
+        after(dispatcher)
     dispatcher.stop()
     return rules, outcomes, took_ms, during
 
@@ -241,17 +246,70 @@ def test_a_stalled_tls_write_is_given_up_at_the_deadline_without_blocking(tmp_pa
     accepted[0].close()
 
 
+@pytest.mark.parametrize("where", ["may_send", "push", "select"])
+def test_a_raise_while_retrying_still_publishes_all_and_frees_the_connection(where, monkeypatch):
+    def boom(*args):
+        raise RuntimeError("synthetic")
+
+    asked: list = []
+
+    class Raising(Rules):
+        def may_send(self, job, at):
+            if job.n == 0:
+                asked.append(at)
+                if where == "may_send" and len(asked) > 1:  # the first is `start`'s
+                    boom()
+            return super().may_send(job, at)
+
+    plain = Send.push
+    tries: list = []
+
+    def push(send):
+        done = plain(send)
+        if not done:
+            tries.append(send)
+            if where == "push" and len(tries) > 1:
+                boom()
+        return done
+
+    monkeypatch.setattr(Send, "push", push)
+    if where == "select":  # not one job's error: the whole retry loop ends
+        monkeypatch.setattr(shadow, "select", SimpleNamespace(select=boom))
+
+    def next_bar(dispatcher):
+        warm_up(dispatcher, 80)  # every connection comes back, the spoilt one included
+
+    rules, outcomes, _, _ = fan_out("stalled", 0, rules_type=Raising, after=next_bar)
+    assert len(outcomes) == 80  # `fan_out` also refuses a second outcome for a call
+    assert failures(outcomes) == {0: "client_error:RuntimeError"}
+    assert len(rules.sent) == 80 and max(at for n, at in rules.sent.items() if n) < 60
+
+
+def test_a_request_that_cannot_be_built_is_a_client_error(monkeypatch):
+    plain = PersistentCaller.start
+
+    def start(self, body, may_send=None):
+        if body == b"0":
+            raise RuntimeError("synthetic")
+        return plain(self, body, may_send)
+
+    monkeypatch.setattr(PersistentCaller, "start", start)
+    rules, outcomes, _, _ = fan_out(after=lambda d: warm_up(d, 80))
+    assert failures(outcomes) == {0: "client_error:RuntimeError"} and outcomes[0].sent_at is None
+    assert len(rules.sent) == 79
+
+
 def test_a_stale_connection_costs_only_its_call_and_nothing_connects_to_send():
     rules, outcomes, took_ms, during = fan_out("stale", slot=3)
     assert took_ms < 20 and during == []  # no TCP or TLS setup anywhere near kappa
-    assert list(failures(outcomes).values()) == ["unsent_late"]
+    assert list(failures(outcomes).values()) == ["unsent_no_connection"]
     assert len(rules.sent) == 79 and max(rules.sent.values()) < 60
 
 
 def test_a_connection_that_never_comes_up_delays_nothing():
     rules, outcomes, took_ms, during = fan_out("never connects", slot=0)
     assert took_ms < 20 and during == []
-    assert list(failures(outcomes).values()) == ["unsent_late"]
+    assert list(failures(outcomes).values()) == ["unsent_no_connection"]
     assert len(rules.sent) == 79 and max(rules.sent.values()) < 60
 
 
@@ -297,7 +355,7 @@ def test_a_dropped_connection_is_rebuilt_by_the_next_warm_not_by_a_call():
     end = time.monotonic() + 10
     while not (items := inbox.drain(0.01, everything=True)):
         assert time.monotonic() < end
-    assert items[0][3][1].failure == "unsent_late" and len(connected) == 4
+    assert items[0][3][1].failure == "unsent_no_connection" and len(connected) == 4
     warm_up(dispatcher, 4)  # the scheduled check before the next bar
     assert len(connected) == 8 and all(t is not threading.current_thread() for t in connected)
     dispatcher.stop()
