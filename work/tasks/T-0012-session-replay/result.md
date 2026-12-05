@@ -27,7 +27,7 @@ Changes to existing behaviour that need review:
 ## Review round 1: the five blockers
 
 1. **File location.** The writer takes no path. It publishes only `~/.config/trade-bot-5000/provisional.json`, refuses a symlink at `.config`, the folder or the file, refuses a `.git` (directory or file) in any ancestor, and renames atomically inside a directory opened with `O_NOFOLLOW`, mode 0600. The dashboard's `--provisional` option is removed.
-2. **S\* is fixed.** The first official evaluation that finds S\* creates `data/shadow/readiness-selection.json` once (`store.write_once`): M0 hash, CAT rate, counts, and each sample day's seal hash. Later runs report it and never recount or re-select. One that is unreadable, altered, or from another M0 or rate is refused, not replaced. `check_selected_seals` is the final run's integrity check over that sample. Before S\*, a mismatch excludes the session as before. Both sides are tested.
+2. **S\* is fixed.** The first official evaluation that finds S\* creates `data/shadow/readiness-selection.json` once (`store.write_once`): M0 hash, CAT rate, counts, and each sample day's seal hash. Later runs report it and never recount or re-select. One that is unreadable, altered, or from another M0 or rate is refused, not replaced. `check_selected_seals` is the final run's integrity check over that sample. Before S\*, a mismatch excludes the session. Both sides are tested. Every exclusion decided before S\* (mismatch, unsealable, coverage or support; also before M2) is written once to a numbered hash chain, `data/shadow/readiness-exclusion-NNNN.json` (session, reason, seal hash seen), and holds even if the seal is restored byte for byte.
 3. **Page and JSON.** The "Noise" column is gone; the noise note is fixed text. `tradebot.strictjson` refuses duplicate keys for the provisional file, the dashboard's coverage, model-status and readiness files (M0 already did), and M2, the B4 fit and the selection. The per-call `usage` cost is not parsed as JSON by the dashboard (SQL pattern match on our own recorder's column).
 4. **Ties.** Replies are ordered by (run, recorded `seq`), as live processing orders them. Across runs the run ID, which starts with its start time, comes first. Tested over six insertion orders with the mismatch dispatched first or last, with send times opposing `seq`.
 5. **`assert`.** M2 and the coverage record use explicit checks. A test runs the M2 check under `-O` and `-OO`, and another fails on any `assert` in `src/`.
@@ -55,7 +55,7 @@ Synthetic volume benchmark (scratch script, not committed): 10 symbols with 500,
 
 ## Test output
 
-`uv run --locked pytest`: `1920 passed`. Web: `Tests 8 passed (8)`. The full `scripts/ci-local` result is in a PR comment.
+`uv run --locked pytest`: all passing. Web: `Tests 8 passed (8)`. The full `scripts/ci-local` result is in a PR comment.
 
 ## Founder actions
 
@@ -70,7 +70,7 @@ Executive actions after merge, outside session hours:
 
 - Unverified on the real log, M0 and B4 files. If the first real run fails it prints only the exception type, on purpose. Debug it without printing values (a traceback or a `repr` of a case, position or tick would contaminate the test).
 - The §7 statistics and the final run are not built. B1 is implemented and wired (`evaluate.b1`) but nothing outputs it.
-- Before S\*, every run recomputes, so a seal that was bad and is later restored byte for byte would count again. §1.7 says "excluded from then on"; exclusions are not persisted.
+- Exclusion records are local files. Altering one, or removing one so that the chain or the reported count no longer fits, refuses the run; someone who also rewrites `readiness.json` could drop the newest records.
 - The §6.2 page's fees are not rounded up by day (the page says so).
 - Every run recomputes from scratch. Run time grows with sessions; on guessed real quote volumes, 20 sessions could take tens of minutes. It runs niced and should not overlap a session. B2 grows faster than linearly with trades.
 - Execution quotes are the feed M0 records (SIP). IEX execution quotes are used only if M0 says `iex`.

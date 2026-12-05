@@ -784,6 +784,77 @@ def test_a_selection_that_does_not_match_is_refused_not_replaced(tmp_path, monke
         assert path.read_bytes() == broken
 
 
+# --- exclusions are for good (§1.7) ------------------------------------------------------
+
+
+@pytest.mark.parametrize("m2", [False, True])
+def test_an_excluded_session_stays_excluded_when_its_seal_is_restored(tmp_path, m2):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.session(DAYS[1])
+    if m2:
+        study.m2()
+    seal = afterclose.seal_path(study.paths, DAYS[0])
+    good = seal.read_bytes()
+    tamper(study, DAYS[0])
+    bad = hashlib.sha256(seal.read_bytes()).hexdigest()
+    _, first, _ = run(study)
+    path = evaluate.exclusion_path(study.paths, 1)
+    body = json.loads(path.read_text())["body"]
+    assert (body["date"], body["reason"], body["seal_sha256"]) == (
+        DAYS[0].isoformat(), sealed.MISMATCHED, bad
+    )  # fmt: skip
+    record = path.read_bytes()
+
+    seal.write_bytes(good)  # byte for byte
+    assert sealed.session_status(study.paths, DAYS[0]).status == sealed.SAMPLE
+    _, second, _ = run(study)
+    assert unchanged(second) == unchanged(first)
+    assert second["sessions"][0]["status"] == sealed.MISMATCHED
+    assert (trades(second)["trades"], trades(second)["sample_days"]) == (1, 1)
+    ev = simulate(study)
+    assert [p.case[0] for p in ev.result.positions(JEV, Z)] == [DAYS[1]]
+    assert path.read_bytes() == record and not evaluate.exclusion_path(study.paths, 2).exists()
+
+
+def two_exclusions(root):
+    study = Study(root)
+    for day in DAYS[:2]:
+        study.session(day)
+        tamper(study, day)
+    run(study)
+    return study, [evaluate.exclusion_path(study.paths, n) for n in (1, 2)]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        lambda a, b: a.write_bytes(a.read_bytes().replace(b"2026-11-17", b"2026-11-19")),
+        lambda a, b: a.write_bytes(b"{}"),
+        lambda a, b: a.write_text('{"sha256": 1, ' + a.read_text()[1:]),  # duplicate key
+        lambda a, b: a.unlink(),  # a gap
+        lambda a, b: b.unlink(),  # cut short
+        lambda a, b: (a.unlink(), b.unlink()),
+        lambda a, b: b.write_bytes(a.read_bytes()),
+    ],
+)
+def test_a_tampered_exclusion_record_makes_the_evaluator_refuse(tmp_path, damage):
+    study, records = two_exclusions(tmp_path)
+    readiness = (study.paths.shadow / "readiness.json").read_bytes()
+    damage(*records)
+    with pytest.raises(GateError, match="exclusion records"):
+        run(study)
+    assert (study.paths.shadow / "readiness.json").read_bytes() == readiness
+
+
+def test_nothing_is_excluded_anew_after_s_star(tmp_path, monkeypatch):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    run(study)
+    tamper(study, DAYS[0])
+    run(study)
+    assert not evaluate.exclusion_path(study.paths, 1).exists()
+
+
 # --- tied receipts (step 1) --------------------------------------------------------------
 
 

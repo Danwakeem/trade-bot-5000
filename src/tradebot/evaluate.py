@@ -17,6 +17,7 @@ The statistics and the final run (§7) are a later task. NO ORDERS are ever plac
 """
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -29,6 +30,7 @@ from pathlib import Path
 
 from tradebot import b4, provisional, sealed, store, strictjson
 from tradebot import schedule as sch
+from tradebot.afterclose import seal_path
 from tradebot.alpaca_data import AlpacaData
 from tradebot.costs import ZERO, Costs, exact
 from tradebot.dashboard import snapshot
@@ -136,6 +138,91 @@ def calendar_sessions(calendar) -> list[Session]:
     return out
 
 
+# --- exclusions are for good (§1.7: "excluded from then on") -----------------------------
+#
+# Each exclusion decided before S* is written ONCE, as its own file in a numbered hash chain
+# beside the selection: `store.write_once` is atomic and never replaces. A record that is
+# altered or missing from the chain refuses the run. The count written with the counts
+# (`readiness.json`, and the selection) shows a chain cut short at its end.
+
+EXCLUDED = (sealed.NOT_SAMPLE, sealed.UNSEALABLE, sealed.MISMATCHED)
+_EXCLUSION_KEYS = {"n", "previous", "m0_sha256", "date", "reason", "seal_sha256"}
+
+
+def exclusion_path(paths: Paths, n: int) -> Path:
+    return paths.shadow / f"readiness-exclusion-{n:04d}.json"
+
+
+def load_exclusions(permit: Permit) -> tuple[dict[date, str], str | None]:
+    """(session -> reason, the chain's last hash). Anything but an intact chain is refused."""
+    paths = permit.paths
+    refused = GateError("the exclusion records are altered or incomplete")
+    out: dict[date, str] = {}
+    previous = None
+    try:
+        files = sorted(paths.shadow.glob("readiness-exclusion-*.json"))
+        for n, path in enumerate(files, 1):
+            if path != exclusion_path(paths, n) or path.is_symlink():
+                raise refused
+            document = strictjson.loads(path.read_bytes())
+            body = document["body"]
+            if set(document) != {"sha256", "body"} or set(body) != _EXCLUSION_KEYS:
+                raise refused
+            if document["sha256"] != manifest_hash(body):
+                raise refused
+            if body["n"] != n or body["previous"] != previous or body["reason"] not in EXCLUDED:
+                raise refused
+            if body["m0_sha256"] != permit.require_m0().sha256:
+                raise refused
+            day = date.fromisoformat(body["date"])
+            if day in out:
+                raise refused
+            out[day], previous = body["reason"], document["sha256"]
+        for name in ("readiness.json", SELECTION):  # never fewer than already reported
+            path = paths.shadow / name
+            if os.path.lexists(path):
+                known = strictjson.loads(path.read_bytes())
+                known = known["body"]["counts"] if name == SELECTION else known
+                if len(out) < known.get("exclusions", 0):
+                    raise refused
+    except Exception:
+        raise refused from None
+    return out, previous
+
+
+def apply_exclusions(
+    permit: Permit, statuses: dict[date, sealed.SessionStatus], record: bool
+) -> int:
+    """Keep every recorded exclusion, whatever the files say now; with `record` (before
+    S*), also record those decided now. Returns how many are recorded."""
+    known, previous = load_exclusions(permit)
+    for day, status in statuses.items():
+        if day in known:
+            # A log once distrusted is never read again: every case stays an outage.
+            trusted = known[day] == sealed.NOT_SAMPLE
+            entries = status.entries if trusted else None
+            statuses[day] = sealed.SessionStatus(known[day], True, entries)
+        elif record and status.status in EXCLUDED:
+            seal = seal_path(permit.paths, day)
+            body = {
+                "n": len(known) + 1,
+                "previous": previous,
+                "m0_sha256": permit.require_m0().sha256,
+                "date": day.isoformat(),
+                "reason": status.status,
+                "seal_sha256": hashlib.sha256(seal.read_bytes()).hexdigest()
+                if seal.is_file()
+                else None,
+            }
+            previous = manifest_hash(body)
+            document = {"sha256": previous, "body": body}
+            path = exclusion_path(permit.paths, body["n"])
+            store.write_once(permit, path, json.dumps(document).encode())
+            known[day] = status.status
+            statuses[day] = sealed.SessionStatus(status.status, True, status.entries)
+    return len(known)
+
+
 # --- the simulation ----------------------------------------------------------------------
 
 
@@ -144,6 +231,7 @@ class Evaluation:
     sessions: list[Session]  # the simulated ones: every regular session from shadow start
     numbers: dict[date, int]  # session number from 2026-11-17
     statuses: dict[date, sealed.SessionStatus]
+    exclusions: int  # recorded for good
     result: Result = field(repr=False)
     not_tested: dict[str, str]  # model -> reason
     thresholds: dict[tuple[str, str], Threshold | None] = field(repr=False)
@@ -214,9 +302,12 @@ def simulate(
         if not shadow or last is None or last < shadow[0]:
             return None
         sessions = [s for s in calendar if shadow[0] <= s.date <= last]
-        statuses, loaded = {}, {}
+        statuses = {s.date: sealed.session_status(paths, s.date) for s in sessions}
+        # After S* nothing more is excluded: a mismatch is then the final run's (§7.6).
+        fixed = os.path.lexists(selection_path(paths))
+        exclusions = apply_exclusions(permit, statuses, record=not fixed)
+        loaded = {}
         for session in sessions:
-            statuses[session.date] = sealed.session_status(paths, session.date)
             loaded[session.date] = sealed.load_session(db, session, statuses[session.date].entries)
 
     not_tested = {m: pin.not_tested for m, pin in m0.models.items() if pin.not_tested}
@@ -264,7 +355,7 @@ def simulate(
         stream=sealed.stream_ticks(paths, m0.exec_feed, [s.date for s in sessions], symbols),
     ).run()
     cost = {day: one.cost for day, one in loaded.items()}
-    return Evaluation(sessions, numbers, statuses, result, not_tested, thresholds, cost)
+    return Evaluation(sessions, numbers, statuses, exclusions, result, not_tested, thresholds, cost)
 
 
 # --- counts and readiness ----------------------------------------------------------------
@@ -323,6 +414,7 @@ def counts(
     return {
         "label": OFFICIAL if m2 else PRE_M2,
         "official": m2,
+        "exclusions": ev.exclusions,
         "generated_at": as_of.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "trades_target": sch.MIN_TRADES,
         "sample_days_target": sch.MIN_SAMPLE_DAYS,
@@ -604,6 +696,7 @@ def evaluate(
     m0 = permit.require_m0()
     rate = load_m2(permit.paths.root, m0)
     selection = load_selection(permit, rate)
+    load_exclusions(permit)  # refuse before anything is computed or written
     # Before M2 the CAT rate is unknown: provisional output counts it as zero.
     costs = Costs(cat_per_share=ZERO if rate is None else rate)
     sessions = calendar_sessions(calendar)
