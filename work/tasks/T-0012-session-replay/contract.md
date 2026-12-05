@@ -1,7 +1,7 @@
 ---
 id: T-0012
 title: Replay sealed shadow sessions through the simulator, with readiness counts and the founder's provisional page
-status: in-progress
+status: in-review
 objective: INIT-001
 assignee: worker
 reviewer: reviewer

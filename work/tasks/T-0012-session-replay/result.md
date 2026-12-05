@@ -1,0 +1,84 @@
+---
+task: T-0012
+author: worker
+---
+
+## Summary
+
+`scripts/evaluate-sessions` replays every shadow session that after-close has recorded through the T-0003 simulator and writes two things:
+
+1. **Counts** (stdout and `data/shadow/readiness.json`): qualifying trades per decision strategy, sample-day status, progress toward 300 and 20. Labelled "provisional counts, not readiness" until M2 exists; official readiness is refused before then.
+2. **The founder's provisional page** (D-0031): one 0600 file at `~/.config/trade-bot-5000/provisional.json`, served by a new authenticated dashboard route and tab.
+
+It was developed and tested on synthetic data only. **It has not been run on the real `data/` directory**, and no real session, log, manifest or provisional value was read. This file contains no value computed from real data.
+
+Files:
+
+- new: `src/tradebot/evaluate.py`, `sealed.py` (loader), `provisional.py` (exact schema), `scripts/evaluate-sessions`, `web/src/provisional.tsx`, `tests/test_evaluate.py`, `tests/study_helpers.py`;
+- changed: `simulator.py`, `strategies.py` (B1, frozen scores), `b4.py` (load the frozen fit), `gate.py`, `store.py`, `dashboard/{allow,server,summary,__main__}.py`, `web/src/{App,pages,api}`, `README.md`, and tests.
+
+Changes to existing behaviour that need review:
+
+- **Per-model news bars.** Shadow news features come from each model's own judgments, but `simulator.Case.news_bar` was one flag for all models. Added `Case.news_models`; `None` keeps the old meaning.
+- **Streamed ticks.** A day of SIP quotes is too large to hold, so `Simulator(stream=...)` takes ticks in time order. A test shows identical positions to held ticks. Step 7 also returns early when a timestamp has no case.
+- `run_b2` gained an `accept` callback; `M0` carries its validated body.
+- **Writer invariants extended.** The provisional file is the first write outside `data/`. It goes through a new `store.write_private`, which asks `Permit.require_private_file` (M0 required; refused inside `data/` or any git checkout). `tests/test_findings_round2.py` now lists that writer and pins its only caller.
+
+## Acceptance criteria
+
+1. **Fixtures end to end.** Synthetic shadow-log rows, the real after-close seal and coverage code, then the evaluator reproduce Appendix A3+A4 (39 @ 50.02, stop 49.94, day −$3.17) and A6 / fixture 27 (imputed close, −$1.25, excluded by coverage). A round-trip uses rows written by the real `SessionRunner`. B1 reproduces the §5.2 example ($0.13). The frozen B4 fit scores bit-for-bit like the fit.
+2. **Hash mismatch and unsealable.** Before the run a mismatch excludes the session; `session_status(final=True)` raises `IntegrityFailure`; unsealable is excluded in both; entries written after the seal are ignored. Excluded sessions are still simulated (every case an outage), so freezes carry on. Official evaluations stop at the first unresolved shadow session.
+3. **Provisional containment.** `provisional.check` refuses the whole document for any extra, missing or mistyped field (18 cases), at write and at read; the server then serves `null`. Tests check that no value reaches stdout, stderr, logs, any JSON or text file under the data directory, the summary or SSE payloads, or the repository. The file is 0600 and refused inside a checkout. A failure prints the exception type only. Counts are computed and written before the page and take nothing from it.
+4. **Refused before M2.** `official_readiness` raises `GateError`; the output is labelled provisional. A present but wrong M2 is an error.
+5. **CI.** Local output below; GitHub checks are on the PR.
+6. This file holds synthetic and plan values only.
+
+## How to verify
+
+```bash
+cd .worktrees/T-0012
+scripts/ci-local
+uv run --locked pytest tests/test_evaluate.py tests/test_dashboard_server.py tests/test_dashboard_data.py
+```
+
+Do not run `scripts/evaluate-sessions` on real data as part of verification, and do not open the real provisional file or route.
+
+Synthetic volume benchmark (scratch script, not committed): 10 symbols with 500,000 invented quotes each per session. Simulating two sessions took 20 s, the provisional page 6 s, peak memory 1.3 GB.
+
+## Test output
+
+`uv run --locked pytest tests/test_evaluate.py`: `58 passed`. Web: `Tests 8 passed (8)`. The full `scripts/ci-local` result is in a PR comment.
+
+## Founder actions
+
+none
+
+Executive actions after merge, outside session hours:
+
+1. Update the main checkout, run `scripts/dashboard build`, restart the dashboard (`scripts/dashboard install`).
+2. Run `scripts/evaluate-sessions` after each after-close. It prints counts only. **Do not open, print or copy `~/.config/trade-bot-5000/provisional.json`**, and do not load the Provisional tab or `/api/provisional`.
+
+## Limitations and follow-ups
+
+- Unverified on the real log, M0 and B4 files. If the first real run fails it prints only the exception type, on purpose. Debug it without printing values (a traceback or a `repr` of a case, position or tick would contaminate the test).
+- The §7 statistics and the final run are not built. B1 is implemented and wired (`evaluate.b1`) but nothing outputs it.
+- Every run recomputes from scratch. Run time grows with sessions; on guessed real quote volumes, 20 sessions could take tens of minutes. It runs niced and should not overlap a session. B2 grows faster than linearly with trades.
+- Execution quotes are the feed M0 records (SIP). IEX execution quotes are used only if M0 says `iex`.
+- If the bot stopped before writing a case's decision rows, whether it was a news bar is unknown; the news strategy then trades only on a recorded with-news answer.
+
+## Proposals
+
+Questions where the plan is silent or ambiguous. None changes a plan rule.
+
+1. **B1 on the provisional page (open; step stopped).** §6.2 lists "each baseline" with per-trade figures, but B1 is a daily benchmark with no trades (§5.2). I did not invent a per-trade figure: B1 is not on the page, and the page says so. If wanted, the founder or a plan version has to define it.
+2. **M2 file format.** The plan fixes M2's content, not its file. The evaluator reads `data/manifest/M2.json` as `{"manifest": "M2", "sha256": manifest_hash(body), "body": {"m0_sha256": ..., "cat_per_share": "<decimal text>"}}`. The task that records M2 should write this (or change the reader), through the manifest writer.
+3. **B1's `e_0`, `e_1`.** §5.2 says "`t` of" the quote, so a fresh quote already in force at `σ_30` gives an `e_0` slightly before `σ_30`. I followed the words. The final-run task should confirm before any result.
+4. **Provisional-page-only rules** (never used by the test):
+   - CAT counts as 0 until M2.
+   - Model cost: the recorded cost of every call a strategy depends on over its sample days (news: with-news calls, no-news calls where there was no with-news call, and headline calls), split equally over its trades. Baselines: 0.
+   - Gross is mid to mid (fill quote to exit-reference quote), so gross − spread − fees − model = net. The imputation gap is not a separate column.
+   - Fees are unrounded per trade, not rounded daily.
+   - B2: Z's trade count, means over all trades of all accepted replicates.
+   - B3 and B4 have one row per model's copy; nothing is aggregated across copies.
+   - Only sample days count, as for qualifying trades.
+5. **Alpaca calendar.** Session numbering uses Alpaca's paper calendar (§0), so the command needs `scripts/with-keys`.

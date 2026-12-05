@@ -150,7 +150,7 @@ class Evaluation:
 
     def qualifying(self, model: str, strategy: str, through: int | None = None) -> list:
         """§7.1: CLOSED trades from cases in support on sample days, in the model's copy."""
-        end = min(self.last_number(model), through or float("inf"))
+        end = min(self.last_number(model), float("inf") if through is None else through)
         days = {d for d in self.sample_days() if self.numbers[d] <= end}
         return [
             p

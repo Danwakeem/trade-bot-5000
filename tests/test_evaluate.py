@@ -96,6 +96,25 @@ def test_appendix_a3_and_a4_from_the_sealed_log_to_the_trade(tmp_path):
     assert ev.result.positions(PINNED_MODELS[1], f"{PINNED_MODELS[1]}:no_news") == []
 
 
+def test_appendix_a6_fixture_27_an_imputed_close_on_a_day_that_fails_coverage(tmp_path):
+    study = Study(tmp_path)
+    ledger = [
+        ("15:47:10.000", "49.98", "50.00"),
+        ("15:49:30.000", "49.97", "49.99"),
+        ("15:52:03.000", "50.01", "50.03"),
+    ]
+    study.session(
+        signals=("15:47:00",), ledger=ledger, quote=("49.95", "50.00"), quotes_until="15:47:00"
+    )
+    ev = simulate(study)
+    (p,) = ev.result.positions(JEV, Z)
+    assert (p.shares, p.entry, p.stop, p.target) == (40, D("50.00"), D("49.90"), D("50.10"))
+    assert (p.imputed, p.reason, p.exit_price, p.duration) == (True, "time", D("49.97"), 300 * SEC)
+    assert ev.result.accounts[JEV, Z, DAY].net_pnl() == D("-1.25")
+    # q_X(F) is not fresh: simulated, but not a sample day, so not a qualifying trade
+    assert ev.statuses[DAY].status == sealed.NOT_SAMPLE and ev.qualifying(JEV, Z) == []
+
+
 def test_prices_come_back_from_disk_as_the_decimals_they_were(tmp_path):
     exact = "50.0000000000000000000000001"
     study = Study(tmp_path)
@@ -268,6 +287,17 @@ def test_readiness_runs_in_session_order_and_waits_on_an_unresolved_session(tmp_
     assert ready.counts[1][Z].trades == 1 and ready.counts[1][Z].sample_days == 1
     # the provisional counts take every sample day
     assert ev.progress(3)[Z].trades == 2
+
+
+def test_official_counts_are_zero_while_the_first_session_is_unresolved(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0], seal=False)
+    study.session(DAYS[1])
+    study.m2()
+    _, readiness, _ = run(study, tmp_path)
+    assert readiness["official"] and readiness["evaluated_through_session"] == 0
+    assert all(s["trades"] == s["sample_days"] == 0 for s in readiness["strategies"])
+    assert simulate(study).qualifying(JEV, Z)  # day 2's trade exists, but waits its turn
 
 
 def test_trades_accumulate_session_by_session(tmp_path):
@@ -567,7 +597,9 @@ def test_no_value_reaches_output_logs_the_data_directory_or_the_repository(tmp_p
             assert repr(value)[:8] not in text, where
         for word in (*provisional.VALUES, "pnl", "-3.17"):
             assert word not in text, where
-    assert captured.out == "" and path == page_path(tmp_path) and not path.is_relative_to(study.root)
+    assert (
+        captured.out == "" and path == page_path(tmp_path) and not path.is_relative_to(study.root)
+    )
 
 
 def test_the_counts_do_not_depend_on_the_provisional_page(tmp_path, monkeypatch):

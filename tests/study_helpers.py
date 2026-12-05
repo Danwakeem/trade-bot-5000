@@ -70,6 +70,7 @@ class Study:
         news_bar=False,
         seal=True,
         run_id="r1",
+        quotes_until=None,
     ):
         """Snapshot records for every eligible bar; model answers at `signals` only."""
         session = Session(day)
@@ -108,7 +109,7 @@ class Study:
         log.add("calls", *calls)
         log.add("decisions", *decisions)
         log.close()
-        self.quotes(day, ledger)
+        self.quotes(day, ledger, until=quotes_until)
         if seal:
             self.after_close(day)
 
@@ -129,12 +130,16 @@ class Study:
         log.add(table, *rows)
         log.close()
 
-    def quotes(self, day: date, ledger, calendar=CALENDAR, background=("50.00", "50.02")):
+    def quotes(
+        self, day: date, ledger, calendar=CALENDAR, background=("50.00", "50.02"), until=None
+    ):
         """The ledger, plus a harmless quote a second before every eligible tau and F, so
         that the day passes execution coverage."""
         session = Session(day)
         rows = [(session.tau(i) - SEC, *background) for i in session.eligible_bars]
         rows.append((session.flat - SEC, *background))
+        if until:  # the feed goes quiet: no background quote after this time
+            rows = [r for r in rows if r[0] <= et_ns(day, until)]
         rows += [(et_ns(day, clock), bid, ask) for clock, bid, ask in ledger]
         rows.sort(key=lambda r: r[0])
         values = []
