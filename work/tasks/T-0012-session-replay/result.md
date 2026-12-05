@@ -153,6 +153,7 @@ Executive actions after merge, outside session hours:
 - Every run recomputes from scratch. Run time grows with sessions; on guessed real quote volumes, 20 sessions could take tens of minutes. It runs niced and should not overlap a session. B2 grows faster than linearly with trades.
 - Execution quotes are the feed M0 records (SIP). IEX execution quotes are used only if M0 says `iex`.
 - If the bot stopped before writing a case's decision rows, whether it was a news bar is unknown; the news strategy then trades only on a recorded with-news answer.
+- **Writer inventory (follow-up).** `tests/test_evidence.py` guards only the writes its synthetic run exercises; it is not proof that every writer branch is listed. Treat `sealed.SESSION_FILES` and `OTHER_FILES` as part of the writer contract: whoever adds a writer or an output path adds it there (or a fixture that exercises it), and the reviewer checks this.
 
 ## Proposals
 
