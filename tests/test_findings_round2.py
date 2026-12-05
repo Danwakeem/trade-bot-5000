@@ -149,7 +149,7 @@ def test_store_writers_take_a_permit_first():
     writing = {n for n, f in functions.items() if set(writes(ast.unparse(f))) - {"duckdb.connect"}}
     assert writing == {
         "write_table", "_create", "write_json", "append_line", "read_lines", "discard",
-        "write_manifest", "write_private"
+        "write_manifest", "write_private", "extend_file"
     }  # fmt: skip
     writing |= {"write_once"}  # writes through `_create`
     for name in writing:

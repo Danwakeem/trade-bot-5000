@@ -74,12 +74,12 @@ def pinned_identities(data_root: Path) -> dict[str, tuple[str, str]]:
     return {m: pin.identity for m, pin in models.items() if pin.identity}
 
 
-def _read_json(path: Path) -> dict | None:
+def _read_json(path: Path, shape=dict) -> dict | None:
+    """None, shown as unavailable, for a file that is missing or fails the strict reader."""
     try:
-        value = strictjson.loads(path.read_text())
-    except (OSError, ValueError):
+        return strictjson.loads(path.read_bytes(), shape)
+    except (OSError, strictjson.IntegrityError):
         return None
-    return value if isinstance(value, dict) else None
 
 
 def read_coverage(shadow: Path) -> dict[date, dict]:
@@ -89,7 +89,7 @@ def read_coverage(shadow: Path) -> dict[date, dict]:
             day = date.fromisoformat(path.stem)
         except ValueError:
             continue
-        if (record := _read_json(path)) is not None:
+        if (record := _read_json(path, strictjson.COVERAGE)) is not None:
             out[day] = record
     return out
 
@@ -283,7 +283,8 @@ def _is_session(day: date) -> bool:
 def _qualifying(shadow: Path) -> tuple[bool | None, list[dict]]:
     """Qualifying-trade COUNTS from the evaluator's `readiness.json`, and whether they are
     official readiness. Nothing else of the file is taken."""
-    record = _read_json(shadow / "readiness.json") or {}
+    shape = strictjson.Open(official=bool, strategies=strictjson.ListOf(dict))
+    record = _read_json(shadow / "readiness.json", shape) or {}
     entries = record.get("strategies")
     names = ("model", "variant", "trades", "sample_days")
     rows = [

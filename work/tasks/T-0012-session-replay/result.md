@@ -32,6 +32,16 @@ Changes to existing behaviour that need review:
 4. **Ties.** Replies are ordered by (run, recorded `seq`), as live processing orders them. Across runs the run ID, which starts with its start time, comes first. Tested over six insertion orders with the mismatch dispatched first or last, with send times opposing `seq`.
 5. **`assert`.** M2 and the coverage record use explicit checks. A test runs the M2 check under `-O` and `-OO`, and another fails on any `assert` in `src/`.
 
+## Review round 2: one record of state
+
+This replaces round 1's selection file and the exclusion files described above (items 2 and the exclusion record).
+
+- **One ledger** (`ledger.py`): `data/shadow/readiness-ledger.jsonl`, each entry hashing the previous one, extended atomically through `store.extend_file`. Created only by `--init`. Holds genesis (M0), M2's rate, each session's state, and the trigger, after which nothing may be appended. Every status comes from it. `readiness.json` carries its own hash and the ledger's length and head; it only detects a shortened ledger.
+- **Refusal:** ledger or checkpoint missing, altered, duplicate-keyed, broken chain or shorter than published; M0 or M2 missing or different; a coverage record, a once-sealed log, the shadow log or a sample day's quotes missing.
+- **Mismatch:** a coverage record or seal that is present but wrong distrusts the session for good. It stays unresolved until at least the 5th later close and until after-close is done with it (retries used up or one succeeded; an unreadable record: the closes alone). After S\* nothing is appended; `check_selected_seals` raises `IntegrityFailure`.
+- **One reader** (`strictjson.loads`): duplicate keys, malformed text and wrong shape raise `IntegrityError` only. Used for M0, M2, the B4 fit, coverage records, seals, the ledger, the checkpoint, the provisional file, the dashboard's files, and the JSON columns of the shadow log. Not routed: API response bodies, calibration, and the recorder's own `model_status.json` read, which neither the evaluator nor the dashboard performs.
+- Tests delete, alter, duplicate-key and garble each persisted file before and after a trigger, and run the real after-close retries.
+
 ## Acceptance criteria
 
 1. **Fixtures end to end.** Synthetic shadow-log rows, the real after-close seal and coverage code, then the evaluator reproduce Appendix A3+A4 (39 @ 50.02, stop 49.94, day −$3.17) and A6 / fixture 27 (imputed close, −$1.25, excluded by coverage). A round-trip uses rows written by the real `SessionRunner`. B1 reproduces the §5.2 example ($0.13). The frozen B4 fit scores bit-for-bit like the fit.
@@ -64,13 +74,14 @@ none
 Executive actions after merge, outside session hours:
 
 1. Update the main checkout, run `scripts/dashboard build`, restart the dashboard (`scripts/dashboard install`).
-2. Run `scripts/evaluate-sessions` after each after-close. It prints counts only. **Do not open, print or copy `~/.config/trade-bot-5000/provisional.json`**, and do not load the Provisional tab or `/api/provisional`.
+2. Run `scripts/evaluate-sessions --init` **once**.
+3. Run `scripts/evaluate-sessions` after each after-close. It prints counts only. **Do not open, print or copy `~/.config/trade-bot-5000/provisional.json`**, and do not load the Provisional tab or `/api/provisional`.
 
 ## Limitations and follow-ups
 
 - Unverified on the real log, M0 and B4 files. If the first real run fails it prints only the exception type, on purpose. Debug it without printing values (a traceback or a `repr` of a case, position or tick would contaminate the test).
 - The §7 statistics and the final run are not built. B1 is implemented and wired (`evaluate.b1`) but nothing outputs it.
-- Exclusion records are local files. Altering one, or removing one so that the chain or the reported count no longer fits, refuses the run; someone who also rewrites `readiness.json` could drop the newest records.
+- The ledger and its checkpoint are local files. Someone who rewrites both consistently, or deletes both and runs `--init`, could restart readiness. Execution quote files are checked for presence, not hashed.
 - The §6.2 page's fees are not rounded up by day (the page says so).
 - Every run recomputes from scratch. Run time grows with sessions; on guessed real quote volumes, 20 sessions could take tens of minutes. It runs niced and should not overlap a session. B2 grows faster than linearly with trades.
 - Execution quotes are the feed M0 records (SIP). IEX execution quotes are used only if M0 says `iex`.

@@ -47,7 +47,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from tradebot import provisional
+from tradebot import provisional, strictjson
 from tradebot.decision import PINNED_MODELS, choose_pin
 
 WINDOW_START = date(2026, 11, 17)  # plan §1.3
@@ -103,12 +103,6 @@ def _need(condition: bool, what: str) -> None:
 
 def _text(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
-
-
-def _no_duplicates(pairs: list) -> dict:
-    out = dict(pairs)
-    _need(len(out) == len(pairs), "duplicate keys")
-    return out
 
 
 def _read_manifest(data_root: Path) -> bytes:
@@ -184,7 +178,7 @@ def _model_pin(model: str, entry: dict) -> ModelPin:
 def load_m0(data_root: Path) -> M0:
     raw = _read_manifest(data_root)
     try:
-        document = json.loads(raw, object_pairs_hook=_no_duplicates)
+        document = strictjson.loads(raw)
         _need(set(document) == {"manifest", "sha256", "body"}, "unknown or missing fields")
         body = document["body"]
         keys = {"plan_commit", "exec_feed", "probe_lines", "panel", "models",
@@ -228,6 +222,8 @@ def load_m0(data_root: Path) -> M0:
         return M0(document["sha256"], feed, entitled, models, body)
     except GateError:
         raise
+    except strictjson.IntegrityError as error:
+        raise GateError(f"M0 is not valid: {error}") from None
     except Exception:
         raise GateError("M0 is not valid: unreadable or missing fields") from None
 

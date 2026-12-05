@@ -10,7 +10,7 @@ from decimal import Decimal
 
 from plan_helpers import m0_body, write_m0
 
-from tradebot import store
+from tradebot import evaluate, store
 from tradebot.afterclose import after_close, session_units
 from tradebot.alpaca_data import parse_calendar
 from tradebot.decision import PINNED_MODELS
@@ -23,10 +23,11 @@ SYMBOL = "AAPL"
 SYMBOLS = (SYMBOL,)
 JEV = PINNED_MODELS[0]
 DAYS = [date(2026, 11, 17), date(2026, 11, 18), date(2026, 11, 19)]
+LATER = [date(2026, 11, d) for d in (20, 23, 24, 25)]  # room for five retries
 CALENDAR = parse_calendar(
-    [{"date": d.isoformat(), "open": "09:30", "close": "16:00"} for d in DAYS]
+    [{"date": d.isoformat(), "open": "09:30", "close": "16:00"} for d in DAYS + LATER]
 )
-NOW = datetime(2026, 11, 20, 1, 0, tzinfo=UTC)
+NOW = datetime(2026, 11, 26, 1, 0, tzinfo=UTC)
 FEATURES = {
     "ret_1m_bps": 0.0, "ret_5m_bps": 0.0, "ret_15m_bps": 0.0, "vol_1m_bps": 4.0,
     "spread_bps": 8.0, "rel_volume_5m": 1.0, "minutes_since_open": 46, "vwap_dist_bps": 0.0,
@@ -56,6 +57,7 @@ class Study:
         write_m0(root, body or no_b4())
         self.permit = authorize(root, smoke=False)
         self.paths = self.permit.paths
+        evaluate.initialise(root)
 
     def session(
         self,

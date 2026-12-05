@@ -17,24 +17,24 @@ The statistics and the final run (§7) are a later task. NO ORDERS are ever plac
 """
 
 import argparse
-import hashlib
-import json
+import fcntl
 import os
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 
-from tradebot import b4, provisional, sealed, store, strictjson
+from tradebot import b4, ledger, provisional, sealed, store, strictjson
 from tradebot import schedule as sch
-from tradebot.afterclose import seal_path
 from tradebot.alpaca_data import AlpacaData
 from tradebot.costs import ZERO, Costs, exact
 from tradebot.dashboard import snapshot
 from tradebot.decision import PINNED_MODELS
+from tradebot.download import units
 from tradebot.gate import (
     M0,
     WINDOW_START,
@@ -85,18 +85,13 @@ def load_m2(root: Path, m0: M0) -> Decimal | None:
     try:
         if path.is_symlink() or path.parent.is_symlink():
             raise refused
-        document = strictjson.loads(path.read_bytes())
         # Explicit checks, never `assert`: `python -O` must not skip them.
-        if not isinstance(document, dict) or set(document) != {"manifest", "sha256", "body"}:
-            raise refused
+        shape = {"manifest": str, "sha256": str, "body": {"m0_sha256": str, "cat_per_share": str}}
+        document = strictjson.loads(path.read_bytes(), shape)
         body = document["body"]
-        if not isinstance(body, dict) or set(body) != {"m0_sha256", "cat_per_share"}:
-            raise refused
         if document["manifest"] != "M2" or body["m0_sha256"] != m0.sha256:
             raise refused
         if document["sha256"] != manifest_hash(body):
-            raise refused
-        if not isinstance(body["cat_per_share"], str):
             raise refused
         rate = Decimal(body["cat_per_share"])
         if not (rate.is_finite() and rate >= 0):
@@ -118,7 +113,8 @@ def load_b4(root: Path, m0: M0) -> tuple[b4.Fit | None, Threshold | None]:
     if "not_computable" in entry:
         return None, None
     try:
-        document = strictjson.loads((Path(root) / "manifest" / "b4_no_news.json").read_bytes())
+        path = Path(root) / "manifest" / "b4_no_news.json"
+        document = strictjson.loads(path.read_bytes(), dict)
         fitted = b4.frozen(document, entry["coefficients_sha256"])
     except Exception:
         raise GateError("the B4 fit is missing or does not match M0") from None
@@ -138,89 +134,88 @@ def calendar_sessions(calendar) -> list[Session]:
     return out
 
 
-# --- exclusions are for good (§1.7: "excluded from then on") -----------------------------
+# --- what the ledger decides (§1.7, §7.6) ------------------------------------------------
 #
-# Each exclusion decided before S* is written ONCE, as its own file in a numbered hash chain
-# beside the selection: `store.write_once` is atomic and never replaces. A record that is
-# altered or missing from the chain refuses the run. The count written with the counts
-# (`readiness.json`, and the selection) shows a chain cut short at its end.
-
-EXCLUDED = (sealed.NOT_SAMPLE, sealed.UNSEALABLE, sealed.MISMATCHED)
-_EXCLUSION_KEYS = {"n", "previous", "m0_sha256", "date", "reason", "seal_sha256"}
+# Every status comes from the ledger. The session's files only say what to APPEND to it,
+# and only before S*. A file the ledger has relied on that is now gone refuses the run. One
+# that is there but wrong distrusts the session for good: it is then excluded, but counts
+# as resolved only once the plan's retries (after each of the next 5 closes) are over.
 
 
-def exclusion_path(paths: Paths, n: int) -> Path:
-    return paths.shadow / f"readiness-exclusion-{n:04d}.json"
+def next_state(previous: Mapping | None, found: sealed.Evidence, later_closes: int) -> dict | None:
+    """The session's state given its files now. None: nothing to record yet."""
+    if previous is not None:
+        if found.missing or (previous["seal_sha256"] and found.seal_missing):
+            raise GateError(
+                f"a file the ledger relies on for {previous['date']} is missing: refusing"
+            )
+    elif found.missing:
+        return None
+    keys = ("state", "outcome", "distrusted", "seal_sha256")
+    old = None if previous is None else {k: previous[k] for k in keys}
+    distrusted = bool(old and old["distrusted"])
+    relied = old["seal_sha256"] if old else None
+    wrong = (
+        not found.readable
+        or (found.sha256 is not None and not found.unsealable and found.entries is None)
+        or (relied is not None and found.sha256 != relied)
+    )
+    if old and old["state"] == ledger.RESOLVED:
+        if old["outcome"] != sealed.SAMPLE or not wrong:
+            return old  # decided for good
+    distrusted = distrusted or wrong
+    new = {"distrusted": distrusted, "seal_sha256": relied or found.sha256}
+    # The plan's retries, after each of the next 5 closes, are over. No file can say so early.
+    retried_out = later_closes >= sch.RETRIES
+    unsealable = found.readable and found.unsealable
+    if unsealable or distrusted:
+        outcome = sealed.UNSEALABLE if unsealable else sealed.MISMATCHED
+        done = retried_out and (
+            unsealable
+            or not found.readable  # nothing can be read from it: the calendar alone
+            # the after-close job is done with it: retries used up, or one succeeded
+            or (found.resolved and (found.retries >= sch.RETRIES or found.entries is not None))
+        )
+        return new | {"state": ledger.RESOLVED if done else ledger.RETRYING, "outcome": outcome}
+    if found.resolved:
+        outcome = sealed.SAMPLE if found.sample_day else sealed.NOT_SAMPLE
+        return new | {"state": ledger.RESOLVED, "outcome": outcome}
+    return new | {"state": ledger.RETRYING, "outcome": None}
 
 
-def load_exclusions(permit: Permit) -> tuple[dict[date, str], str | None]:
-    """(session -> reason, the chain's last hash). Anything but an intact chain is refused."""
-    paths = permit.paths
-    refused = GateError("the exclusion records are altered or incomplete")
-    out: dict[date, str] = {}
-    previous = None
-    try:
-        files = sorted(paths.shadow.glob("readiness-exclusion-*.json"))
-        for n, path in enumerate(files, 1):
-            if path != exclusion_path(paths, n) or path.is_symlink():
-                raise refused
-            document = strictjson.loads(path.read_bytes())
-            body = document["body"]
-            if set(document) != {"sha256", "body"} or set(body) != _EXCLUSION_KEYS:
-                raise refused
-            if document["sha256"] != manifest_hash(body):
-                raise refused
-            if body["n"] != n or body["previous"] != previous or body["reason"] not in EXCLUDED:
-                raise refused
-            if body["m0_sha256"] != permit.require_m0().sha256:
-                raise refused
-            day = date.fromisoformat(body["date"])
-            if day in out:
-                raise refused
-            out[day], previous = body["reason"], document["sha256"]
-        for name in ("readiness.json", SELECTION):  # never fewer than already reported
-            path = paths.shadow / name
-            if os.path.lexists(path):
-                known = strictjson.loads(path.read_bytes())
-                known = known["body"]["counts"] if name == SELECTION else known
-                if len(out) < known.get("exclusions", 0):
-                    raise refused
-    except Exception:
-        raise refused from None
-    return out, previous
+def decide(
+    permit: Permit,
+    book: ledger.Ledger,
+    days: Sequence[date],
+    closed: Sequence[date],
+) -> dict[date, sealed.SessionStatus]:
+    """Bring the ledger up to date (never after S*) and read each session's status from it."""
+    known = book.sessions()
+    statuses = {}
+    for day in days:
+        previous = known.get(day)
+        found = sealed.evidence(permit.paths, day)
+        later = sum(d > day for d in closed)
+        state = next_state(previous, found, later)  # also refuses missing files after S*
+        if book.trigger is None and state is not None:
+            if previous is None or any(previous[k] != v for k, v in state.items()):
+                book.append("session", date=day.isoformat(), **state)
+                previous = book.entries[-1]
+        if previous is None:
+            statuses[day] = sealed.SessionStatus(sealed.UNRESOLVED, False)
+            continue
+        trusted = not previous["distrusted"] and found.sha256 == previous["seal_sha256"]
+        statuses[day] = sealed.SessionStatus(
+            previous["outcome"] or sealed.UNRESOLVED,
+            previous["state"] == ledger.RESOLVED,
+            found.entries if trusted else None,
+            previous["seal_sha256"],
+        )
+    return statuses
 
 
-def apply_exclusions(
-    permit: Permit, statuses: dict[date, sealed.SessionStatus], record: bool
-) -> int:
-    """Keep every recorded exclusion, whatever the files say now; with `record` (before
-    S*), also record those decided now. Returns how many are recorded."""
-    known, previous = load_exclusions(permit)
-    for day, status in statuses.items():
-        if day in known:
-            # A log once distrusted is never read again: every case stays an outage.
-            trusted = known[day] == sealed.NOT_SAMPLE
-            entries = status.entries if trusted else None
-            statuses[day] = sealed.SessionStatus(known[day], True, entries)
-        elif record and status.status in EXCLUDED:
-            seal = seal_path(permit.paths, day)
-            body = {
-                "n": len(known) + 1,
-                "previous": previous,
-                "m0_sha256": permit.require_m0().sha256,
-                "date": day.isoformat(),
-                "reason": status.status,
-                "seal_sha256": hashlib.sha256(seal.read_bytes()).hexdigest()
-                if seal.is_file()
-                else None,
-            }
-            previous = manifest_hash(body)
-            document = {"sha256": previous, "body": body}
-            path = exclusion_path(permit.paths, body["n"])
-            store.write_once(permit, path, json.dumps(document).encode())
-            known[day] = status.status
-            statuses[day] = sealed.SessionStatus(status.status, True, status.entries)
-    return len(known)
+def session_units_of(permit: Permit, day: date, symbols: Sequence[str]) -> list:
+    return units(["quotes"], [permit.require_m0().exec_feed], symbols, [day])
 
 
 # --- the simulation ----------------------------------------------------------------------
@@ -231,7 +226,6 @@ class Evaluation:
     sessions: list[Session]  # the simulated ones: every regular session from shadow start
     numbers: dict[date, int]  # session number from 2026-11-17
     statuses: dict[date, sealed.SessionStatus]
-    exclusions: int  # recorded for good
     result: Result = field(repr=False)
     not_tested: dict[str, str]  # model -> reason
     thresholds: dict[tuple[str, str], Threshold | None] = field(repr=False)
@@ -285,27 +279,35 @@ def simulate(
     now: int,
     costs: Costs,
     symbols: Sequence[str] = SYMBOLS,
+    book: ledger.Ledger | None = None,
 ) -> Evaluation | None:
     """Every regular session from the first shadow session to the last one the after-close
-    job has recorded, in one run of the simulator. None: there is nothing yet."""
+    job has recorded, in one run of the simulator. None: there is nothing yet. Records in
+    the ledger what it newly decides."""
     m0, paths = permit.require_m0(), permit.paths
     numbers = {s.date: n for n, s in enumerate(calendar, 1)}
+    book = ledger.load(permit) if book is None else book
+    known = set(book.sessions())
     if not paths.log.is_file():
+        if known:
+            raise GateError("the shadow log is missing: refusing")
         return None
     fitted, _ = load_b4(paths.root, m0)
     with snapshot.opened(paths.log) as db:  # a private copy: the original is never locked
-        recorded = sealed.log_days(db) | sealed.coverage_days(paths.shadow)
-        covered = sealed.coverage_days(paths.shadow)
+        recorded = sealed.log_days(db) | sealed.coverage_days(paths.shadow) | known
+        covered = sealed.coverage_days(paths.shadow) | known
         closed = [s for s in calendar if s.close < now]
         shadow = [s.date for s in closed if s.date in recorded]
         last = max((s.date for s in closed if s.date in covered), default=None)
         if not shadow or last is None or last < shadow[0]:
             return None
         sessions = [s for s in calendar if shadow[0] <= s.date <= last]
-        statuses = {s.date: sealed.session_status(paths, s.date) for s in sessions}
-        # After S* nothing more is excluded: a mismatch is then the final run's (§7.6).
-        fixed = os.path.lexists(selection_path(paths))
-        exclusions = apply_exclusions(permit, statuses, record=not fixed)
+        statuses = decide(permit, book, [s.date for s in sessions], [s.date for s in closed])
+        for day, status in statuses.items():
+            if status.status == sealed.SAMPLE:
+                wanted = session_units_of(permit, day, symbols)
+                if not all(u.done(paths) for u in wanted):
+                    raise GateError(f"execution quotes of sample day {day} are missing")
         loaded = {}
         for session in sessions:
             loaded[session.date] = sealed.load_session(db, session, statuses[session.date].entries)
@@ -355,7 +357,7 @@ def simulate(
         stream=sealed.stream_ticks(paths, m0.exec_feed, [s.date for s in sessions], symbols),
     ).run()
     cost = {day: one.cost for day, one in loaded.items()}
-    return Evaluation(sessions, numbers, statuses, exclusions, result, not_tested, thresholds, cost)
+    return Evaluation(sessions, numbers, statuses, result, not_tested, thresholds, cost)
 
 
 # --- counts and readiness ----------------------------------------------------------------
@@ -414,7 +416,6 @@ def counts(
     return {
         "label": OFFICIAL if m2 else PRE_M2,
         "official": m2,
-        "exclusions": ev.exclusions,
         "generated_at": as_of.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "trades_target": sch.MIN_TRADES,
         "sample_days_target": sch.MIN_SAMPLE_DAYS,
@@ -433,70 +434,30 @@ def counts(
     }
 
 
-# --- the fixed selection: S* and its sample (§7.6) ---------------------------------------
-#
-# The first evaluation that finds S* writes it ONCE, with its counts and the seal hash of
-# every sample day. From then on nothing is re-selected or recounted: a seal or hash
-# mismatch found later is only the final run's "integrity failure" (`check_selected_seals`).
-
-SELECTION = "readiness-selection.json"  # under <data>/shadow/
-_SELECTION_KEYS = {"m0_sha256", "cat_per_share", "sample", "counts"}
+# --- S* and its sample (§7.6) ------------------------------------------------------------
 
 
-def selection_path(paths: Paths) -> Path:
-    return paths.shadow / SELECTION
-
-
-def load_selection(permit: Permit, rate: Decimal | None) -> dict | None:
-    """The fixed selection, or None if S* has never been found. One that is unreadable, or
-    was made under another M0 or CAT rate, is an error: it is never silently replaced."""
-    path = selection_path(permit.paths)
-    if not os.path.lexists(path):
-        return None
-    refused = GateError("the fixed readiness selection (S*) is unreadable or does not match")
-    try:
-        document = strictjson.loads(path.read_bytes())
-        body = document["body"]
-        if set(document) != {"sha256", "body"} or set(body) != _SELECTION_KEYS:
-            raise refused
-        if document["sha256"] != manifest_hash(body):
-            raise refused
-        if body["m0_sha256"] != permit.require_m0().sha256:
-            raise refused
-        if rate is None or Decimal(body["cat_per_share"]) != rate:
-            raise refused
-        if type(body["counts"]["trigger_session"]) is not int:
-            raise refused
-    except Exception:
-        raise refused from None
-    return body
-
-
-def fix_selection(permit: Permit, ev: Evaluation, summary: dict, rate: Decimal) -> None:
-    """Create the selection. `store.write_once` never replaces an existing one."""
+def fix_selection(book: ledger.Ledger, ev: Evaluation, summary: dict) -> None:
+    """The first evaluation that finds S* ends the ledger with it."""
     trigger = summary["trigger_session"]
-    body = {
-        "m0_sha256": permit.require_m0().sha256,
-        "cat_per_share": str(rate),
-        "sample": [
+    book.append(
+        "trigger",
+        trigger_session=trigger,
+        sample=[
             {"date": d.isoformat(), "completion_log_sha256": ev.statuses[d].sha256}
             for d in ev.sample_days()
             if ev.numbers[d] <= trigger
         ],
-        "counts": summary,
-    }
-    document = {"sha256": manifest_hash(body), "body": body}
-    store.write_once(permit, selection_path(permit.paths), json.dumps(document).encode())
+        counts=summary,
+    )
 
 
 def check_selected_seals(paths: Paths, selection: Mapping) -> None:
-    """The final run's integrity check (§7.6), over the fixed sample: every sealed log must
-    still match its coverage record, and that must still name the hash fixed with S*."""
+    """The final run's integrity check, over the sample fixed with S* (the ledger's
+    `trigger` entry)."""
     for entry in selection["sample"]:
         day = date.fromisoformat(entry["date"])
-        status = sealed.session_status(paths, day, final=True)
-        if status.sha256 != entry["completion_log_sha256"]:
-            raise sealed.IntegrityFailure(f"integrity failure: sealed log of {day}")
+        sealed.check_final(paths, day, entry["completion_log_sha256"])
 
 
 # --- B1 ----------------------------------------------------------------------------------
@@ -690,36 +651,59 @@ def evaluate(
     symbols: Sequence[str] = SYMBOLS,
     replicates: int = 1000,
 ) -> int:
-    """Process every sealed session. Idempotent: it recomputes and replaces its outputs,
-    except the selection of S*, which is made once."""
+    """Process every sealed session. Idempotent: what the ledger has decided stays."""
     permit = authorize(Path(data), smoke=False)
-    m0 = permit.require_m0()
-    rate = load_m2(permit.paths.root, m0)
-    selection = load_selection(permit, rate)
-    load_exclusions(permit)  # refuse before anything is computed or written
-    # Before M2 the CAT rate is unknown: provisional output counts it as zero.
-    costs = Costs(cat_per_share=ZERO if rate is None else rate)
-    sessions = calendar_sessions(calendar)
-    instant = store.to_ns(now)
-    ev = simulate(permit, sessions, instant, costs, symbols)
-    if ev is None and selection is None:
-        report("nothing to evaluate: no recorded session has been through after-close")
-        return 0
-    # Counts first, from the simulation alone: nothing provisional can reach them.
-    if selection is None:
-        summary = counts(ev, sessions, instant, rate is not None, now)
-        if summary["trigger_session"] is not None:
-            fix_selection(permit, ev, summary, rate)
-    else:  # fixed at S*: never re-selected or recounted
-        summary = selection["counts"]
-    store.write_json(permit, permit.paths.shadow / "readiness.json", summary)
-    for line in count_lines(summary):
-        report(line)
-    if ev is not None:
-        document = provisional_document(permit, ev, costs, replicates)
-        store.write_private(permit, provisional.encode(document))
-        report("the founder's provisional file was replaced (its content is not shown)")
+    permit.require_m0()
+    with locked(permit):
+        book = ledger.load(permit)  # refuse before anything is computed or written
+        rate = load_m2(permit.paths.root, permit.require_m0())
+        if book.cat_per_share is not None:
+            if rate is None or str(rate) != book.cat_per_share:
+                raise GateError("M2 is missing or differs from the one the ledger records")
+        elif rate is not None:
+            book.append("m2", cat_per_share=str(rate))
+        # Before M2 the CAT rate is unknown: provisional output counts it as zero.
+        costs = Costs(cat_per_share=ZERO if rate is None else rate)
+        sessions = calendar_sessions(calendar)
+        instant = store.to_ns(now)
+        ev = simulate(permit, sessions, instant, costs, symbols, book)
+        if ev is None and book.trigger is None:
+            report("nothing to evaluate: no recorded session has been through after-close")
+            return 0
+        # Counts first, from the simulation alone: nothing provisional can reach them.
+        if book.trigger is None:
+            summary = counts(ev, sessions, instant, rate is not None, now)
+            if summary["trigger_session"] is not None:
+                fix_selection(book, ev, summary)
+        else:  # fixed at S*: never re-selected or recounted
+            summary = book.trigger["counts"]
+        book.checkpoint(summary)
+        for line in count_lines(summary):
+            report(line)
+        if ev is not None:
+            document = provisional_document(permit, ev, costs, replicates)
+            store.write_private(permit, provisional.encode(document))
+            report("the founder's provisional file was replaced (its content is not shown)")
     return 0
+
+
+@contextmanager
+def locked(permit: Permit):
+    """One evaluation at a time: the ledger has one writer."""
+    folder = os.open(permit.paths.shadow, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise GateError("another evaluation is running") from None
+        yield
+    finally:
+        os.close(folder)
+
+
+def initialise(data: Path) -> None:
+    """Create the readiness ledger, once."""
+    ledger.initialise(authorize(Path(data), smoke=False))
 
 
 def count_lines(summary: Mapping) -> list[str]:
@@ -744,10 +728,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     default = Path(os.environ.get("TRADEBOT_DATA") or Path(__file__).parents[2] / "data")
     parser.add_argument("--data", type=Path, default=default, help="data directory")
+    parser.add_argument(
+        "--init", action="store_true", help="create the readiness ledger, once, and exit"
+    )
     args = parser.parse_args(argv)
     warnings.simplefilter("ignore")  # a library warning could quote a value
     os.nice(NICE)  # never compete with the recorder
     try:
+        if args.init:
+            initialise(args.data)
+            print("the readiness ledger was created")
+            return 0
         now = datetime.now(UTC)
         calendar = AlpacaData().calendar(WINDOW_START, now.astimezone(ET).date())
         return evaluate(args.data, calendar, now)

@@ -208,6 +208,32 @@ def write_private(permit: Permit, content: bytes) -> None:
         os.close(folder)
 
 
+def extend_file(permit: Permit, path: Path, current: bytes, more: bytes) -> None:
+    """Atomically replace `path`, which must hold exactly `current`, by `current + more`:
+    never shorter, never different before the end."""
+    permit.require_path(path)
+    if path.read_bytes() != current:
+        raise GateError(f"{path.name} changed while it was being used")
+    descriptor, staged = tempfile.mkstemp(
+        dir=path.parent, prefix=f"{path.name}.", suffix=".partial"
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(current + more)
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o644)
+            os.fsync(handle.fileno())
+        os.replace(staged, path)
+    finally:
+        if os.path.lexists(staged):
+            os.unlink(staged)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
 def write_once(permit: Permit, path: Path, content: bytes) -> None:
     """Create `path` durably, or fail: an existing file is never replaced."""
     permit.require_path(path)

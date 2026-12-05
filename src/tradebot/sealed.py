@@ -8,7 +8,7 @@ Prices are parsed from their stored decimal text into `Decimal`; sizes are not n
 Nothing here prints or writes.
 """
 
-import json
+import os
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from tradebot import store, strictjson
-from tradebot.afterclose import SealError, sealed_completions, summary_path
+from tradebot.afterclose import SealError, seal_path, sealed_completions, summary_path
 from tradebot.decision import PINNED_MODELS
 from tradebot.download import Unit
 from tradebot.gate import Paths
@@ -50,35 +50,59 @@ class SessionStatus:
     sha256: str | None = None  # the hash the coverage record names for them
 
 
-def session_status(paths: Paths, day: date, final: bool = False) -> SessionStatus:
-    """What the coverage record and the sealed log say. With `final`, a mismatch raises."""
+@dataclass(frozen=True)
+class Evidence:
+    """What a session's files say now. Deciding what it means is the ledger's business."""
+
+    missing: bool = False  # no coverage record
+    readable: bool = True  # the record passes the strict reader
+    seal_missing: bool = False
+    unsealable: bool = False
+    resolved: bool = False
+    retries: int = 0
+    sample_day: bool = False
+    sha256: str | None = None
+    entries: list | None = field(default=None, repr=False)  # only if they match `sha256`
+
+
+def evidence(paths: Paths, day: date) -> Evidence:
+    """A file that exists but cannot be read at all raises OSError: the run stops."""
     try:
-        record = strictjson.loads(summary_path(paths, day).read_text())
+        raw = summary_path(paths, day).read_bytes()
     except FileNotFoundError:
-        return SessionStatus(UNRESOLVED, False)
-    except Exception:
-        record = {}  # unreadable: below, there is no hash to trust
-    if not isinstance(record, dict):
-        record = {}
-    if record.get("unsealable") is True:
-        return SessionStatus(UNSEALABLE, True)
-    resolved = record.get("resolved") is True
-    sealed_once = record.get("completion_log_sha256") is not None
+        return Evidence(missing=True)
+    gone = not os.path.lexists(seal_path(paths, day))
     try:
-        entries = sealed_completions(paths, day)
-    except SealError:
-        if sealed_once:
-            if final:
-                raise IntegrityFailure(f"integrity failure: sealed log of {day}") from None
-            # Before the run a mismatch excludes the session (§1.7). One that had already
-            # completed is resolved: nothing is left to wait for.
-            return SessionStatus(MISMATCHED, resolved or record.get("completed") is True)
-        return SessionStatus(UNRESOLVED, False)  # being retried
-    if not resolved:
-        return SessionStatus(UNRESOLVED, False, entries, record["completion_log_sha256"])
-    sample = record.get("sample_day") is True
-    status = SAMPLE if sample else NOT_SAMPLE
-    return SessionStatus(status, True, entries, record["completion_log_sha256"])
+        record = strictjson.loads(raw, strictjson.COVERAGE)
+    except strictjson.IntegrityError:
+        return Evidence(readable=False, seal_missing=gone)
+    entries = None
+    sha = record.get("completion_log_sha256")
+    if sha is not None and not record.get("unsealable"):
+        try:
+            entries = sealed_completions(paths, day)
+        except SealError:
+            pass
+    return Evidence(
+        seal_missing=gone,
+        unsealable=record.get("unsealable", False),
+        resolved=record.get("resolved", False),
+        retries=len(record.get("retried_after", [])),
+        sample_day=record.get("sample_day", False),
+        sha256=sha,
+        entries=entries,
+    )
+
+
+def check_final(paths: Paths, day: date, sha256: str) -> None:
+    """The final run's check (§7.6): the sealed log still matches its coverage record, and
+    both still match the hash fixed with S*."""
+    try:
+        found = evidence(paths, day)
+    except OSError:
+        found = Evidence(missing=True)
+    if found.entries is None or found.sha256 != sha256:
+        raise IntegrityFailure(f"integrity failure: sealed log of {day}")
 
 
 def _ns(stamp: datetime | None) -> int | None:
@@ -106,7 +130,7 @@ def _rows(db, sql: str, day: date) -> list[dict]:
 
 def _cost(usage: str | None) -> float:
     try:
-        cost = json.loads(usage)["cost"]
+        cost = strictjson.loads(usage, dict)["cost"]
         return float(cost) if cost and 0 < float(cost) < 1 else 0.0
     except (TypeError, ValueError, KeyError):
         return 0.0
@@ -173,7 +197,9 @@ def load_session(db, session: Session, entries: Sequence[list] | None) -> Loaded
             for m in PINNED_MODELS
             if (run_id, i, symbol, m) in news_bars or (run_id, i, symbol, m) not in decided
         )
-        features = json.loads(record["features"]) if record and record["features"] else None
+        features = None
+        if record and record["features"]:
+            features = strictjson.loads(record["features"], dict)
         quote = None
         if record and record["quote_t_ns"] is not None:
             quote = Tick(

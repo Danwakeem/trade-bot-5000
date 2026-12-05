@@ -10,7 +10,7 @@ import os
 import stat
 import subprocess
 import sys
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -22,6 +22,7 @@ from study_helpers import (
     CALENDAR,
     DAYS,
     JEV,
+    LATER,
     NOW,
     SYMBOL,
     SYMBOLS,
@@ -31,7 +32,7 @@ from study_helpers import (
     no_b4,
 )
 
-from tradebot import afterclose, b4, evaluate, provisional, sealed, store
+from tradebot import afterclose, b4, evaluate, ledger, provisional, sealed, store
 from tradebot import schedule as sch
 from tradebot.afterclose import after_close
 from tradebot.costs import Costs
@@ -203,6 +204,7 @@ def test_what_the_real_recorder_writes_loads_back(tmp_path):
     study = Study.__new__(Study)
     study.root, study.permit = tmp_path, authorize(tmp_path, smoke=False)
     study.paths = study.permit.paths
+    evaluate.initialise(tmp_path)
     calendar = [world.session]
     study.quotes(day, [], calendar, background=("100.00", "100.02"))
     log = ShadowLog(study.permit)
@@ -245,38 +247,64 @@ def tamper(study, day=DAY):
     path.write_bytes(path.read_bytes().replace(b'"r1",30,', b'"r1",31,', 1))
 
 
-def test_a_sealed_log_that_does_not_match_its_hash_excludes_the_session(tmp_path):
+def sha_of(study, day=DAY):
+    return sealed.evidence(study.paths, day).sha256
+
+
+def test_a_sealed_log_that_does_not_match_its_hash_excludes_but_does_not_resolve(tmp_path):
     study = Study(tmp_path)
     study.session()
-    tamper(study)
+    tamper(study)  # after-close said resolved, and has made no retry yet
     ev = simulate(study)
-    assert ev.statuses[DAY].status == sealed.MISMATCHED and ev.statuses[DAY].resolved
+    assert (ev.statuses[DAY].status, ev.statuses[DAY].resolved) == (sealed.MISMATCHED, False)
     assert ev.result.positions(JEV, Z) == [] and ev.sample_days() == []
+    study.m2()
     _, readiness, _ = run(study)
+    assert readiness["evaluated_through_session"] == 0
     assert trades(readiness)["trades"] == trades(readiness)["sample_days"] == 0
 
 
-def test_a_mismatch_at_the_final_run_is_an_integrity_failure(tmp_path):
+def test_the_final_check_is_a_typed_integrity_failure(tmp_path):
     study = Study(tmp_path)
     study.session()
-    assert sealed.session_status(study.paths, DAY, final=True).status == sealed.SAMPLE
-    tamper(study)
+    sha = sha_of(study)
+    sealed.check_final(study.paths, DAY, sha)
     with pytest.raises(sealed.IntegrityFailure, match="integrity failure"):
-        sealed.session_status(study.paths, DAY, final=True)
+        sealed.check_final(study.paths, DAY, "0" * 64)
+    tamper(study)
+    with pytest.raises(sealed.IntegrityFailure):
+        sealed.check_final(study.paths, DAY, sha)
     afterclose.seal_path(study.paths, DAY).unlink()  # a lost file is a mismatch too
     with pytest.raises(sealed.IntegrityFailure):
-        sealed.session_status(study.paths, DAY, final=True)
+        sealed.check_final(study.paths, DAY, sha)
+    afterclose.summary_path(study.paths, DAY).unlink()
+    with pytest.raises(sealed.IntegrityFailure):
+        sealed.check_final(study.paths, DAY, sha)
 
 
-def test_an_unsealable_session_is_excluded_even_at_the_final_run(tmp_path):
+def test_a_hash_consistent_seal_with_a_duplicate_key_is_not_read(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    seal = afterclose.seal_path(study.paths, DAY)
+    seal.write_bytes(b'{"entries":[],' + seal.read_bytes()[1:])
+    record = afterclose.summary_path(study.paths, DAY)
+    new = hashlib.sha256(seal.read_bytes()).hexdigest()
+    store.write_json(
+        study.permit, record, json.loads(record.read_text()) | {"completion_log_sha256": new}
+    )
+    with pytest.raises(afterclose.SealError):
+        afterclose.sealed_completions(study.paths, DAY)
+    assert simulate(study).statuses[DAY].status == sealed.MISMATCHED
+
+
+def test_an_unsealable_session_is_excluded(tmp_path):
     study = Study(tmp_path)
     study.session(seal=False)
     record = {"session": DAY.isoformat(), "unsealable": True, "resolved": True}
     store.write_json(study.permit, afterclose.summary_path(study.paths, DAY), record)
-    for final in (False, True):
-        status = sealed.session_status(study.paths, DAY, final=final)
-        assert (status.status, status.resolved, status.entries) == (sealed.UNSEALABLE, True, None)
     ev = simulate(study)
+    status = ev.statuses[DAY]
+    assert (status.status, status.resolved, status.entries) == (sealed.UNSEALABLE, True, None)
     assert ev.result.positions(JEV, Z) == [] and ev.sample_days() == []
 
 
@@ -700,7 +728,7 @@ def test_nothing_recorded_means_nothing_is_written(tmp_path):
     lines = []
     assert evaluate.evaluate(study.root, CALENDAR, NOW, lines.append, SYMBOLS) == 0
     assert lines[0].startswith("nothing to evaluate") and not provisional.default_path().exists()
-    assert not (study.paths.shadow / "readiness.json").exists()
+    assert "strategies" not in json.loads(checkpoint_path(study).read_text())
 
 
 def test_without_m0_nothing_is_evaluated(tmp_path):
@@ -708,13 +736,14 @@ def test_without_m0_nothing_is_evaluated(tmp_path):
         evaluate.evaluate(tmp_path, CALENDAR, NOW, print, SYMBOLS)
 
 
-# --- S* is fixed once found (§7.6) -------------------------------------------------------
+# --- the ledger: S*, retries and exclusions (§1.7, §7.6) ---------------------------------
 
 
-def two_ready_sessions(root, monkeypatch):
-    """Minima scaled to one trade and one day: S* is session 1."""
-    monkeypatch.setattr(sch, "MIN_TRADES", 1)
-    monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
+def two_ready_sessions(root, monkeypatch, ready=True):
+    """With `ready`, minima scaled to one trade and one day: S* is session 1."""
+    if ready:
+        monkeypatch.setattr(sch, "MIN_TRADES", 1)
+        monkeypatch.setattr(sch, "MIN_SAMPLE_DAYS", 1)
     study = Study(root)
     for day in DAYS[:2]:
         study.session(day, models=PINNED_MODELS)
@@ -723,136 +752,247 @@ def two_ready_sessions(root, monkeypatch):
 
 
 def unchanged(readiness):
-    return {k: v for k, v in readiness.items() if k != "generated_at"}
+    return {k: v for k, v in readiness.items() if k not in ("generated_at", "sha256", "ledger")}
+
+
+def book(study):
+    return ledger.load(study.permit)
+
+
+def ledger_path(study):
+    return study.paths.shadow / ledger.LEDGER
+
+
+def checkpoint_path(study):
+    return study.paths.shadow / ledger.CHECKPOINT
+
+
+def test_a_mismatch_before_s_star_goes_down_the_retry_path_and_stays_excluded(tmp_path):
+    study = Study(tmp_path)
+    study.session(DAYS[0])
+    study.m2()
+    seal = afterclose.seal_path(study.paths, DAYS[0])
+    good = seal.read_bytes()
+    tamper(study, DAYS[0])
+    previous = DAYS[0]
+    for n, day in enumerate((DAYS + LATER)[1:6], 1):
+        _, readiness, _ = run(study, now=after(previous))
+        previous = day
+        assert readiness["evaluated_through_session"] == 0, n  # still waited on
+        assert book(study).sessions()[DAYS[0]]["state"] == ledger.RETRYING
+        study.session(day)  # the real after-close retries the earlier session
+        if n == 2:
+            seal.write_bytes(good)  # restored byte for byte: still distrusted
+    _, readiness, _ = run(study, now=after(previous))
+    record = json.loads(afterclose.summary_path(study.paths, DAYS[0]).read_text())
+    state = book(study).sessions()[DAYS[0]]
+    assert (state["state"], state["outcome"]) == (ledger.RESOLVED, sealed.MISMATCHED), record
+    assert readiness["sessions"][0]["status"] == sealed.MISMATCHED
+    assert readiness["evaluated_through_session"] == 6
+    assert trades(readiness)["sample_days"] == 5  # the other days, never day 1
+
+
+@pytest.mark.parametrize(
+    "found",
+    [
+        sealed.Evidence(readable=False),
+        sealed.Evidence(unsealable=True, resolved=True),
+        sealed.Evidence(resolved=True, retries=5, sha256="a" * 64),  # mismatch, retries used up
+        sealed.Evidence(resolved=True, sha256="a" * 64, entries=[]),  # reads again
+    ],
+)
+def test_no_file_can_resolve_a_distrusted_session_before_the_fifth_close(found):
+    before = {
+        "date": DAY.isoformat(), "state": ledger.RETRYING, "outcome": sealed.MISMATCHED,
+        "distrusted": True, "seal_sha256": "a" * 64,
+    }  # fmt: skip
+    for later in range(5):
+        assert evaluate.next_state(before, found, later)["state"] == ledger.RETRYING
+    done = evaluate.next_state(before, found, 5)
+    assert done["state"] == ledger.RESOLVED and done["outcome"] != sealed.SAMPLE
+
+
+def test_a_mismatch_with_retries_still_due_waits_however_late_it_is():
+    found = sealed.Evidence(resolved=True, retries=2, sha256="a" * 64)
+    state = evaluate.next_state(None, found, 40)
+    assert (state["state"], state["outcome"]) == (ledger.RETRYING, sealed.MISMATCHED)
+
+
+def test_a_mismatch_before_s_star_cannot_let_a_later_session_trigger(tmp_path, monkeypatch):
+    study = two_ready_sessions(tmp_path, monkeypatch)
+    tamper(study, DAYS[0])
+    _, readiness, _ = run(study)
+    assert readiness["trigger_session"] is None and book(study).trigger is None
 
 
 def test_a_mismatch_after_s_star_moves_nothing_and_fails_the_final_check(tmp_path, monkeypatch):
     study = two_ready_sessions(tmp_path, monkeypatch)
     _, first, _ = run(study)
     assert first["trigger_session"] == 1 and trades(first)["sample_days"] == 1
-    fixed = evaluate.selection_path(study.paths).read_bytes()
-    selection = evaluate.load_selection(study.permit, Decimal(0))
+    fixed = ledger_path(study).read_bytes()
+    selection = book(study).trigger
     assert [e["date"] for e in selection["sample"]] == [DAYS[0].isoformat()]
     evaluate.check_selected_seals(study.paths, selection)
 
-    tamper(study, DAYS[0])  # found after S*
+    tamper(study, DAYS[0])
     lines, second, _ = run(study)
-    assert unchanged(second) == unchanged(first)  # S* stays 1; the session stays in
-    assert "trigger session S*: 1" in lines
-    assert evaluate.selection_path(study.paths).read_bytes() == fixed
+    assert unchanged(second) == unchanged(first) and "trigger session S*: 1" in lines
+    assert ledger_path(study).read_bytes() == fixed
     with pytest.raises(sealed.IntegrityFailure):
         evaluate.check_selected_seals(study.paths, selection)
+    with pytest.raises(GateError, match="after S"):
+        book(study).append("m2", cat_per_share="0")
 
 
-def test_a_coverage_record_rewritten_after_s_star_fails_the_final_check(tmp_path, monkeypatch):
-    study = two_ready_sessions(tmp_path, monkeypatch)
-    run(study)
-    selection = evaluate.load_selection(study.permit, Decimal(0))
-    tamper(study, DAYS[0])
-    record = afterclose.summary_path(study.paths, DAYS[0])
-    new = hashlib.sha256(afterclose.seal_path(study.paths, DAYS[0]).read_bytes()).hexdigest()
-    store.write_json(
-        study.permit, record, json.loads(record.read_text()) | {"completion_log_sha256": new}
-    )
-    with pytest.raises(sealed.IntegrityFailure):
-        evaluate.check_selected_seals(study.paths, selection)
+def files_of(study):
+    return {
+        "ledger": ledger_path(study),
+        "checkpoint": checkpoint_path(study),
+        "coverage": afterclose.summary_path(study.paths, DAYS[0]),
+        "seal": afterclose.seal_path(study.paths, DAYS[0]),
+        "m2": study.root / "manifest" / "M2.json",
+        "m0": study.root / "manifest" / "M0.json",
+        "log": study.paths.log,
+        "quotes": study.unit(DAYS[0]).path(study.paths),
+    }
 
 
-def test_a_mismatch_before_s_star_excludes_the_session(tmp_path, monkeypatch):
-    study = two_ready_sessions(tmp_path, monkeypatch)
-    tamper(study, DAYS[0])  # before any evaluation has found S*
-    _, readiness, _ = run(study)
-    assert readiness["trigger_session"] == 2
-    assert [s["status"] for s in readiness["sessions"]] == [sealed.MISMATCHED, sealed.SAMPLE]
-    selection = evaluate.load_selection(study.permit, Decimal(0))
-    assert [e["date"] for e in selection["sample"]] == [DAYS[1].isoformat()]
+def after(day):
+    """Just after that day's close."""
+    return datetime(day.year, day.month, day.day, 22, tzinfo=UTC)
 
 
-def test_a_selection_that_does_not_match_is_refused_not_replaced(tmp_path, monkeypatch):
-    study = two_ready_sessions(tmp_path, monkeypatch)
-    run(study)
-    path = evaluate.selection_path(study.paths)
-    fixed = path.read_bytes()
-    study.m2("0.000009")  # another CAT rate
-    with pytest.raises(GateError, match="S\\*"):
+def evaluated(root, monkeypatch, triggered, now=NOW):
+    study = two_ready_sessions(root, monkeypatch, ready=triggered)
+    _, readiness, _ = run(study, now=now)
+    assert (readiness["trigger_session"] is not None) == triggered
+    return study, readiness
+
+
+def snapshot_of(study):
+    return [
+        p.read_bytes() if p.exists() else None
+        for p in (ledger_path(study), checkpoint_path(study), provisional.default_path())
+    ]
+
+
+@pytest.mark.parametrize("triggered", [False, True])
+@pytest.mark.parametrize(
+    "name", ["ledger", "checkpoint", "coverage", "seal", "m2", "m0", "log", "quotes"]
+)
+def test_deleting_any_persisted_file_refuses(tmp_path, monkeypatch, name, triggered):
+    study, _ = evaluated(tmp_path, monkeypatch, triggered)
+    path = files_of(study)[name]
+    path.chmod(0o600)
+    path.unlink()
+    before = snapshot_of(study)
+    with pytest.raises(GateError):
         run(study)
-    study.m2()
-    for broken in (b"{}", fixed.replace(b'"trigger_session": 1', b'"trigger_session": 2')):
-        path.write_bytes(broken)
-        with pytest.raises(GateError, match="S\\*"):
-            run(study)
-        assert path.read_bytes() == broken
+    assert snapshot_of(study) == before
+    with pytest.raises(GateError):  # and nothing can be started afresh
+        evaluate.initialise(study.root)
 
 
-# --- exclusions are for good (§1.7) ------------------------------------------------------
+def duplicate_key(raw: bytes) -> bytes:
+    try:
+        first = json.loads(raw)
+    except ValueError:  # the ledger: one document per line
+        first = json.loads(raw.split(b"\n")[0])
+    key, value = next(iter(first.items()))
+    return b"{" + f"{json.dumps(key)}: {json.dumps(value)}, ".encode() + raw[1:]
 
 
-@pytest.mark.parametrize("m2", [False, True])
-def test_an_excluded_session_stays_excluded_when_its_seal_is_restored(tmp_path, m2):
-    study = Study(tmp_path)
-    study.session(DAYS[0])
-    study.session(DAYS[1])
-    if m2:
-        study.m2()
-    seal = afterclose.seal_path(study.paths, DAYS[0])
-    good = seal.read_bytes()
-    tamper(study, DAYS[0])
-    bad = hashlib.sha256(seal.read_bytes()).hexdigest()
-    _, first, _ = run(study)
-    path = evaluate.exclusion_path(study.paths, 1)
-    body = json.loads(path.read_text())["body"]
-    assert (body["date"], body["reason"], body["seal_sha256"]) == (
-        DAYS[0].isoformat(), sealed.MISMATCHED, bad
-    )  # fmt: skip
-    record = path.read_bytes()
-
-    seal.write_bytes(good)  # byte for byte
-    assert sealed.session_status(study.paths, DAYS[0]).status == sealed.SAMPLE
-    _, second, _ = run(study)
-    assert unchanged(second) == unchanged(first)
-    assert second["sessions"][0]["status"] == sealed.MISMATCHED
-    assert (trades(second)["trades"], trades(second)["sample_days"]) == (1, 1)
-    ev = simulate(study)
-    assert [p.case[0] for p in ev.result.positions(JEV, Z)] == [DAYS[1]]
-    assert path.read_bytes() == record and not evaluate.exclusion_path(study.paths, 2).exists()
+TAMPER = {
+    "ledger": lambda raw: raw.replace(b'"resolved"', b'"retrying"', 1),
+    "checkpoint": lambda raw: raw.replace(b'"official": true', b'"official": false'),
+    "m2": lambda raw: raw.replace(b'"cat_per_share": "0"', b'"cat_per_share": "1"'),
+    "m0": lambda raw: raw.replace(b'"sip"', b'"iex"', 1),
+}
 
 
-def two_exclusions(root):
-    study = Study(root)
-    for day in DAYS[:2]:
-        study.session(day)
-        tamper(study, day)
-    run(study)
-    return study, [evaluate.exclusion_path(study.paths, n) for n in (1, 2)]
+@pytest.mark.parametrize("triggered", [False, True])
+@pytest.mark.parametrize("damage", ["tamper", "duplicate", "garbage"])
+@pytest.mark.parametrize("name", list(TAMPER))
+def test_a_damaged_state_or_manifest_file_refuses(tmp_path, monkeypatch, name, damage, triggered):
+    study, _ = evaluated(tmp_path, monkeypatch, triggered)
+    path = files_of(study)[name]
+    raw = path.read_bytes()
+    changed = {"tamper": TAMPER[name], "duplicate": duplicate_key, "garbage": lambda r: b"[1]"}[
+        damage
+    ](raw)
+    assert changed != raw
+    path.chmod(0o600)
+    path.write_bytes(changed)
+    before = snapshot_of(study)
+    with pytest.raises(GateError):
+        run(study)
+    assert snapshot_of(study) == before
+
+
+@pytest.mark.parametrize("triggered", [False, True])
+@pytest.mark.parametrize("damage", ["tamper", "duplicate", "garbage"])
+@pytest.mark.parametrize("name", ["coverage", "seal"])
+def test_a_damaged_session_file_is_handled_as_the_plan_says(
+    tmp_path, monkeypatch, name, damage, triggered
+):
+    study, first = evaluated(tmp_path, monkeypatch, triggered, now=after(DAYS[1]))
+    path = files_of(study)[name]
+    raw = path.read_bytes()
+    if damage == "tamper" and name == "coverage":
+        changed = raw.replace(sha_of(study, DAYS[0]).encode(), b"0" * 64)
+    else:
+        changed = {
+            "tamper": lambda r: r.replace(b'"r1",30,', b'"r1",31,', 1),
+            "duplicate": duplicate_key,
+            "garbage": lambda r: b"[1]",
+        }[damage](raw)
+    assert changed != raw
+    path.write_bytes(changed)
+    _, second, _ = run(study, now=after(DAYS[1]))
+    if triggered:
+        assert unchanged(second) == unchanged(first)
+        with pytest.raises(sealed.IntegrityFailure):
+            evaluate.check_selected_seals(study.paths, book(study).trigger)
+    else:
+        state = book(study).sessions()[DAYS[0]]
+        assert state["distrusted"] and state["state"] == ledger.RETRYING
+        assert second["sessions"][0]["status"] == sealed.MISMATCHED
+        assert second["evaluated_through_session"] == 0
 
 
 @pytest.mark.parametrize(
     "damage",
     [
-        lambda a, b: a.write_bytes(a.read_bytes().replace(b"2026-11-17", b"2026-11-19")),
-        lambda a, b: a.write_bytes(b"{}"),
-        lambda a, b: a.write_text('{"sha256": 1, ' + a.read_text()[1:]),  # duplicate key
-        lambda a, b: a.unlink(),  # a gap
-        lambda a, b: b.unlink(),  # cut short
-        lambda a, b: (a.unlink(), b.unlink()),
-        lambda a, b: b.write_bytes(a.read_bytes()),
+        lambda lines: lines[:-1],  # cut short
+        lambda lines: lines[:1] + lines[2:],  # a gap
+        lambda lines: lines + lines[-1:],
+        lambda lines: [lines[0], lines[2], lines[1], *lines[3:]],
+        lambda lines: [*lines[:-1], lines[-1][:-5]],
+        lambda lines: [],
     ],
 )
-def test_a_tampered_exclusion_record_makes_the_evaluator_refuse(tmp_path, damage):
-    study, records = two_exclusions(tmp_path)
-    readiness = (study.paths.shadow / "readiness.json").read_bytes()
-    damage(*records)
-    with pytest.raises(GateError, match="exclusion records"):
+def test_a_ledger_that_does_not_match_its_chain_or_checkpoint_refuses(
+    tmp_path, monkeypatch, damage
+):
+    study, _ = evaluated(tmp_path, monkeypatch, True)
+    path = ledger_path(study)
+    path.write_bytes(b"".join(damage(path.read_bytes().splitlines(keepends=True))))
+    with pytest.raises(GateError, match="ledger"):
         run(study)
-    assert (study.paths.shadow / "readiness.json").read_bytes() == readiness
 
 
-def test_nothing_is_excluded_anew_after_s_star(tmp_path, monkeypatch):
-    study = two_ready_sessions(tmp_path, monkeypatch)
+def test_nothing_is_evaluated_without_an_explicit_ledger(tmp_path):
+    study = Study(tmp_path)
+    study.session()
+    ledger_path(study).unlink()
+    checkpoint_path(study).unlink()
+    with pytest.raises(GateError, match="missing"):
+        run(study)
+    assert not ledger_path(study).exists()
+    evaluate.initialise(study.root)
+    with pytest.raises(GateError, match="already exists"):
+        evaluate.initialise(study.root)
     run(study)
-    tamper(study, DAYS[0])
-    run(study)
-    assert not evaluate.exclusion_path(study.paths, 1).exists()
 
 
 # --- tied receipts (step 1) --------------------------------------------------------------
